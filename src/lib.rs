@@ -1,4 +1,6 @@
 //! Shera's authenticated ledger, circuit compiler and Goldilocks STARK verifier.
+#[cfg(feature = "node")]
+pub mod amm;
 pub mod auth;
 pub mod chain;
 #[cfg(feature = "node")]

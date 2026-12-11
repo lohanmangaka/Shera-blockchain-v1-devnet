@@ -13,6 +13,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
+    amm::{Asset, Pool, pool_key},
     auth::{PublicKey, SigningKey},
     chain::*,
     circuit::{self, Environment, Program, STATE_CELLS},
@@ -50,6 +51,15 @@ pub struct PublicCall {
     #[serde(default)]
     pub slot: u64,
     pub public: Vec<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwapOrder {
+    #[serde(default)]
+    pub signer: usize,
+    pub input: Asset,
+    pub min_out: Amount,
 }
 
 const BOOTSTRAP: &[(&str, &str)] = &[
@@ -137,6 +147,9 @@ fn account(tree: &Trie<'_>, root: Id, a: Id) -> Result<Account> {
 }
 fn token(tree: &Trie<'_>, root: Id, symbol: &str) -> Result<Token> {
     get_value(tree, root, token_key(symbol))?.with_context(|| format!("unknown token {symbol}"))
+}
+fn pool(tree: &Trie<'_>, root: Id, id: Id) -> Result<Pool> {
+    get_value(tree, root, pool_key(id))?.context("unknown pool")
 }
 fn write_token(tree: &Trie<'_>, root: &mut Id, t: &Token) -> Result<()> {
     set_value(tree, root, token_key(&t.symbol), t)?;
@@ -579,6 +592,9 @@ impl Ledger {
     pub fn token(&self, symbol: &str) -> Result<Token> {
         token(&Trie::new(&self.db), self.head()?.state_root, symbol)
     }
+    pub fn pool(&self, id: Id) -> Result<Pool> {
+        pool(&Trie::new(&self.db), self.head()?.state_root, id)
+    }
     pub fn tokens(&self) -> Result<Vec<Token>> {
         merkle::list(&self.db, "token")
     }
@@ -668,6 +684,7 @@ impl Ledger {
             intent.anchor == head.anchor()?,
             "transaction requires the current tip"
         );
+        intent.action.check_protocol(head.protocol)?;
         intent.action.validate_shape()?;
         // The output is part of the signed intent, so evaluate it before deriving the transcript.
         let caller = intent.sender;
@@ -792,6 +809,48 @@ impl Ledger {
         keys: &[SigningKey],
         calls: Vec<PublicCall>,
     ) -> Result<Vec<SignedTx>> {
+        self.prepare_ordered(
+            keys,
+            calls.into_iter().map(|call| {
+                (
+                    call.signer,
+                    Action::Call {
+                        template: id,
+                        slot: call.slot,
+                        public: call.public,
+                        outputs: Vec::new(),
+                    },
+                )
+            }),
+        )
+    }
+
+    pub fn prepare_swaps(
+        &self,
+        pool: Id,
+        keys: &[SigningKey],
+        orders: Vec<SwapOrder>,
+    ) -> Result<Vec<SignedTx>> {
+        self.prepare_ordered(
+            keys,
+            orders.into_iter().map(|order| {
+                (
+                    order.signer,
+                    Action::Swap {
+                        pool,
+                        input: order.input,
+                        min_out: order.min_out,
+                    },
+                )
+            }),
+        )
+    }
+
+    fn prepare_ordered(
+        &self,
+        keys: &[SigningKey],
+        calls: impl ExactSizeIterator<Item = (usize, Action)>,
+    ) -> Result<Vec<SignedTx>> {
         ensure!(
             (1..=MAX_BLOCK_TXS).contains(&calls.len()),
             "invalid batch size"
@@ -802,39 +861,39 @@ impl Ledger {
         let mut roots = Roots::from(&head);
         // Public calls carry no priority fee and cannot read time or producer.
         let ex = Execution::new(&tree, &self.genesis, &head, Id::default(), head.time)?;
-        let cached = ex.load_template(id)?;
-        let t = &cached.template;
-        let program = ex.public_program(&cached)?;
         let fee_cap = Amount(ex.base_fee.checked_mul(2).context("fee cap overflow")?);
         let mut batch = Vec::with_capacity(calls.len());
         let mut gas = 0;
         let mut bytes = 0;
-        for PublicCall {
-            signer,
-            slot,
-            public: inputs,
-        } in calls
-        {
+        for (signer, mut action) in calls {
             let key = keys.get(signer).context("unknown signer index")?;
             let sender = address(public(key));
-            let call = Call {
-                env: Environment {
-                    caller: sender,
+            let (gas_limit, action_proof) = match &mut action {
+                Action::Call {
+                    template,
                     slot,
-                    height: ex.anchor.height,
-                },
-                context: Id::default(),
-                public: &inputs,
-                old: read_cells(&tree, roots.state, t, sender, slot)?,
+                    public,
+                    outputs,
+                } => {
+                    let cached = ex.load_template(*template)?;
+                    let t = &cached.template;
+                    let call = Call {
+                        env: Environment {
+                            caller: sender,
+                            slot: *slot,
+                            height: ex.anchor.height,
+                        },
+                        context: Id::default(),
+                        public,
+                        old: read_cells(&tree, roots.state, t, sender, *slot)?,
+                    };
+                    let result = proof::evaluate(ex.public_program(&cached)?, call, &[])?;
+                    *outputs = result[..usize::from(t.cells)].to_vec();
+                    (action.gas(Some(t), false)?, ActionProof::PublicExecution)
+                }
+                Action::Swap { .. } => (action.gas(None, false)?, ActionProof::None),
+                _ => bail!("invalid batch action"),
             };
-            let result = proof::evaluate(program, call, &[])?;
-            let action = Action::Call {
-                template: id,
-                slot,
-                public: inputs,
-                outputs: result[..usize::from(t.cells)].to_vec(),
-            };
-            let gas_limit = action.gas(Some(t), false)?;
             gas += gas_limit;
             ensure!(gas <= BLOCK_GAS_LIMIT, "batch exceeds block gas limit");
             let mut tx = SignedTx {
@@ -847,12 +906,12 @@ impl Ledger {
                     tip: Amount(0),
                     action,
                 },
-                action_proof: ActionProof::PublicExecution,
+                action_proof,
                 approvals: Vec::new(),
                 policy_proof: None,
             };
             let mut signature = Approval::new(key, tx.authorization()?);
-            if registered_key(&tree, head.state_root, signature.key)?.is_none() {
+            if ex.parent_key(signature.key)?.is_none() {
                 signature = signature.with_public_key(key);
             }
             tx.approvals.push(signature);
@@ -1146,6 +1205,7 @@ impl Ledger {
             let anchor = head.anchor()?;
             let fee = head.child_fee()?;
             let tree = Trie::new(&db);
+            let ex = Execution::new(&tree, &self.genesis, &head, Id::default(), head.time)?;
             let (mut count, mut len): (i64, i64) = db.query_row(
                 "SELECT count(*), COALESCE(sum(length(bytes)),0) FROM pending",
                 [],
@@ -1156,6 +1216,7 @@ impl Ledger {
             for tx in txs {
                 let checked = (|| -> Result<_> {
                     ensure!(tx.intent.anchor == anchor, "stale transaction anchor");
+                    tx.intent.action.check_protocol(head.protocol)?;
                     if matches!(tx.action_proof, ActionProof::PublicExecution) {
                         ensure!(
                             head.protocol == VERSION,
@@ -1165,7 +1226,7 @@ impl Ledger {
                             bail!("public execution requires a template call");
                         };
                         ensure!(
-                            template(&tree, head.registry_root, *id)?.private == 0,
+                            ex.load_template(*id)?.template.private == 0,
                             "private inputs require a proof"
                         );
                     }
@@ -1182,7 +1243,7 @@ impl Ledger {
                     }
                     tx.intent.action.validate_shape()?;
                     let acct = account(&tree, head.state_root, tx.intent.sender)?;
-                    tx.verify_approvals(&acct, |key| registered_key(&tree, head.state_root, key))?;
+                    tx.verify_approvals(&acct, |key| ex.parent_key(key))?;
                     ensure!(
                         tx.intent.nonce >= acct.nonce
                             && tx.intent.nonce.saturating_sub(acct.nonce) <= MAX_BLOCK_TXS as u64,
@@ -1417,6 +1478,18 @@ impl Execution<'_> {
         );
         Ok(entry.program.get_or_init(|| program))
     }
+    fn parent_key(&self, id: Id) -> Result<Option<PublicKey>> {
+        if let Some(key) = self.key_cache.borrow().get(&id) {
+            return Ok(Some(key.clone()));
+        }
+        let key = registered_key(self.tree, self.parent.state_root, id)?;
+        if let Some(k) = &key
+            && self.key_cache.borrow().len() < KEY_CACHE
+        {
+            self.key_cache.borrow_mut().insert(id, k.clone());
+        }
+        Ok(key)
+    }
     fn apply(
         &self,
         roots: &mut Roots,
@@ -1431,7 +1504,6 @@ impl Execution<'_> {
             time,
             ref anchor,
             base_fee,
-            ref key_cache,
             ..
         } = *self;
         let i = &tx.intent;
@@ -1439,21 +1511,11 @@ impl Execution<'_> {
             &i.anchor == anchor,
             "transaction is bound to another parent"
         );
+        i.action.check_protocol(genesis.protocol)?;
         i.action.validate_shape()?;
         let mut a = account(tree, roots.state, i.sender)?;
         ensure!(a.nonce == i.nonce, "invalid wallet nonce");
-        tx.verify_approvals(&a, |id| {
-            if let Some(key) = key_cache.borrow().get(&id) {
-                return Ok(Some(key.clone()));
-            }
-            let key = registered_key(tree, parent.state_root, id)?;
-            if let Some(k) = &key
-                && key_cache.borrow().len() < KEY_CACHE
-            {
-                key_cache.borrow_mut().insert(id, k.clone());
-            }
-            Ok(key)
-        })?;
+        tx.verify_approvals(&a, |id| self.parent_key(id))?;
         match (a.policy.as_ref().and_then(|p| p.template), &tx.policy_proof) {
             (Some(id), Some(stark)) => {
                 let t = template(tree, parent.registry_root, id)?;
@@ -1489,6 +1551,8 @@ impl Execution<'_> {
         )?;
         let (registration, native_value) = match &i.action {
             Action::Send { symbol, amount, .. } if symbol == NATIVE => (0, amount.0),
+            Action::OpenPool { a, b } => (0, a.native().max(b.native())),
+            Action::Swap { input, .. } => (0, input.native()),
             Action::Faucet { amount, .. } | Action::Bond { amount, .. } => (0, amount.0),
             Action::Deploy { .. } | Action::CreateToken { .. } => (REGISTER_FEE, 0),
             _ => (0, 0),
@@ -1513,7 +1577,76 @@ impl Execution<'_> {
         let base = base_fee * u128::from(gas);
         let mut registration_burn = registration;
         let mut batched = None;
+        let mut swap_output = None;
         let output = match (&i.action, &tx.action_proof) {
+            (Action::OpenPool { a, b }, ActionProof::None) => {
+                let id = i.id()?;
+                for asset in [a, b] {
+                    token(tree, roots.state, &asset.symbol)?;
+                    sub_balance(
+                        tree,
+                        &mut roots.state,
+                        i.sender,
+                        &asset.symbol,
+                        asset.amount.0,
+                    )?;
+                }
+                let pool = Pool {
+                    owner: i.sender,
+                    a: a.clone(),
+                    b: b.clone(),
+                };
+                set_value(tree, &mut roots.state, pool_key(id), &pool)?;
+                Some(id)
+            }
+            (
+                Action::Swap {
+                    pool: id,
+                    input,
+                    min_out,
+                },
+                ActionProof::None,
+            ) => {
+                let mut p = pool(tree, roots.state, *id)?;
+                let received = p.swap(input, *min_out)?;
+                sub_balance(
+                    tree,
+                    &mut roots.state,
+                    i.sender,
+                    &input.symbol,
+                    input.amount.0,
+                )?;
+                add_balance(
+                    tree,
+                    &mut roots.state,
+                    i.sender,
+                    &received.symbol,
+                    received.amount.0,
+                )?;
+                set_value(tree, &mut roots.state, pool_key(*id), &p)?;
+                swap_output = Some(received);
+                Some(*id)
+            }
+            (Action::ClosePool { pool: id }, ActionProof::None) => {
+                let mut p = pool(tree, roots.state, *id)?;
+                ensure!(
+                    p.owner == i.sender,
+                    "only the liquidity provider can close a pool"
+                );
+                for asset in [&mut p.a, &mut p.b] {
+                    ensure!(asset.amount.0 > 0, "pool already closed");
+                    add_balance(
+                        tree,
+                        &mut roots.state,
+                        i.sender,
+                        &asset.symbol,
+                        asset.amount.0,
+                    )?;
+                    asset.amount = Amount(0);
+                }
+                set_value(tree, &mut roots.state, pool_key(*id), &p)?;
+                Some(*id)
+            }
             (Action::Send { to, symbol, amount }, p) => {
                 batched = self.apply_send(
                     roots,
@@ -1815,6 +1948,7 @@ impl Execution<'_> {
             fee: Amount(base + tip + registration),
             burned: Amount(burned),
             output,
+            swap_output,
         };
         Ok((receipt, batched))
     }

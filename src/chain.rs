@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "node")]
 use crate::{
+    amm::Asset,
     auth::MAX_APPROVAL_BYTES,
     circuit::{MAX_PUBLIC, MAX_SOURCE, STATE_CELLS},
     proof::{MAX_PROOF, VerificationKey},
@@ -780,10 +781,41 @@ mod node {
         Withdraw {
             validator: Id,
         },
+        OpenPool {
+            a: Asset,
+            b: Asset,
+        },
+        Swap {
+            pool: Id,
+            input: Asset,
+            min_out: Amount,
+        },
+        ClosePool {
+            pool: Id,
+        },
     }
     impl Action {
+        pub fn check_protocol(&self, protocol: u16) -> Result<()> {
+            if matches!(
+                self,
+                Self::OpenPool { .. } | Self::Swap { .. } | Self::ClosePool { .. }
+            ) {
+                ensure!(protocol == VERSION, "pools require protocol 3");
+            }
+            Ok(())
+        }
         pub fn validate_shape(&self) -> Result<()> {
             match self {
+                Self::OpenPool { a, b } => {
+                    a.validate()?;
+                    b.validate()?;
+                    ensure!(a.symbol != b.symbol, "pool requires two distinct assets");
+                }
+                Self::Swap { input, min_out, .. } => {
+                    input.validate()?;
+                    ensure!(min_out.0 > 0, "minimum output must be positive");
+                }
+                Self::ClosePool { .. } => {}
                 Self::Send { symbol, amount, .. } => {
                     Token::validate_symbol(symbol)?;
                     ensure!(amount.0 > 0, "amount must be positive");
@@ -845,6 +877,8 @@ mod node {
             let base = match self {
                 Self::Send { .. } | Self::Faucet { .. } => 21_000 + PROOF_GAS,
                 Self::CreateToken { .. } => 32_000,
+                Self::OpenPool { .. } | Self::ClosePool { .. } => 90_000,
+                Self::Swap { .. } => 60_000,
                 Self::Deploy { source, .. } => 32_000 + 200 * source.len() as u64,
                 Self::Call { .. } => {
                     let t = template
@@ -871,6 +905,9 @@ mod node {
                 Self::Bond { amount, .. } => (6, amount.0),
                 Self::Unbond { .. } => (7, 0),
                 Self::Withdraw { .. } => (8, 0),
+                Self::OpenPool { a, b } => (9, a.native().max(b.native())),
+                Self::Swap { input, .. } => (10, input.amount.0),
+                Self::ClosePool { .. } => (11, 0),
             };
             std::iter::once(kind)
                 .chain((0..4).map(|i| u64::from((n >> (32 * i)) as u32)))
@@ -1034,5 +1071,7 @@ mod node {
         pub fee: Amount,
         pub burned: Amount,
         pub output: Option<Id>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub swap_output: Option<Asset>,
     }
 }

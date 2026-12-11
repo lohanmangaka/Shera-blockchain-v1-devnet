@@ -173,6 +173,112 @@ fn legacy_genesis_cannot_enable_public_execution() {
 }
 
 #[test]
+fn token_pool_conserves_assets_enforces_limits_and_replays() {
+    use crt_zkvm::{amm::Asset, ledger::SwapOrder};
+    let tmp = tempdir().unwrap();
+    let (v, alice, bob) = (key(1), key(2), key(3));
+    let g = genesis(std::slice::from_ref(&v), &alice);
+    let mut l = Ledger::initialize(&tmp.path().join("pool.db"), g.clone()).unwrap();
+    let mut observer = Ledger::initialize(&tmp.path().join("observer.db"), g).unwrap();
+    let asset = |symbol: &str, n| Asset {
+        symbol: symbol.into(),
+        amount: Amount(n),
+    };
+    for symbol in ["AAA", "BBB"] {
+        let tx = prepare(
+            &l,
+            &alice,
+            Action::CreateToken {
+                name: symbol.into(),
+                symbol: symbol.into(),
+                decimals: 0,
+                supply: Amount(100_000),
+            },
+        );
+        l.seal(&v, vec![tx]).unwrap();
+    }
+    for action in [
+        send(wallet(&bob), UNIT, NATIVE),
+        send(wallet(&bob), 500, "AAA"),
+    ] {
+        let tx = prepare(&l, &alice, action);
+        l.seal(&v, vec![tx]).unwrap();
+    }
+    let open = prepare(
+        &l,
+        &alice,
+        Action::OpenPool {
+            a: asset("AAA", 30_000),
+            b: asset("BBB", 40_000),
+        },
+    );
+    let (_, receipts) = l.seal(&v, vec![open]).unwrap();
+    let pool = receipts[0].output.unwrap();
+    let start = l.pool(pool).unwrap();
+    assert_eq!(start.quote(&asset("AAA", 100)).unwrap(), asset("BBB", 132));
+    assert!(start.quote(&asset("AAA", u128::MAX)).is_err());
+    assert!(start.quote(&asset("CCC", 1)).is_err());
+    let rejected = [
+        Action::ClosePool { pool },
+        Action::Swap {
+            pool,
+            input: asset("AAA", 100),
+            min_out: Amount(133),
+        },
+        Action::Swap {
+            pool,
+            input: asset("AAA", 501),
+            min_out: Amount(1),
+        },
+    ];
+    for action in rejected {
+        let tx = prepare(&l, &bob, action);
+        assert!(l.seal(&v, vec![tx]).is_err());
+        assert_eq!(l.pool(pool).unwrap(), start);
+        assert_eq!(l.account(wallet(&bob)).unwrap().nonce, 0);
+    }
+    let orders = vec![
+        SwapOrder {
+            signer: 0,
+            input: asset("AAA", 100),
+            min_out: Amount(132),
+        },
+        SwapOrder {
+            signer: 0,
+            input: asset("BBB", 100),
+            min_out: Amount(75),
+        },
+    ];
+    let batch = l
+        .prepare_swaps(pool, std::slice::from_ref(&bob), orders)
+        .unwrap();
+    let (_, receipts) = l.seal(&v, batch).unwrap();
+    assert_eq!(receipts[0].swap_output, Some(asset("BBB", 132)));
+    assert_eq!(receipts[1].swap_output, Some(asset("AAA", 75)));
+    let updated = l.pool(pool).unwrap();
+    assert_eq!(updated.a.amount.0, 30_025);
+    assert_eq!(updated.b.amount.0, 39_968);
+    assert!(updated.a.amount.0 * updated.b.amount.0 >= 30_000 * 40_000);
+    assert_eq!(l.balance(wallet(&bob), "AAA").unwrap(), 475);
+    assert_eq!(l.balance(wallet(&bob), "BBB").unwrap(), 32);
+    let close = prepare(&l, &alice, Action::ClosePool { pool });
+    l.seal(&v, vec![close]).unwrap();
+    assert!(l.pool(pool).unwrap().quote(&asset("AAA", 100)).is_err());
+    let repeat = prepare(&l, &alice, Action::ClosePool { pool });
+    assert!(l.seal(&v, vec![repeat]).is_err());
+    for symbol in ["AAA", "BBB"] {
+        assert_eq!(
+            l.balance(wallet(&alice), symbol).unwrap() + l.balance(wallet(&bob), symbol).unwrap(),
+            100_000
+        );
+    }
+    for height in 1..=l.head().unwrap().height {
+        observer.accept(&l.block(height).unwrap().unwrap()).unwrap();
+    }
+    assert_eq!(observer.head().unwrap(), l.head().unwrap());
+}
+
+#[test]
 fn ledger_commits_only_valid_proofs_and_preserves_historical_paths() {
     let tmp = tempdir().unwrap();
     let path = tmp.path().join("chain.db");

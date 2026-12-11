@@ -295,6 +295,7 @@ dependencies = [
  "clap",
  "hex",
  "ml-dsa",
+ "num-bigint",
  "p3-air",
  "p3-blake3",
  "p3-challenger",

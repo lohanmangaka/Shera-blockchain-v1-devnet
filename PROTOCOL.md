@@ -79,3 +79,14 @@ Run `shera bench --samples 7 --batch-size 512` with a release binary. The Decemb
 | Block of 512 deferred transfers | 948 ms | 716 ms | 93 KiB |
 
 The block measurement includes signatures, state updates, a full observer check and a SQLite commit. The block-local trie cache reduced the median observer measurement from 2.30 seconds to 716 milliseconds on the same host and workload. Peak benchmark RSS was 31 MiB. These measurements describe one local process and database pair.
+
+## Protocol 2 loopback benchmark
+
+The [finality benchmark](examples/finality_bench.rs) starts four independent validator processes with separate SQLite databases on one host and submits one batch over HTTP. It measures admission and the interval from the scheduled slot to all four nodes exposing the certified header.
+
+On the development ARM64 host at commit `fdb788a`, both blocks finalized in round zero. These single runs used release builds with local optimization level 1 for Shera and `p3-blake3`. The optional recursion backend was compiling during the measurements.
+
+| Transfers | Admission | Slot to all four headers | Transfers per second over that interval |
+| ---: | ---: | ---: | ---: |
+| 512 | 622 ms | 5.55 s | 92.3 |
+| 1024 | 1.84 s | 17.59 s | 58.2 |

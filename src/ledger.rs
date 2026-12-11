@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS pending (seq INTEGER PRIMARY KEY, id BLOB NOT NULL UN
 const DB_VERSION: i64 = 4;
 const KEY_CACHE: usize = 64;
 const PENDING_LIMIT: i64 = 2048;
-const PENDING_BYTES: i64 = 16 * 1024 * 1024;
+const PENDING_BYTES: i64 = 32 * 1024 * 1024;
 const BOOTSTRAP: &[(&str, &str)] = &[
     (
         "field_add",

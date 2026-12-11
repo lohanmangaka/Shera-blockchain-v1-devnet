@@ -1,0 +1,118 @@
+# One simulated A/B pool. State cells hold the two reserves and the remaining
+# virtual inventory of each asset. Each asset has 65,536 units in this model.
+# The benchmark gives both callers access to the same simulated inventory.
+#
+# pub0 initializes once. Otherwise pub1 selects liquidity instead of a swap.
+# pub2 selects B-to-A for swaps or withdrawal for liquidity; zero selects the
+# other direction. pub3 is input (or delta A) and pub4 is output (or delta B).
+
+LOAD r7 pub0
+JUMP r7 initialize
+
+READ r0 0
+READ r1 1
+LOAD r2 pub3
+LOAD r3 pub4
+LOAD r7 1
+SUB r4 r2 r7
+RANGE_CHECK r4 16
+SUB r4 r3 r7
+RANGE_CHECK r4 16
+SUB r4 r0 r7
+RANGE_CHECK r4 16
+
+LOAD r7 pub1
+JUMP r7 liquidity_quote
+LOAD r7 pub2
+JUMP r7 swap_b_to_a
+LOAD r7 1
+JUMP r7 swap_quote
+
+swap_b_to_a:
+LOAD r4 r0
+LOAD r0 r1
+LOAD r1 r4
+
+swap_quote:
+# Floor(997 * input * reserve_out / (1000 * reserve_in + 997 * input)).
+MUL r4 997 r2
+MUL r5 1000 r0
+ADD r5 r4 r5
+MUL r6 r4 r1
+LOAD r7 1
+JUMP r7 check_quote
+
+liquidity_quote:
+# Quote the corresponding B amount at the current reserve ratio.
+LOAD r5 r0
+MUL r6 r2 r1
+
+check_quote:
+# Check the integer quotient using 0 <= remainder < denominator. The reserve
+# and amount bounds keep products below 2^43 and denominators below 2^27.
+MUL r4 r3 r5
+SUB r6 r6 r4
+RANGE_CHECK r6 27
+SUB r6 r5 r6
+LOAD r7 1
+SUB r6 r6 r7
+RANGE_CHECK r6 27
+
+LOAD r7 pub1
+JUMP r7 update_liquidity
+ADD r0 r2 r0
+SUB r1 r1 r3
+LOAD r7 pub2
+JUMP r7 restore_order
+LOAD r7 1
+JUMP r7 save
+
+restore_order:
+LOAD r4 r0
+LOAD r0 r1
+LOAD r1 r4
+LOAD r7 1
+JUMP r7 save
+
+update_liquidity:
+LOAD r7 pub2
+JUMP r7 remove_liquidity
+ADD r0 r2 r0
+ADD r1 r3 r1
+LOAD r7 1
+JUMP r7 save
+
+remove_liquidity:
+SUB r0 r0 r2
+SUB r1 r1 r3
+
+save:
+# Both reserves must remain in [1, 65,536]. The other two cells account for
+# the virtual assets outside the pool, so each operation preserves supply.
+LOAD r7 1
+SUB r4 r0 r7
+RANGE_CHECK r4 16
+SUB r4 r1 r7
+RANGE_CHECK r4 16
+WRITE 0 r0
+WRITE 1 r1
+LOAD r4 65536
+SUB r5 r4 r0
+SUB r6 r4 r1
+WRITE 2 r5
+WRITE 3 r6
+LOAD r7 1
+JUMP r7 done
+
+initialize:
+READ r0 0
+READ r1 1
+ASSERT r0 0
+ASSERT r1 0
+WRITE 0 30000
+WRITE 1 40000
+WRITE 2 35536
+WRITE 3 25536
+
+done:
+HALT

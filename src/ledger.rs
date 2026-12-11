@@ -537,7 +537,7 @@ impl Ledger {
         let mut statement = self
             .db
             .prepare_cached("SELECT bytes FROM blocks WHERE height>=? ORDER BY height LIMIT ?")?;
-        let mut rows = statement.query(params![i64::try_from(start)?, count])?;
+        let mut rows = statement.query(params![i64::try_from(start)?, i64::try_from(count)?])?;
         let mut headers = Vec::with_capacity(count as usize);
         while let Some(row) = rows.next()? {
             let stored: StoredCertificate = serde_json::from_slice(row.get_ref(0)?.as_blob()?)?;

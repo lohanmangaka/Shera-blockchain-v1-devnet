@@ -1,6 +1,6 @@
 //! Header synchronization anchored to a locally trusted checkpoint.
 use crate::{
-    chain::{CertifiedHeader, Genesis, Header, MAX_CERT_BYTES, VERSION},
+    chain::{CertifiedHeader, Genesis, Header, MAX_CERT_BYTES, VERSION, ValidatorSet},
     transport::get_bounded,
     types::Id,
 };
@@ -12,6 +12,7 @@ pub struct LightClient {
     pub genesis: Genesis,
     pub genesis_hash: Id,
     pub header: Header,
+    pub committee: ValidatorSet,
 }
 impl LightClient {
     #[cfg(feature = "node")]
@@ -19,10 +20,12 @@ impl LightClient {
         let db =
             crate::ledger::Ledger::initialize(std::path::Path::new(":memory:"), genesis.clone())?;
         let header = db.head()?;
+        let committee = genesis.committee();
         Ok(Self {
             genesis,
             genesis_hash: header.id()?,
             header,
+            committee,
         })
     }
     pub fn update(&mut self, client: &Agent, peer: &str) -> Result<()> {
@@ -30,6 +33,16 @@ impl LightClient {
     }
     pub fn update_bounded(&mut self, client: &Agent, peer: &str, max_headers: u64) -> Result<()> {
         self.check_checkpoint()?;
+        if let Some(rules) = &self.genesis.staking {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis();
+            ensure!(
+                now.saturating_sub(u128::from(self.header.time))
+                    < u128::from(rules.withdrawal_delay_ms),
+                "light checkpoint is older than the withdrawal delay"
+            );
+        }
         ensure!(
             (1..=4096).contains(&max_headers),
             "header sync limit outside 1..=4096"
@@ -50,7 +63,7 @@ impl LightClient {
                 &format!("header/{height}"),
                 MAX_CERT_BYTES + 65536,
             )?;
-            next.verify(&self.header, &self.genesis)?;
+            self.committee = next.verify(&self.header, &self.genesis, &self.committee)?;
             self.header = next.header;
         }
         if self.header.height == remote.height {
@@ -64,9 +77,15 @@ impl LightClient {
             self.header.protocol == VERSION && self.header.genesis == self.genesis.id()?,
             "inconsistent light checkpoint"
         );
+        self.committee.validate()?;
+        ensure!(
+            self.committee.id()? == self.header.next_validators,
+            "checkpoint has an incorrect validator set"
+        );
         if self.header.height == 0 {
             ensure!(
-                self.header.id()? == self.genesis_hash,
+                self.header.id()? == self.genesis_hash
+                    && self.committee == self.genesis.committee(),
                 "inconsistent genesis checkpoint"
             );
         }

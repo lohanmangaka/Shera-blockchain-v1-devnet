@@ -11,13 +11,14 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use crt_zkvm::{
-    auth::{PublicKey, SigningKey},
+    auth::SigningKey,
     chain::{Action, Genesis, Intent, MAX_TX_BYTES, Policy, Receipt, Scope, SignedTx, Validator},
     circuit::{self, MAX_SOURCE},
     identity::{Credential, Enrollment, HolderSecret, Presentation, Request},
     ledger::{self, Ledger},
     network::{self, LightClient},
     proof::{self, MAX_PROOF, VerificationKey},
+    staking::{self, DEFAULT_WITHDRAWAL_MS, StakeRules},
     types::{
         Amount, Id, NATIVE, SUPPLY, UNIT, address, format_units, parse_units, public, read_json,
         read_limited, valid_name,
@@ -134,16 +135,11 @@ enum Command {
         command: NodeCommand,
     },
     /// Generate local validator directories and a shared genesis.
-    Devnet {
-        directory: PathBuf,
-        #[arg(long, default_value_t = 4)]
-        validators: usize,
-        #[arg(long, default_value_t = 30303)]
-        base_port: u16,
-        #[arg(long, default_value_t = 12)]
-        block_seconds: u64,
-        #[arg(long, default_value = "shera-dev")]
-        chain_id: String,
+    Devnet(DevnetArgs),
+    /// Bond funds to join the validator set or withdraw an expired bond.
+    Stake {
+        #[command(subcommand)]
+        command: StakeCommand,
     },
     /// Follow finality certificates and verify account or registry data.
     Light {
@@ -167,6 +163,55 @@ enum Command {
         #[arg(long, default_value_t = 256)]
         batch_size: usize,
     },
+}
+
+#[derive(Args)]
+struct DevnetArgs {
+    directory: PathBuf,
+    #[arg(long, default_value_t = 4)]
+    validators: usize,
+    #[arg(long, default_value_t = 30303)]
+    base_port: u16,
+    #[arg(long, conflicts_with = "block_millis")]
+    block_seconds: Option<u64>,
+    #[arg(long, visible_alias = "block-ms")]
+    block_millis: Option<u64>,
+    #[arg(long, default_value = "shera-dev")]
+    chain_id: String,
+    #[arg(long, default_value_t = 16)]
+    epoch_blocks: u64,
+    #[arg(long, default_value_t = 100)]
+    minimum_bond: u64,
+    #[arg(long)]
+    fixed_committee: bool,
+}
+#[derive(Subcommand)]
+enum StakeCommand {
+    Bond {
+        #[arg(long)]
+        validator_wallet: String,
+        #[arg(long)]
+        amount: String,
+        #[arg(long)]
+        listen: Option<SocketAddr>,
+        #[command(flatten)]
+        tx: TxArgs,
+    },
+    Unbond {
+        validator: Id,
+        #[command(flatten)]
+        tx: TxArgs,
+    },
+    Withdraw {
+        validator: Id,
+        #[command(flatten)]
+        tx: TxArgs,
+    },
+    Info {
+        validator: Id,
+    },
+    List,
+    Validators,
 }
 
 #[derive(Args, Default)]
@@ -456,14 +501,16 @@ struct Config {
 struct ChainConfig {
     chain_id: String,
     timestamp: u64,
-    block_seconds: u64,
+    block_millis: u64,
+    staking: Option<StakeRules>,
 }
 impl Default for ChainConfig {
     fn default() -> Self {
         Self {
             chain_id: "shera-dev".to_owned(),
-            timestamp: 1_700_000_000,
-            block_seconds: 0,
+            timestamp: 1_700_000_000_000,
+            block_millis: 0,
+            staking: None,
         }
     }
 }
@@ -515,29 +562,44 @@ impl App {
     fn ledger(&self) -> Result<Ledger> {
         Ledger::open(&self.db)
     }
-    fn genesis(&self, chain_id: String, validator_keys: Vec<PublicKey>) -> Result<Genesis> {
+    fn genesis(&self, chain_id: String, validators: Vec<Validator>) -> Result<Genesis> {
         valid_name(&chain_id)?;
         let default = address(public(&self.keys.ensure(DEFAULT)?));
         let faucet = address(public(&self.keys.ensure(FAUCET)?));
         let maintenance = address(public(&self.keys.ensure(TREASURY)?));
-        let allocations = BTreeMap::from([
+        let mut allocations = BTreeMap::from([
             (default, Amount(1_000_000 * UNIT)),
             (faucet, Amount(10_000_000 * UNIT)),
             (maintenance, Amount(SUPPLY - 11_000_000 * UNIT)),
         ]);
+        if self.config.chain.staking.is_some() {
+            for validator in &validators {
+                let locked = u128::from(validator.power) * UNIT;
+                let treasury = allocations
+                    .get_mut(&maintenance)
+                    .expect("allocated treasury");
+                treasury.0 = treasury
+                    .0
+                    .checked_sub(locked)
+                    .context("initial validator bonds exceed treasury")?;
+                let account = allocations.entry(address(validator.key)).or_default();
+                account.0 = account
+                    .0
+                    .checked_add(locked)
+                    .context("validator allocation overflow")?;
+            }
+        }
         Ok(Genesis {
             protocol: crt_zkvm::chain::VERSION,
             chain_id,
             timestamp: self.config.chain.timestamp,
-            block_seconds: self.config.chain.block_seconds,
+            block_millis: self.config.chain.block_millis,
+            staking: self.config.chain.staking.clone(),
             allocations,
             maintenance,
             faucet: Some(faucet),
             faucet_limit: Amount(100_000 * UNIT),
-            validators: validator_keys
-                .into_iter()
-                .map(|key| Validator::new(key, 1))
-                .collect(),
+            validators,
         })
     }
     fn init(
@@ -566,7 +628,17 @@ impl App {
             let key = self.keys.ensure(VALIDATOR)?;
             Ledger::initialize(
                 &self.db,
-                self.genesis(id, vec![key.verifying_key().clone()])?,
+                self.genesis(
+                    id,
+                    vec![Validator::new(
+                        key.verifying_key().clone(),
+                        self.config
+                            .chain
+                            .staking
+                            .as_ref()
+                            .map_or(1, |r| (r.minimum_bond.0 / UNIT) as u64),
+                    )],
+                )?,
             )?
         };
         if let Some(file) = export {
@@ -620,7 +692,7 @@ impl App {
         };
         let signers: Vec<_> = keys.iter().collect();
         let defer =
-            tx.out.is_none() && (!tx.peer.is_empty() || ledger.genesis().validators.len() > 1);
+            tx.out.is_none() && (!tx.peer.is_empty() || ledger.committee()?.members.len() > 1);
         let envelope =
             ledger.prepare_transaction(intent, &signers, &witness, &policy_witness, defer)?;
         if let Some(out) = tx.out {
@@ -651,7 +723,7 @@ impl App {
             return Ok(());
         }
         let mut ledger = self.ledger()?;
-        if ledger.genesis().validators.len() == 1 && self.keys.exists(VALIDATOR)? {
+        if ledger.committee()?.members.len() == 1 && self.keys.exists(VALIDATOR)? {
             let key = self.keys.load(VALIDATOR)?;
             let (_, r) = ledger.seal(&key, vec![tx])?;
             return print_json(&r[0]);
@@ -843,13 +915,8 @@ pub fn run() -> Result<()> {
                 print_json(&head)
             }
         },
-        Command::Devnet {
-            directory,
-            validators,
-            base_port,
-            block_seconds,
-            chain_id,
-        } => devnet(&directory, validators, base_port, block_seconds, chain_id),
+        Command::Devnet(args) => devnet(args),
+        Command::Stake { command } => stake_command(&app, command),
         Command::Light { command } => light(command),
         Command::Proof { command } => detached(&app, command),
         Command::Identity { command } => identity_command(&app, command),
@@ -918,7 +985,7 @@ fn wallet_command(app: &App, command: WalletCommand) -> Result<()> {
             if let Some(out) = out {
                 wallet::write_secret(&out, &key)?;
             } else {
-                print!("{}", &*wallet::encode(&key));
+                print!("{}", *wallet::encode(&key));
             }
             Ok(())
         }
@@ -974,16 +1041,87 @@ fn query(app: &App, command: QueryCommand) -> Result<()> {
         } => print_json(&l.path(height.unwrap_or(l.head()?.height), key, registry)?),
     }
 }
-fn devnet(dir: &Path, count: usize, base_port: u16, seconds: u64, chain_id: String) -> Result<()> {
+fn stake_command(app: &App, command: StakeCommand) -> Result<()> {
+    match command {
+        StakeCommand::Bond {
+            validator_wallet,
+            amount,
+            listen,
+            tx,
+        } => {
+            let key = app.keys.load(&validator_wallet)?;
+            let owner = tx
+                .account
+                .unwrap_or(app.keys.resolve(tx.from.as_deref().unwrap_or(DEFAULT))?);
+            let g = app.ledger()?.id();
+            let possession = key.sign(staking::possession_message(
+                g,
+                owner,
+                key.verifying_key().id(),
+                listen,
+            ));
+            let action = Action::Bond {
+                validator_key: key.verifying_key().clone(),
+                amount: Amount(parse_units(&amount, 18)?),
+                possession,
+                peer: listen,
+            };
+            app.transact(action, tx, Vec::new(), DEFAULT)
+        }
+        StakeCommand::Unbond { validator, tx } => {
+            app.transact(Action::Unbond { validator }, tx, Vec::new(), DEFAULT)
+        }
+        StakeCommand::Withdraw { validator, tx } => {
+            app.transact(Action::Withdraw { validator }, tx, Vec::new(), DEFAULT)
+        }
+        StakeCommand::Info { validator } => print_json(
+            &app.ledger()?
+                .bond(validator)?
+                .context("unknown validator bond")?,
+        ),
+        StakeCommand::List => print_json(&app.ledger()?.bonds()?),
+        StakeCommand::Validators => print_json(&app.ledger()?.committee()?),
+    }
+}
+fn devnet(args: DevnetArgs) -> Result<()> {
+    let DevnetArgs {
+        directory,
+        validators: count,
+        base_port,
+        block_seconds,
+        block_millis,
+        chain_id,
+        epoch_blocks,
+        minimum_bond,
+        fixed_committee,
+    } = args;
+    let dir = &directory;
+    let interval = if let Some(seconds) = block_seconds {
+        seconds
+            .checked_mul(1000)
+            .context("block interval overflows")?
+    } else {
+        block_millis.unwrap_or(12_000)
+    };
     valid_name(&chain_id)?;
     ensure!(
         (1..=crt_zkvm::chain::MAX_VALIDATORS).contains(&count),
         "invalid validator count"
     );
     ensure!(
-        (1..=3600).contains(&seconds),
-        "block interval must be between 1 and 3600 seconds"
+        (50..=3_600_000).contains(&interval),
+        "block interval must be between 50 and 3600000 milliseconds"
     );
+    let rules = (!fixed_committee).then_some(StakeRules {
+        epoch_blocks,
+        minimum_bond: Amount(u128::from(minimum_bond) * UNIT),
+        withdrawal_delay_ms: DEFAULT_WITHDRAWAL_MS
+            .max(interval.saturating_mul(epoch_blocks).saturating_mul(2)),
+    });
+    if let Some(rules) = &rules {
+        rules.validate(interval)?;
+    }
+    let initial = rules.as_ref().map_or(1, |_| minimum_bond);
     ensure!(
         base_port != 0 && base_port.checked_add(count as u16 - 1).is_some(),
         "invalid port range"
@@ -998,7 +1136,8 @@ fn devnet(dir: &Path, count: usize, base_port: u16, seconds: u64, chain_id: Stri
             chain: ChainConfig {
                 chain_id: chain_id.clone(),
                 timestamp,
-                block_seconds: seconds,
+                block_millis: interval,
+                staking: rules,
             },
             ..Default::default()
         },
@@ -1009,8 +1148,9 @@ fn devnet(dir: &Path, count: usize, base_port: u16, seconds: u64, chain_id: Stri
         let root = dir.join(format!("node-{i}"));
         fs::create_dir(&root)?;
         let db = root.join("shera.db");
-        pubs.push(Keys::for_db(&db).create(VALIDATOR)?.verifying_key().clone());
         let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port + i as u16);
+        let key = Keys::for_db(&db).create(VALIDATOR)?;
+        pubs.push(Validator::new(key.verifying_key().clone(), initial).with_peer(Some(bind)));
         nodes.push((root, db, bind));
     }
     let genesis = client.genesis(chain_id, pubs)?;
@@ -1258,7 +1398,8 @@ fn bench(samples: usize, batch_size: usize) -> Result<()> {
         protocol: crt_zkvm::chain::VERSION,
         chain_id: "shera-bench".into(),
         timestamp: 42,
-        block_seconds: 0,
+        block_millis: 0,
+        staking: None,
         validators: vec![Validator::new(validator.verifying_key().clone(), 1)],
         allocations: BTreeMap::from([(sender_addr, Amount(SUPPLY))]),
         maintenance: sender_addr,

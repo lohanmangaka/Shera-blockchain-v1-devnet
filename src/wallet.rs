@@ -118,7 +118,7 @@ pub fn decode(text: &str) -> Result<SigningKey> {
 pub fn encode(key: &SigningKey) -> Zeroizing<String> {
     let seed = key.export_seed();
     let hex_seed = Zeroizing::new(hex::encode(seed.as_ref()));
-    Zeroizing::new(format!("{SEED_PREFIX}{}\n", &*hex_seed))
+    Zeroizing::new(format!("{SEED_PREFIX}{}\n", *hex_seed))
 }
 pub fn write_secret(dest: &Path, key: &SigningKey) -> Result<()> {
     write_private(dest, encode(key).as_bytes())

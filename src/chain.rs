@@ -1,5 +1,8 @@
 //! Wire types and consensus rules shared by full nodes and light clients.
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+};
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -9,11 +12,12 @@ use crate::{
     auth::MAX_APPROVAL_BYTES,
     circuit::{MAX_PUBLIC, MAX_SOURCE, STATE_CELLS},
     proof::{MAX_PROOF, VerificationKey},
-    types::{NATIVE, UNIT, address},
+    types::{NATIVE, address},
 };
 use crate::{
     auth::{MAX_VOTE_BYTES, PublicKey, Signature, SigningKey},
-    types::{Amount, GWEI, Id, SUPPLY, digest, hash, public, valid_name},
+    staking::StakeRules,
+    types::{Amount, GWEI, Id, SUPPLY, UNIT, digest, hash, public, valid_name},
 };
 
 pub const VERSION: u16 = 2;
@@ -36,6 +40,8 @@ pub struct Validator {
     pub key: Id,
     pub power: u64,
     pub public_key: PublicKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<SocketAddr>,
 }
 impl Validator {
     pub fn new(public_key: PublicKey, power: u64) -> Self {
@@ -43,7 +49,12 @@ impl Validator {
             key: public_key.id(),
             power,
             public_key,
+            peer: None,
         }
+    }
+    pub fn with_peer(mut self, peer: Option<SocketAddr>) -> Self {
+        self.peer = peer;
+        self
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,8 +63,10 @@ pub struct Genesis {
     pub protocol: u16,
     pub chain_id: String,
     pub timestamp: u64,
-    pub block_seconds: u64,
+    pub block_millis: u64,
     pub validators: Vec<Validator>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staking: Option<StakeRules>,
     pub allocations: BTreeMap<Id, Amount>,
     pub maintenance: Id,
     pub faucet: Option<Id>,
@@ -66,24 +79,23 @@ impl Genesis {
             "this binary expects an ML-DSA protocol {VERSION} genesis"
         );
         valid_name(&self.chain_id)?;
+        self.committee().validate()?;
         ensure!(
-            !self.validators.is_empty() && self.validators.len() <= MAX_VALIDATORS,
-            "invalid validator count"
-        );
-        ensure!(
-            self.block_seconds <= 3600 && (self.validators.len() == 1 || self.block_seconds > 0),
+            self.block_millis <= 3_600_000 && (self.validators.len() == 1 || self.block_millis > 0),
             "invalid block interval"
         );
-        let mut keys = BTreeSet::new();
-        for v in &self.validators {
-            ensure!(
-                v.power > 0 && keys.insert(v.key),
-                "duplicate or zero-power validator"
-            );
-            ensure!(
-                v.key == v.public_key.id(),
-                "validator key fingerprint mismatch"
-            );
+        if let Some(staking) = &self.staking {
+            ensure!(self.block_millis > 0, "staking requires a timed network");
+            staking.validate(self.block_millis)?;
+            for validator in &self.validators {
+                let stake = u128::from(validator.power) * UNIT;
+                let owner = crate::types::address(validator.key);
+                ensure!(
+                    stake >= staking.minimum_bond.0
+                        && self.allocations.get(&owner).is_some_and(|v| v.0 >= stake),
+                    "genesis validator is missing its initial stake"
+                );
+            }
         }
         ensure!(
             !self.allocations.is_empty() && self.allocations.len() <= 4096,
@@ -117,13 +129,47 @@ impl Genesis {
     pub fn id(&self) -> Result<Id> {
         digest("Shera v2 genesis parameters", self)
     }
+    pub fn committee(&self) -> ValidatorSet {
+        ValidatorSet {
+            members: self.validators.clone(),
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidatorSet {
+    pub members: Vec<Validator>,
+}
+impl ValidatorSet {
+    pub fn id(&self) -> Result<Id> {
+        digest("Shera v2 active validator set", self)
+    }
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.members.is_empty() && self.members.len() <= MAX_VALIDATORS,
+            "invalid validator count"
+        );
+        let mut keys = BTreeSet::new();
+        for v in &self.members {
+            ensure!(
+                v.power > 0 && keys.insert(v.key),
+                "duplicate or zero-power validator"
+            );
+            ensure!(
+                v.key == v.public_key.id(),
+                "validator key fingerprint mismatch"
+            );
+            crate::staking::validate_peer(v.peer)?;
+        }
+        Ok(())
+    }
     pub fn leader(&self, height: u64, round: u32) -> Id {
-        let count = self.validators.len() as u64;
+        let count = self.members.len() as u64;
         let index = (height.saturating_sub(1) % count + u64::from(round)) % count;
-        self.validators[index as usize].key
+        self.members[index as usize].key
     }
     fn validator(&self, key: Id) -> Result<&Validator> {
-        self.validators
+        self.members
             .iter()
             .find(|v| v.key == key)
             .ok_or_else(|| anyhow::anyhow!("unknown validator"))
@@ -147,7 +193,7 @@ impl Genesis {
     ) -> Result<()> {
         ensure!(round >= header.round, "vote round predates block");
 
-        let total: u128 = self.validators.iter().map(|v| u128::from(v.power)).sum();
+        let total: u128 = self.members.iter().map(|v| u128::from(v.power)).sum();
         let mut signed = 0;
         let message = header.vote_message(round, phase)?;
         for approval in checked_approvals(cert, MAX_VALIDATORS)? {
@@ -204,6 +250,8 @@ pub struct Header {
     pub parent: Id,
     pub time: u64,
     pub producer: Id,
+    pub validators: Id,
+    pub next_validators: Id,
     pub state_root: Id,
     pub registry_root: Id,
     pub tx_root: Id,
@@ -238,7 +286,12 @@ impl Header {
             Ok(fee.saturating_sub(adj).max(GWEI))
         }
     }
-    pub fn verify_child(&self, parent: &Header, genesis: &Genesis) -> Result<()> {
+    pub fn verify_child(
+        &self,
+        parent: &Header,
+        genesis: &Genesis,
+        current: &ValidatorSet,
+    ) -> Result<()> {
         let height = parent
             .height
             .checked_add(1)
@@ -251,7 +304,11 @@ impl Header {
             "block does not extend the certified parent"
         );
         ensure!(
-            self.producer == genesis.leader(height, self.round),
+            self.validators == parent.next_validators && self.validators == current.id()?,
+            "unexpected parent validator set"
+        );
+        ensure!(
+            self.producer == current.leader(height, self.round),
             "unexpected proposer"
         );
         ensure!(
@@ -262,7 +319,7 @@ impl Header {
             self.time
                 >= parent
                     .time
-                    .checked_add(genesis.block_seconds)
+                    .checked_add(genesis.block_millis)
                     .ok_or_else(|| anyhow::anyhow!("time overflow"))?,
             "block timestamp precedes its slot"
         );
@@ -271,6 +328,33 @@ impl Header {
             "too many transactions"
         );
         Ok(())
+    }
+    pub fn next_committee(
+        &self,
+        g: &Genesis,
+        current: &ValidatorSet,
+        changes: Option<&ValidatorSet>,
+    ) -> Result<ValidatorSet> {
+        if let Some(next) = changes {
+            ensure!(
+                g.staking
+                    .as_ref()
+                    .is_some_and(|s| s.epoch_ends_at(self.height)),
+                "validator changes are only allowed at an epoch boundary"
+            );
+            next.validate()?;
+            ensure!(
+                next.id()? == self.next_validators && self.next_validators != self.validators,
+                "incorrect announced committee"
+            );
+            Ok(next.clone())
+        } else {
+            ensure!(
+                self.next_validators == self.validators,
+                "missing committee announcement"
+            );
+            Ok(current.clone())
+        }
     }
     pub fn anchor(&self) -> Result<Anchor> {
         Ok(Anchor {
@@ -305,6 +389,8 @@ pub struct Block {
     pub proposal: Option<Approval>,
     pub certificate: Vec<Approval>,
     pub final_round: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_committee: Option<ValidatorSet>,
 }
 #[cfg(feature = "node")]
 impl Block {
@@ -324,8 +410,13 @@ impl Block {
         );
         Ok(())
     }
-    pub fn check_proposal(&self, parent: &Header, genesis: &Genesis) -> Result<()> {
-        self.header.verify_child(parent, genesis)?;
+    pub fn check_proposal(
+        &self,
+        parent: &Header,
+        genesis: &Genesis,
+        current: &ValidatorSet,
+    ) -> Result<()> {
+        self.header.verify_child(parent, genesis, current)?;
         let sig = self
             .proposal
             .as_ref()
@@ -334,15 +425,22 @@ impl Block {
             sig.key == self.header.producer,
             "proposer signature uses another key"
         );
-        genesis.verify_validator(sig, self.header.proposal_message()?)?;
+        current.verify_validator(sig, self.header.proposal_message()?)?;
+        self.header
+            .next_committee(genesis, current, self.next_committee.as_ref())?;
         self.check_body()
     }
-    pub fn verify_certified(&self, parent: &Header, genesis: &Genesis) -> Result<()> {
-        self.check_proposal(parent, genesis)?;
+    pub fn verify_certified(
+        &self,
+        parent: &Header,
+        genesis: &Genesis,
+        current: &ValidatorSet,
+    ) -> Result<()> {
+        self.check_proposal(parent, genesis, current)?;
         let round = self
             .final_round
             .ok_or_else(|| anyhow::anyhow!("missing precommit round"))?;
-        genesis.verify_votes(&self.header, round, Phase::Precommit, &self.certificate)
+        current.verify_votes(&self.header, round, Phase::Precommit, &self.certificate)
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -352,6 +450,8 @@ pub struct CertifiedHeader {
     pub proposal: Approval,
     pub certificate: Vec<Approval>,
     pub final_round: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_committee: Option<ValidatorSet>,
 }
 #[cfg(feature = "node")]
 impl TryFrom<&Block> for CertifiedHeader {
@@ -364,6 +464,7 @@ impl TryFrom<&Block> for CertifiedHeader {
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("missing proposer signature"))?,
             certificate: b.certificate.clone(),
+            next_committee: b.next_committee.clone(),
             final_round: b
                 .final_round
                 .ok_or_else(|| anyhow::anyhow!("missing precommit round"))?,
@@ -371,19 +472,26 @@ impl TryFrom<&Block> for CertifiedHeader {
     }
 }
 impl CertifiedHeader {
-    pub fn verify(&self, parent: &Header, genesis: &Genesis) -> Result<()> {
-        self.header.verify_child(parent, genesis)?;
+    pub fn verify(
+        &self,
+        parent: &Header,
+        genesis: &Genesis,
+        current: &ValidatorSet,
+    ) -> Result<ValidatorSet> {
+        self.header.verify_child(parent, genesis, current)?;
         ensure!(
             self.proposal.key == self.header.producer,
             "unexpected proposer key"
         );
-        genesis.verify_validator(&self.proposal, self.header.proposal_message()?)?;
-        genesis.verify_votes(
+        current.verify_validator(&self.proposal, self.header.proposal_message()?)?;
+        current.verify_votes(
             &self.header,
             self.final_round,
             Phase::Precommit,
             &self.certificate,
-        )
+        )?;
+        self.header
+            .next_committee(genesis, current, self.next_committee.as_ref())
     }
 }
 
@@ -422,8 +530,8 @@ mod node {
         pub votes: Vec<Approval>,
     }
     impl PrevoteCertificate {
-        pub fn verify(&self, g: &Genesis, h: &Header) -> Result<()> {
-            g.verify_votes(h, self.round, Phase::Prevote, &self.votes)
+        pub fn verify(&self, current: &ValidatorSet, h: &Header) -> Result<()> {
+            current.verify_votes(h, self.round, Phase::Prevote, &self.votes)
         }
     }
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -433,13 +541,13 @@ mod node {
         pub prevotes: PrevoteCertificate,
     }
     impl LockedBlock {
-        pub fn verify(&self, parent: &Header, g: &Genesis) -> Result<()> {
+        pub fn verify(&self, parent: &Header, g: &Genesis, current: &ValidatorSet) -> Result<()> {
             ensure!(
                 self.block.certificate.is_empty() && self.block.final_round.is_none(),
                 "locked block already finalized"
             );
-            self.block.check_proposal(parent, g)?;
-            self.prevotes.verify(g, &self.block.header)
+            self.block.check_proposal(parent, g, current)?;
+            self.prevotes.verify(current, &self.block.header)
         }
     }
 
@@ -463,15 +571,15 @@ mod node {
                 ],
             ))
         }
-        pub fn verify(&self, parent: &Header, g: &Genesis) -> Result<()> {
+        pub fn verify(&self, parent: &Header, g: &Genesis, current: &ValidatorSet) -> Result<()> {
             ensure!(
                 self.block.certificate.is_empty() && self.block.final_round.is_none(),
                 "proposal already finalized"
             );
-            let expected = g.leader(self.block.header.height, self.round);
+            let expected = current.leader(self.block.header.height, self.round);
             ensure!(self.approval.key == expected, "unexpected round proposer");
             let certified = self.justification.as_ref().map(|p| p.round);
-            g.verify_validator(
+            current.verify_validator(
                 &self.approval,
                 Self::message(self.round, &self.block, certified)?,
             )?;
@@ -481,14 +589,14 @@ mod node {
                         qc.round < self.round,
                         "proposal justification must predate the round"
                     );
-                    qc.verify(g, &self.block.header)?;
+                    qc.verify(current, &self.block.header)?;
                 }
                 None => ensure!(
                     self.block.header.round == self.round,
                     "older block requires a prevote certificate"
                 ),
             }
-            self.block.check_proposal(parent, g)
+            self.block.check_proposal(parent, g, current)
         }
     }
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -651,6 +759,18 @@ mod node {
         SetPolicy {
             policy: Option<Policy>,
         },
+        Bond {
+            validator_key: PublicKey,
+            amount: Amount,
+            possession: Signature,
+            peer: Option<SocketAddr>,
+        },
+        Unbond {
+            validator: Id,
+        },
+        Withdraw {
+            validator: Id,
+        },
     }
     impl Action {
         pub fn validate_shape(&self) -> Result<()> {
@@ -696,6 +816,14 @@ mod node {
                         "too many public values"
                     );
                 }
+                Self::Bond { amount, peer, .. } => {
+                    ensure!(
+                        amount.0 > 0 && amount.0.is_multiple_of(UNIT),
+                        "validator bond must be whole SHERA"
+                    );
+                    crate::staking::validate_peer(*peer)?;
+                }
+                Self::Unbond { .. } | Self::Withdraw { .. } => {}
                 Self::SetPolicy { policy } => {
                     if let Some(p) = policy {
                         p.validate()?
@@ -714,7 +842,10 @@ mod node {
                         .ok_or_else(|| anyhow::anyhow!("call needs a registered template"))?;
                     21_000 + 700 + PROOF_GAS + 20_800 * u64::from(t.cells) + 10 * u64::from(t.steps)
                 }
-                Self::SetPolicy { .. } => 41_000,
+                Self::SetPolicy { .. }
+                | Self::Bond { .. }
+                | Self::Unbond { .. }
+                | Self::Withdraw { .. } => 41_000,
             };
             Ok(base + if policy_proof { PROOF_GAS } else { 0 })
         }
@@ -728,6 +859,9 @@ mod node {
                 Self::Deploy { .. } => (3, 0),
                 Self::Call { .. } => (4, 0),
                 Self::SetPolicy { .. } => (5, 0),
+                Self::Bond { amount, .. } => (6, amount.0),
+                Self::Unbond { .. } => (7, 0),
+                Self::Withdraw { .. } => (8, 0),
             };
             std::iter::once(kind)
                 .chain((0..4).map(|i| u64::from((n >> (32 * i)) as u32)))

@@ -23,7 +23,8 @@ fn genesis(validators: &[SigningKey], owner: &SigningKey) -> Genesis {
         protocol: crt_zkvm::chain::VERSION,
         chain_id: "test-devnet".into(),
         timestamp: 1_700_000_000,
-        block_seconds: if validators.len() == 1 { 0 } else { 1 },
+        block_millis: if validators.len() == 1 { 0 } else { 1 },
+        staking: None,
         validators: validators
             .iter()
             .map(|key| Validator::new(key.verifying_key().clone(), 1))
@@ -298,7 +299,7 @@ fn validators_and_light_client_agree_on_finalized_roots() {
     block.certificate = cert;
     CertifiedHeader::try_from(&block)
         .unwrap()
-        .verify(&light.header, &g)
+        .verify(&light.header, &g, &light.committee)
         .unwrap();
     for node in &mut nodes {
         node.accept(&block).unwrap();

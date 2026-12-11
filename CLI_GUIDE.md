@@ -80,6 +80,21 @@ shera --config localnet/config.toml wallet balance --wallet alice
 
 Use `--out signed.json` to prepare an envelope for later submission with `shera submit signed.json --peer 127.0.0.1:30304`. Transactions expire when their parent is finalized into a different tip. Build a fresh envelope against the new tip if the transaction misses its block.
 
+### Enroll a validator
+
+Generated networks support staking. Use `--block-ms 600` to choose a shorter block interval, `--epoch-blocks 8` for an eight-block epoch, or `--fixed-committee` for genesis-only membership.
+
+```bash
+shera --config localnet/config.toml wallet create --name newcomer
+shera --config localnet/config.toml stake bond --validator-wallet newcomer --amount 300 \
+  --listen 127.0.0.1:30307 --peer 127.0.0.1:30303
+shera -d newcomer.db init --genesis localnet/genesis.json
+shera -d newcomer.db --wallet-dir localnet/wallets node serve --validator newcomer \
+  --listen 127.0.0.1:30307 --peer 127.0.0.1:30303
+```
+
+The node follows the chain in standby until its bonded key joins the certified committee. Compare `stake list` and `stake validators` to see pending candidates and current voters. Other nodes discover the elected validator's signed listen address. Use `stake unbond <key-id>` and then `stake withdraw <key-id>` after the finalized exit and its withdrawal delay. The bond owner signs both actions.
+
 ### Observer and light client
 
 ```bash

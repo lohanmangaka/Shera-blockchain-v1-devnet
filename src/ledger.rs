@@ -17,7 +17,8 @@ use crate::{
     circuit::{self, Environment, Program, STATE_CELLS},
     merkle::{self, Path as MerklePath, Trie},
     proof::{self, Call, PreparedCircuit, Transfer},
-    types::{Amount, GWEI, Id, NATIVE, address, hash, public},
+    staking::{self, Bond, Exit, StakeRules},
+    types::{Amount, GWEI, Id, NATIVE, UNIT, address, hash, public},
 };
 
 const SCHEMA:&str="
@@ -35,7 +36,7 @@ CREATE TABLE IF NOT EXISTS proposals (
 CREATE TABLE IF NOT EXISTS locks (height INTEGER PRIMARY KEY, bytes BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS pending (seq INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE, bytes BLOB NOT NULL);";
 
-const DB_VERSION: i64 = 3;
+const DB_VERSION: i64 = 4;
 const KEY_CACHE: usize = 64;
 const PENDING_LIMIT: i64 = 2048;
 const PENDING_BYTES: i64 = 16 * 1024 * 1024;
@@ -191,6 +192,64 @@ fn save_template(tree: &Trie<'_>, root: &mut Id, t: &Template) -> Result<()> {
     set_value(tree, root, t.id, t)?;
     merkle::record(tree.db, "template", &t.id.to_string(), t)
 }
+pub fn bond_key(validator: Id) -> Id {
+    hash("Shera v2 validator bond", &[&validator.0])
+}
+fn bond(tree: &Trie<'_>, root: Id, validator: Id) -> Result<Option<Bond>> {
+    get_value(tree, root, bond_key(validator))
+}
+fn save_bond(tree: &Trie<'_>, root: &mut Id, key: Id, record: &Bond) -> Result<()> {
+    set_value(tree, root, bond_key(key), record)?;
+    if record.amount.0 == 0 {
+        tree.db.execute(
+            "DELETE FROM listing WHERE kind='bond' AND id=?",
+            [key.to_string()],
+        )?;
+    } else {
+        merkle::record(tree.db, "bond", &key.to_string(), record)?;
+    }
+    Ok(())
+}
+fn settle_epoch(
+    tree: &Trie<'_>,
+    state: &mut Id,
+    rules: Option<&StakeRules>,
+    height: u64,
+    time: u64,
+    current: &ValidatorSet,
+) -> Result<Option<ValidatorSet>> {
+    let Some(rules) = rules.filter(|r| r.epoch_ends_at(height)) else {
+        return Ok(None);
+    };
+    let target = height.checked_add(1).context("stake height exhausted")?;
+    let mut entries: Vec<Bond> = merkle::list(tree.db, "bond")?;
+    for entry in &mut entries {
+        if let Some(exit) = &mut entry.exit
+            && exit.inactive_from == target
+            && exit.withdraw_after.is_none()
+        {
+            exit.withdraw_after = Some(
+                time.checked_add(rules.withdrawal_delay_ms)
+                    .context("withdrawal timestamp overflows")?,
+            );
+            save_bond(tree, state, entry.validator_key.id(), entry)?;
+        }
+    }
+    let mut candidates = entries
+        .iter()
+        .filter(|b| b.active_at(target))
+        .map(Bond::validator)
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(!candidates.is_empty(), "no bonded validators would remain");
+    candidates.sort_by(|a, b| b.power.cmp(&a.power).then(a.key.cmp(&b.key)));
+    candidates.truncate(MAX_VALIDATORS);
+    candidates.sort_by_key(|v| v.key);
+    let candidate = ValidatorSet {
+        members: candidates,
+    };
+    candidate.validate()?;
+    Ok((candidate != *current).then_some(candidate))
+}
 fn synthesis(
     source: String,
     scope: Scope,
@@ -279,6 +338,25 @@ impl Ledger {
             for (a, n) in &genesis.allocations {
                 set_balance(&tree, &mut roots.state, *a, NATIVE, n.0)?;
             }
+            let committee = genesis.committee();
+            let set_id = committee.id()?;
+            if genesis.staking.is_some() {
+                for v in &committee.members {
+                    let owner = address(v.key);
+                    let locked = u128::from(v.power) * UNIT;
+                    sub_balance(&tree, &mut roots.state, owner, NATIVE, locked)?;
+                    let b = Bond {
+                        owner,
+                        validator_key: v.public_key.clone(),
+                        amount: Amount(locked),
+                        peer: v.peer,
+                        activates: 0,
+                        exit: None,
+                    };
+                    save_bond(&tree, &mut roots.state, v.key, &b)?;
+                }
+            }
+            set_metadata(&tx, "committee", &committee)?;
             for &(name, code) in BOOTSTRAP {
                 let program = resolve_program(&tree, roots.registry, code)?;
                 let t = synthesis(
@@ -301,6 +379,8 @@ impl Ledger {
                 parent: Id::default(),
                 time: genesis.timestamp,
                 producer: Id::default(),
+                validators: set_id,
+                next_validators: set_id,
                 state_root: roots.state,
                 registry_root: roots.registry,
                 tx_root: tx_root(&[])?,
@@ -318,6 +398,7 @@ impl Ledger {
                     proposal: None,
                     certificate: Vec::new(),
                     final_round: None,
+                    next_committee: None,
                 },
             )?;
             set_metadata(&tx, "genesis", &genesis)?;
@@ -358,6 +439,15 @@ impl Ledger {
     }
     pub fn head(&self) -> Result<Header> {
         metadata(&self.db, "head")
+    }
+    pub fn committee(&self) -> Result<ValidatorSet> {
+        metadata(&self.db, "committee")
+    }
+    pub fn bond(&self, id: Id) -> Result<Option<Bond>> {
+        bond(&Trie::new(&self.db), self.head()?.state_root, id)
+    }
+    pub fn bonds(&self) -> Result<Vec<Bond>> {
+        merkle::list(&self.db, "bond")
     }
     pub fn block(&self, height: u64) -> Result<Option<Block>> {
         load_row(
@@ -590,13 +680,18 @@ impl Ledger {
         transactions: Vec<SignedTx>,
     ) -> Result<(Block, Vec<Receipt>)> {
         ensure!(
-            self.genesis.validators.len() == 1,
+            self.committee()?.members.len() == 1,
             "use the network to form a multi-validator certificate"
         );
         let db = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let parent: Header = metadata(&db, "head")?;
+        let current: ValidatorSet = metadata(&db, "committee")?;
+        ensure!(
+            current.members.len() == 1,
+            "use the live committee to finalize a network block"
+        );
         let height = i64::try_from(parent.anchor()?.height)?;
         let reserved:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM proposals WHERE height=?1) OR EXISTS(SELECT 1 FROM votes WHERE height=?1)",[height],|r|r.get(0))?;
         ensure!(
@@ -607,20 +702,21 @@ impl Ledger {
             &db,
             &self.genesis,
             &parent,
+            &current,
             key,
             transactions,
-            ProposalTime {
+            AssemblyOptions {
                 now: next_time(&self.genesis, &parent)?,
                 round: 0,
+                skip_invalid: false,
             },
-            false,
         )?;
         block.certificate = vec![Approval::new(
             key,
             block.header.vote_message(0, Phase::Precommit)?,
         )];
         block.final_round = Some(0);
-        block.verify_certified(&parent, &self.genesis)?;
+        block.verify_certified(&parent, &self.genesis, &current)?;
         commit_block(&db, &block, &receipts)?;
         db.commit()?;
         Ok((block, receipts))
@@ -640,9 +736,10 @@ impl Ledger {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let parent: Header = metadata(&db, "head")?;
+        let current: ValidatorSet = metadata(&db, "committee")?;
         let height = parent.anchor()?.height;
         ensure!(
-            public(key) == self.genesis.leader(height, round),
+            public(key) == current.leader(height, round),
             "this validator is outside its round"
         );
         let h = i64::try_from(height)?;
@@ -657,7 +754,7 @@ impl Ledger {
             return Ok(serde_json::from_slice(&bytes)?);
         }
         let (block, justification) = if let Some(locked) = carry {
-            locked.verify(&parent, &self.genesis)?;
+            locked.verify(&parent, &self.genesis, &current)?;
             ensure!(
                 locked.prevotes.round < round,
                 "cannot re-propose from this or a later round"
@@ -670,10 +767,14 @@ impl Ledger {
                 &db,
                 &self.genesis,
                 &parent,
+                &current,
                 key,
                 txs,
-                ProposalTime { round, now: time },
-                true,
+                AssemblyOptions {
+                    round,
+                    now: time,
+                    skip_invalid: true,
+                },
             )?;
             db.execute_batch("ROLLBACK TO propose; RELEASE propose")?;
             (block, None)
@@ -696,12 +797,13 @@ impl Ledger {
         Ok(proposal)
     }
     pub fn prevote(&mut self, key: &SigningKey, proposal: &RoundProposal) -> Result<Approval> {
-        self.genesis.check_validator(public(key))?;
         let db = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let parent: Header = metadata(&db, "head")?;
-        proposal.verify(&parent, &self.genesis)?;
+        let current: ValidatorSet = metadata(&db, "committee")?;
+        current.check_validator(public(key))?;
+        proposal.verify(&parent, &self.genesis, &current)?;
         let block = &proposal.block;
         let header = &block.header;
         let height = i64::try_from(header.height)?;
@@ -720,7 +822,7 @@ impl Ledger {
                     "proposal does not match the validator lock"
                 );
             }
-            validate_for_vote(&db, &self.genesis, &parent, block)?;
+            validate_for_vote(&db, &self.genesis, &parent, &current, block)?;
             remember_vote(&db, height, round, Phase::Prevote, hash)?;
         }
         db.commit()?;
@@ -730,31 +832,39 @@ impl Ledger {
         ))
     }
     pub fn precommit(&mut self, key: &SigningKey, request: &PrecommitRequest) -> Result<Approval> {
-        self.genesis.check_validator(public(key))?;
+        self.precommit_proposal(key, &request.proposal, &request.prevotes)
+    }
+    pub(crate) fn precommit_proposal(
+        &mut self,
+        key: &SigningKey,
+        proposal: &RoundProposal,
+        prevotes: &PrevoteCertificate,
+    ) -> Result<Approval> {
         let db = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let parent: Header = metadata(&db, "head")?;
-        let proposal = &request.proposal;
-        proposal.verify(&parent, &self.genesis)?;
+        let current: ValidatorSet = metadata(&db, "committee")?;
+        current.check_validator(public(key))?;
+        proposal.verify(&parent, &self.genesis, &current)?;
         let block = &proposal.block;
         let header = &block.header;
         let height = i64::try_from(header.height)?;
         let round = proposal.round;
         let hash = header.id()?;
         ensure!(
-            request.prevotes.round == round,
+            prevotes.round == round,
             "prevote certificate is for another round"
         );
-        request.prevotes.verify(&self.genesis, header)?;
+        prevotes.verify(&current, header)?;
         if !has_vote(&db, height, round, Phase::Precommit, hash)? {
             let prevote = vote_at(&db, height, round, Phase::Prevote)?;
             if prevote != Some(hash) {
-                validate_for_vote(&db, &self.genesis, &parent, block)?;
+                validate_for_vote(&db, &self.genesis, &parent, &current, block)?;
             }
             let locked = LockedBlock {
                 block: block.clone(),
-                prevotes: request.prevotes.clone(),
+                prevotes: prevotes.clone(),
             };
             db.execute("INSERT INTO locks(height,bytes) VALUES(?,?) ON CONFLICT(height) DO UPDATE SET bytes=excluded.bytes",
                 params![height,serde_json::to_vec(&locked)?])?;
@@ -783,8 +893,9 @@ impl Ledger {
             );
             return Ok(());
         }
-        block.verify_certified(&parent, &self.genesis)?;
-        let receipts = validate_transition(&db, &self.genesis, &parent, block, true)?;
+        let current: ValidatorSet = metadata(&db, "committee")?;
+        block.verify_certified(&parent, &self.genesis, &current)?;
+        let receipts = validate_transition(&db, &self.genesis, &parent, &current, block, true)?;
         commit_block(&db, block, &receipts)?;
         db.commit()?;
         Ok(())
@@ -880,9 +991,15 @@ fn remember_vote(db: &Connection, height: i64, round: u32, phase: Phase, hash: I
     )?;
     Ok(())
 }
-fn validate_for_vote(db: &Connection, g: &Genesis, parent: &Header, block: &Block) -> Result<()> {
+fn validate_for_vote(
+    db: &Connection,
+    g: &Genesis,
+    parent: &Header,
+    current: &ValidatorSet,
+    block: &Block,
+) -> Result<()> {
     db.execute_batch("SAVEPOINT verify")?;
-    validate_transition(db, g, parent, block, false)?;
+    validate_transition(db, g, parent, current, block, false)?;
     db.execute_batch("ROLLBACK TO verify; RELEASE verify")?;
     Ok(())
 }
@@ -921,6 +1038,9 @@ fn store_block(db: &Connection, block: &Block) -> Result<()> {
 }
 fn commit_block(db: &Connection, block: &Block, receipts: &[Receipt]) -> Result<()> {
     store_block(db, block)?;
+    if let Some(next) = &block.next_committee {
+        set_metadata(db, "committee", next)?;
+    }
     {
         let mut stmt = db.prepare_cached("INSERT INTO receipts(id,bytes) VALUES(?,?)")?;
         for r in receipts {
@@ -968,7 +1088,7 @@ fn prove_send(
 fn next_time(g: &Genesis, parent: &Header) -> Result<u64> {
     parent
         .time
-        .checked_add(g.block_seconds)
+        .checked_add(g.block_millis)
         .context("timestamp overflow")
 }
 
@@ -977,6 +1097,7 @@ struct Execution<'a> {
     genesis: &'a Genesis,
     parent: &'a Header,
     producer: Id,
+    time: u64,
     anchor: Anchor,
     base_fee: u128,
     key_cache: RefCell<HashMap<Id, PublicKey>>,
@@ -987,12 +1108,14 @@ impl Execution<'_> {
         genesis: &'a Genesis,
         parent: &'a Header,
         producer: Id,
+        time: u64,
     ) -> Result<Execution<'a>> {
         Ok(Execution {
             tree,
             genesis,
             parent,
             producer,
+            time,
             anchor: parent.anchor()?,
             base_fee: parent.child_fee()?,
             key_cache: RefCell::default(),
@@ -1009,6 +1132,7 @@ impl Execution<'_> {
             genesis,
             parent,
             producer,
+            time,
             ref anchor,
             base_fee,
             ref key_cache,
@@ -1067,7 +1191,7 @@ impl Execution<'_> {
             .gas(call_template.as_ref(), tx.policy_proof.is_some())?;
         let (registration, native_value) = match &i.action {
             Action::Send { symbol, amount, .. } if symbol == NATIVE => (0, amount.0),
-            Action::Faucet { amount, .. } => (0, amount.0),
+            Action::Faucet { amount, .. } | Action::Bond { amount, .. } => (0, amount.0),
             Action::Deploy { .. } | Action::CreateToken { .. } => (REGISTER_FEE, 0),
             _ => (0, 0),
         };
@@ -1231,6 +1355,108 @@ impl Execution<'_> {
                 }
                 Some(*id)
             }
+            (
+                Action::Bond {
+                    validator_key,
+                    amount,
+                    possession,
+                    peer,
+                },
+                ActionProof::None,
+            ) => {
+                let rules = genesis
+                    .staking
+                    .as_ref()
+                    .context("this network has a fixed validator set")?;
+                let id = validator_key.id();
+                validator_key.verify(
+                    staking::possession_message(parent.genesis, i.sender, id, *peer),
+                    possession,
+                )?;
+                let existing = bond(tree, roots.state, id)?.filter(|b| b.amount.0 > 0);
+                let mut record = if let Some(record) = existing {
+                    ensure!(
+                        record.owner == i.sender && record.exit.is_none(),
+                        "bond belongs to another owner or is exiting"
+                    );
+                    record
+                } else {
+                    ensure!(
+                        amount.0 >= rules.minimum_bond.0,
+                        "below minimum validator bond"
+                    );
+                    let slots: i64 = tree.db.query_row(
+                        "SELECT count(*) FROM listing WHERE kind='bond'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    ensure!(
+                        slots < staking::MAX_STAKERS as i64,
+                        "validator candidate registry is full"
+                    );
+                    Bond {
+                        owner: i.sender,
+                        validator_key: validator_key.clone(),
+                        amount: Amount(0),
+                        activates: rules.next_committee_height(i.anchor.height)?,
+                        peer: *peer,
+                        exit: None,
+                    }
+                };
+                record.peer = *peer;
+                record.amount.0 = record
+                    .amount
+                    .0
+                    .checked_add(amount.0)
+                    .context("bond amount overflow")?;
+                sub_balance(tree, &mut roots.state, i.sender, NATIVE, amount.0)?;
+                save_bond(tree, &mut roots.state, id, &record)?;
+                Some(id)
+            }
+            (Action::Unbond { validator }, ActionProof::None) => {
+                let rules = genesis
+                    .staking
+                    .as_ref()
+                    .context("this network has a fixed validator set")?;
+                let mut record =
+                    bond(tree, roots.state, *validator)?.context("unknown validator bond")?;
+                ensure!(
+                    record.owner == i.sender && record.amount.0 > 0 && record.exit.is_none(),
+                    "bond cannot exit"
+                );
+                let inactive_from = rules.next_committee_height(i.anchor.height)?;
+                let entries: Vec<Bond> = merkle::list(tree.db, "bond")?;
+                ensure!(
+                    entries
+                        .iter()
+                        .any(|b| b.validator_key.id() != *validator && b.active_at(inactive_from)),
+                    "unbonding would leave the next committee empty"
+                );
+                record.exit = Some(Exit {
+                    inactive_from,
+                    withdraw_after: None,
+                });
+                save_bond(tree, &mut roots.state, *validator, &record)?;
+                Some(*validator)
+            }
+            (Action::Withdraw { validator }, ActionProof::None) => {
+                let mut record =
+                    bond(tree, roots.state, *validator)?.context("unknown validator bond")?;
+                let exit = record.exit.context("begin unbonding before withdrawal")?;
+                ensure!(
+                    record.owner == i.sender && record.amount.0 > 0,
+                    "only the bond owner can withdraw the available stake"
+                );
+                ensure!(
+                    i.anchor.height >= exit.inactive_from
+                        && exit.withdraw_after.is_some_and(|unlock| time >= unlock),
+                    "stake is still locked"
+                );
+                add_balance(tree, &mut roots.state, i.sender, NATIVE, record.amount.0)?;
+                record.amount = Amount(0);
+                save_bond(tree, &mut roots.state, *validator, &record)?;
+                Some(*validator)
+            }
             (Action::SetPolicy { policy }, ActionProof::None) => {
                 if let Some(id) = policy.as_ref().and_then(|p| p.template) {
                     let t = template(tree, parent.registry_root, id)?;
@@ -1359,12 +1585,13 @@ fn validate_transition(
     db: &Connection,
     g: &Genesis,
     parent: &Header,
+    current: &ValidatorSet,
     block: &Block,
     persist: bool,
 ) -> Result<Vec<Receipt>> {
     let mut roots = Roots::from(parent);
     let tree = Trie::new(db);
-    let ex = Execution::new(&tree, g, parent, block.header.producer)?;
+    let ex = Execution::new(&tree, g, parent, block.header.producer, block.header.time)?;
     let mut gas = 0;
     let mut receipts = Vec::new();
     let mut transfers = Vec::new();
@@ -1391,6 +1618,18 @@ fn validate_transition(
         )?;
     }
     record_burns(&tree, &mut roots, &receipts)?;
+    let next = settle_epoch(
+        &tree,
+        &mut roots.state,
+        g.staking.as_ref(),
+        block.header.height,
+        block.header.time,
+        current,
+    )?;
+    ensure!(
+        next == block.next_committee,
+        "committee announcement differs from bonded state"
+    );
     ensure!(
         gas == block.header.gas_used
             && roots.state == block.header.state_root
@@ -1403,26 +1642,32 @@ fn validate_transition(
     Ok(receipts)
 }
 
-struct ProposalTime {
+struct AssemblyOptions {
     now: u64,
     round: u32,
+    skip_invalid: bool,
 }
 fn assemble(
     db: &Connection,
     g: &Genesis,
     parent: &Header,
+    current: &ValidatorSet,
     key: &SigningKey,
     candidates: Vec<SignedTx>,
-    time: ProposalTime,
-    skip_invalid: bool,
+    options: AssemblyOptions,
 ) -> Result<(Block, Vec<Receipt>)> {
+    let AssemblyOptions {
+        now,
+        round,
+        skip_invalid,
+    } = options;
     ensure!(
         skip_invalid || candidates.len() <= MAX_BLOCK_TXS,
         "too many transactions"
     );
     let mut roots = Roots::from(parent);
     let tree = Trie::new(db);
-    let ex = Execution::new(&tree, g, parent, public(key))?;
+    let ex = Execution::new(&tree, g, parent, public(key), now)?;
     let mut chosen = Vec::new();
     let mut receipts = Vec::new();
     let mut transfers = Vec::new();
@@ -1483,14 +1728,31 @@ fn assemble(
         let batch = proof::prove_batch(transfer_batch_context(parent_id, tx_root), &transfers)?;
         Some(ProofBytes(batch))
     };
+    let height = parent.anchor()?.height;
+    let next_committee = settle_epoch(
+        &tree,
+        &mut roots.state,
+        g.staking.as_ref(),
+        height,
+        now,
+        current,
+    )?;
+    let validators = current.id()?;
+    let next_validators = next_committee
+        .as_ref()
+        .map(ValidatorSet::id)
+        .transpose()?
+        .unwrap_or(validators);
     let header = Header {
         protocol: VERSION,
         genesis: parent.genesis,
         height: parent.anchor()?.height,
         parent: parent_id,
-        time: time.now,
-        round: time.round,
+        time: now,
+        round,
         producer: public(key),
+        validators,
+        next_validators,
         state_root: roots.state,
         registry_root: roots.registry,
         tx_root,
@@ -1499,7 +1761,7 @@ fn assemble(
         gas_used: gas,
         base_fee: Amount(parent.child_fee()?),
     };
-    header.verify_child(parent, g)?;
+    header.verify_child(parent, g, current)?;
     let proposal = Some(Approval::new(key, header.proposal_message()?));
     let block = Block {
         header,
@@ -1508,6 +1770,7 @@ fn assemble(
         proposal,
         certificate: Vec::new(),
         final_round: None,
+        next_committee,
     };
     block.check_body()?;
     if !skip_invalid {

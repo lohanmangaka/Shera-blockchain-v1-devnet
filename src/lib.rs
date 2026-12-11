@@ -17,6 +17,7 @@ pub mod types;
 pub mod light;
 #[cfg(feature = "node")]
 pub mod network;
+pub mod staking;
 pub mod state_proof;
 #[cfg(feature = "light")]
 pub mod transport;

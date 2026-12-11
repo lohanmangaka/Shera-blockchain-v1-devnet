@@ -1,8 +1,8 @@
 # Standalone devnet defaults. Use a shared genesis.json for multi-validator networks.
 [chain]
 chain_id = "shera-dev"
-timestamp = 1700000000
-block_seconds = 0
+timestamp = 1700000000000
+block_millis = 0
 
 [storage]
 db_path = "./data/shera.db"

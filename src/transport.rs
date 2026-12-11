@@ -50,11 +50,18 @@ pub fn post<T: DeserializeOwned>(
     path: &str,
     value: &impl Serialize,
 ) -> Result<T> {
-    let data = serde_json::to_vec(value)?;
+    post_bytes(client, peer, path, &serde_json::to_vec(value)?)
+}
+pub fn post_bytes<T: DeserializeOwned>(
+    client: &Agent,
+    peer: &str,
+    path: &str,
+    data: &[u8],
+) -> Result<T> {
     let request = client
         .post(url(peer, path)?)
         .header("content-type", "application/json");
-    match request.send(&data) {
+    match request.send(data) {
         Ok(r) => read_body(r.into_body().into_reader(), MAX_ROUND_BYTES),
         Err(e) => Err(e.into()),
     }

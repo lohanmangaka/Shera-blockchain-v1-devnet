@@ -12,12 +12,12 @@ import urllib.error
 import urllib.request
 
 
-def free_ports():
+def free_ports(count=4):
     # Hold every socket until a contiguous range is confirmed available.
-    for base in range(31030, 32030, 4):
+    for base in range(31030, 32030, count):
         sockets = []
         try:
-            for port in range(base, base + 4):
+            for port in range(base, base + count):
                 sock = socket.socket()
                 sockets.append(sock)
                 sock.bind(("127.0.0.1", port))
@@ -135,8 +135,74 @@ def smoke(binary, directory, light_binary=None):
                 process.wait(timeout=5)
 
 
+def stake_smoke(binary, directory, light_binary=None):
+    base = free_ports(5)
+    net = directory / "stake-network"
+    work = directory / "stake-newcomer.db"
+    env = {key: value for key, value in os.environ.items() if not key.startswith("SHERA_")}
+    newcomer = f"127.0.0.1:{base + 4}"
+    first = f"127.0.0.1:{base}"
+    processes = []
+
+    def cli(*args):
+        return subprocess.check_output([binary, *map(str, args)], cwd=directory, env=env, text=True, timeout=45).strip()
+
+    def client(*args):
+        return cli("--config", net / "config.toml", *args)
+
+    def start(name, *args):
+        with (directory / f"{name}.log").open("wb") as log:
+            processes.append(subprocess.Popen(
+                [binary, *map(str, args)], cwd=directory, env=env, stdout=log, stderr=subprocess.STDOUT,
+            ))
+
+    cli("devnet", net, "--base-port", base, "--block-ms", 600, "--epoch-blocks", 2)
+    candidate = json.loads(client("wallet", "create", "--name", "newcomer"))["key_id"]
+    bond = client("stake", "bond", "--validator-wallet", "newcomer", "--amount", 300, "--listen", newcomer)
+    cli("--db-path", work, "init", "--genesis", net / "genesis.json")
+    checkpoint = directory / "stake-checkpoint.json"
+    cli("light", "init", "--genesis", net / "genesis.json", "--checkpoint", checkpoint)
+
+    try:
+        start("newcomer", "--db-path", work, "--wallet-dir", net / "wallets",
+              "node", "serve", "--validator", "newcomer", "--listen", newcomer, "--peer", first)
+        for index in range(4):
+            start(f"stake-validator-{index}", "--config", net / f"node-{index}/config.toml", "node", "serve")
+        assert wait_for(lambda: read(first, f"receipt/{bond}"))["height"] == 1
+        boundary = wait_for(lambda: read(first, "block/2"))
+        assert any(v["key"] == candidate and v["power"] == 300 for v in boundary["next_committee"]["members"])
+        successor = wait_for(lambda: read(first, "block/3"))
+        assert any(v["key"] == candidate for v in successor["certificate"])
+        assert wait_for(lambda: read(newcomer, "block/3"))["header"] == successor["header"]
+        if light_binary is None:
+            head = json.loads(cli("light", "sync", "--peer", newcomer, "--checkpoint", checkpoint))
+        else:
+            head = json.loads(subprocess.check_output(
+                [light_binary, "--checkpoint", checkpoint, "sync", "--peer", newcomer],
+                cwd=directory, env=env, text=True, timeout=45,
+            ))
+        assert head["height"] >= 3
+        light_state = json.loads(checkpoint.read_text())
+        assert any(v["key"] == candidate for v in light_state["committee"]["members"])
+        print("A new ML-DSA validator bonded funds, joined at the certified epoch and voted over HTTP.")
+    except Exception:
+        for path in directory.glob("stake-*.log"):
+            print(f"{path.name}\n{path.read_text()}", file=sys.stderr)
+        raise
+    finally:
+        for process in processes:
+            process.terminate()
+        for process in processes:
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/release/shera").resolve(strict=True)
     light_binary = Path(sys.argv[2]).resolve(strict=True) if len(sys.argv) > 2 else None
     with tempfile.TemporaryDirectory(prefix="shera-devnet-") as tmp:
         smoke(binary, Path(tmp), light_binary)
+        stake_smoke(binary,Path(tmp),light_binary)

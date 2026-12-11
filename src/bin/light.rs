@@ -21,10 +21,10 @@ use serde::Deserialize;
     about = "Verify Shera headers and state over a configured peer"
 )]
 struct Cli {
-    #[arg(long, global = true)]
+    #[arg(long)]
     checkpoint: PathBuf,
     /// Independently obtained genesis header hash.
-    #[arg(long, global = true)]
+    #[arg(long)]
     genesis_hash: Option<Id>,
     #[command(subcommand)]
     command: Command,

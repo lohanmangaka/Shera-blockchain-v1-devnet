@@ -61,6 +61,9 @@ enum Command {
         genesis: Option<PathBuf>,
         #[arg(long)]
         export_genesis: Option<PathBuf>,
+        /// Keep only this many recent block bodies and receipts. Set at genesis.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        retain_blocks: Option<u64>,
     },
     /// Manage local signing keys and on-chain wallet policies.
     Wallet {
@@ -199,6 +202,9 @@ struct DevnetArgs {
     minimum_bond: u64,
     #[arg(long)]
     fixed_committee: bool,
+    /// Retain recent bodies and receipts on each generated node.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    retain_blocks: Option<u64>,
 }
 #[derive(Subcommand)]
 enum StakeCommand {
@@ -703,8 +709,9 @@ impl App {
         chain_id: Option<String>,
         genesis: Option<PathBuf>,
         export: Option<PathBuf>,
+        retain_blocks: Option<u64>,
     ) -> Result<()> {
-        let ledger = if let Some(file) = genesis {
+        let mut ledger = if let Some(file) = genesis {
             let g: Genesis = read_json(&file, GENESIS_LIMIT)?;
             if let Some(id) = chain_id {
                 ensure!(g.chain_id == id, "chain ID differs from genesis");
@@ -737,6 +744,9 @@ impl App {
                 )?,
             )?
         };
+        if let Some(window) = retain_blocks {
+            ledger.retain_blocks(window)?;
+        }
         if let Some(file) = export {
             write_json(&file, ledger.genesis())?;
         }
@@ -879,7 +889,8 @@ pub fn run() -> Result<()> {
             chain_id,
             genesis,
             export_genesis,
-        } => app.init(chain_id, genesis, export_genesis),
+            retain_blocks,
+        } => app.init(chain_id, genesis, export_genesis, retain_blocks),
         Command::Wallet { command } => wallet_command(&app, command),
         Command::Send {
             to,
@@ -1260,6 +1271,7 @@ fn devnet(args: DevnetArgs) -> Result<()> {
         epoch_blocks,
         minimum_bond,
         fixed_committee,
+        retain_blocks,
     } = args;
     let dir = &directory;
     let interval = if let Some(seconds) = block_seconds {
@@ -1340,7 +1352,10 @@ fn devnet(args: DevnetArgs) -> Result<()> {
             ..Default::default()
         };
         fs::write(root.join("config.toml"), toml::to_string_pretty(&config)?)?;
-        Ledger::initialize(db, genesis.clone())?;
+        let mut ledger = Ledger::initialize(db, genesis.clone())?;
+        if let Some(window) = retain_blocks {
+            ledger.retain_blocks(window)?;
+        }
     }
     let config = Config {
         storage: StorageConfig {

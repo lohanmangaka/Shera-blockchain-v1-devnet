@@ -22,6 +22,10 @@ jobs:
         if: matrix.runner == 'ubuntu-24.04-arm'
         run: python3 scripts/edge_profile.py target/release/shera target/release/shera-light
       - run: python3 scripts/devnet_smoke.py target/release/shera target/release/shera-light
+      - name: Replay shared calls and check wallet settlement with a short history window
+        run: |
+          python3 scripts/dex_long_bench.py target/release/shera --public --blocks 3 --transactions-per-block 12 --block-ms 100 --state-dir target/calls-smoke
+          python3 scripts/dex_long_bench.py target/release/shera --settled --blocks 3 --transactions-per-block 12 --block-ms 100 --retain-blocks 2 --state-dir target/pool-smoke
       - name: Package ARM64 executables
         if: matrix.runner == 'ubuntu-24.04-arm' && github.event_name == 'push'
         run: tar -czf shera-linux-arm64.tar.gz -C target/release shera shera-light

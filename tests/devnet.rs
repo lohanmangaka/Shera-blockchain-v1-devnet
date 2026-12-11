@@ -180,6 +180,8 @@ fn token_pool_conserves_assets_enforces_limits_and_replays() {
     let g = genesis(std::slice::from_ref(&v), &alice);
     let mut l = Ledger::initialize(&tmp.path().join("pool.db"), g.clone()).unwrap();
     let mut observer = Ledger::initialize(&tmp.path().join("observer.db"), g).unwrap();
+    assert!(observer.retain_blocks(0).is_err());
+    observer.retain_blocks(2).unwrap();
     let asset = |symbol: &str, n| Asset {
         symbol: symbol.into(),
         amount: Amount(n),
@@ -275,6 +277,28 @@ fn token_pool_conserves_assets_enforces_limits_and_replays() {
     for height in 1..=l.head().unwrap().height {
         observer.accept(&l.block(height).unwrap().unwrap()).unwrap();
     }
+    drop(observer);
+    let mut observer = Ledger::open(&tmp.path().join("observer.db")).unwrap();
+    let first = l.block(1).unwrap().unwrap();
+    let first_id = first.transactions[0].intent.id().unwrap();
+    assert!(observer.retain_blocks(10).is_err());
+    assert!(observer.block(0).unwrap().is_some());
+    assert!(observer.block(1).unwrap().is_none());
+    assert!(observer.receipt(first_id).unwrap().is_none());
+    assert!(observer.receipt(receipts[0].hash).unwrap().is_some());
+    assert!(
+        observer
+            .block(l.head().unwrap().height - 1)
+            .unwrap()
+            .is_some()
+    );
+    observer.accept(&first).unwrap();
+    let path = observer.path(1, ledger::token_key("AAA"), false).unwrap();
+    assert!(path.verify(first.header.state_root).unwrap().is_some());
+    assert_eq!(
+        observer.light_checkpoint().unwrap().header,
+        l.head().unwrap()
+    );
     assert_eq!(observer.head().unwrap(), l.head().unwrap());
 }
 

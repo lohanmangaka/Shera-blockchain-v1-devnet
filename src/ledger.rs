@@ -309,6 +309,31 @@ fn set_metadata<T: Serialize>(db: &Connection, name: &str, data: &T) -> Result<(
     Ok(())
 }
 
+fn body_window(db: &Connection) -> Result<Option<u64>> {
+    let bytes: Option<Vec<u8>> = db
+        .query_row(
+            "SELECT bytes FROM metadata WHERE name='body_window'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    bytes.map(|b| Ok(serde_json::from_slice(&b)?)).transpose()
+}
+
+fn stored_header(db: &Connection, height: u64) -> Result<Option<Header>> {
+    #[derive(Deserialize)]
+    struct Projection {
+        header: Header,
+    }
+    let sql = if height != 0 && body_window(db)?.is_some() {
+        "SELECT bytes FROM certificates WHERE height=?"
+    } else {
+        "SELECT bytes FROM blocks WHERE height=?"
+    };
+    let row: Option<Projection> = load_row(db, sql, i64::try_from(height)?)?;
+    Ok(row.map(|r| r.header))
+}
+
 pub struct Ledger {
     db: Connection,
     genesis: Genesis,
@@ -520,6 +545,26 @@ impl Ledger {
     pub fn head(&self) -> Result<Header> {
         metadata(&self.db, "head")
     }
+    /// Opt in at genesis. Body retention is local and never changes block validity.
+    pub fn retain_blocks(&mut self, count: u64) -> Result<()> {
+        ensure!(count > 0, "keep at least one finalized block");
+        let db = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let head: Header = metadata(&db, "head")?;
+        ensure!(
+            head.height == 0,
+            "configure body retention before the first block"
+        );
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS certificates (
+            height INTEGER PRIMARY KEY, bytes BLOB NOT NULL, receipt_ids BLOB
+        )",
+        )?;
+        set_metadata(&db, "body_window", &count)?;
+        db.commit()?;
+        Ok(())
+    }
     pub fn light_checkpoint(&self) -> Result<crate::light::LightClient> {
         let snapshot = self.db.unchecked_transaction()?;
         let initial: Block = load_row(&snapshot, "SELECT bytes FROM blocks WHERE height=?", 0)?
@@ -563,9 +608,12 @@ impl Ledger {
             final_round: u32,
             next_committee: Option<ValidatorSet>,
         }
-        let mut statement = self
-            .db
-            .prepare_cached("SELECT bytes FROM blocks WHERE height>=? ORDER BY height LIMIT ?")?;
+        let sql = if body_window(&self.db)?.is_some() {
+            "SELECT bytes FROM certificates WHERE height>=? ORDER BY height LIMIT ?"
+        } else {
+            "SELECT bytes FROM blocks WHERE height>=? ORDER BY height LIMIT ?"
+        };
+        let mut statement = self.db.prepare_cached(sql)?;
         let mut rows = statement.query(params![i64::try_from(start)?, i64::try_from(count)?])?;
         let mut headers = Vec::with_capacity(count as usize);
         while let Some(row) = rows.next()? {
@@ -619,13 +667,13 @@ impl Ledger {
         )
     }
     pub fn path(&self, height: u64, key: Id, registry: bool) -> Result<MerklePath> {
-        let b = self.block(height)?.context("block not found")?;
+        let header = stored_header(&self.db, height)?.context("header not found")?;
         merkle::prove(
             &self.db,
             if registry {
-                b.header.registry_root
+                header.registry_root
             } else {
-                b.header.state_root
+                header.state_root
             },
             key,
         )
@@ -1145,13 +1193,8 @@ impl Ledger {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let parent: Header = metadata(&db, "head")?;
         if block.header.height <= parent.height {
-            let existing: Option<Block> = load_row(
-                &db,
-                "SELECT bytes FROM blocks WHERE height=?",
-                i64::try_from(block.header.height)?,
-            )?;
             ensure!(
-                existing.is_some_and(|b| b.header == block.header),
+                stored_header(&db, block.header.height)?.as_ref() == Some(&block.header),
                 "block conflicts with finalized history"
             );
             return Ok(());
@@ -1351,6 +1394,9 @@ fn store_block(db: &Connection, block: &Block) -> Result<()> {
 }
 fn commit_block(db: &Connection, block: &Block, receipts: &[Receipt]) -> Result<()> {
     store_block(db, block)?;
+    if let Some(window) = body_window(db)? {
+        retain_history(db, block, receipts, window)?;
+    }
     if let Some(next) = &block.next_committee {
         set_metadata(db, "committee", next)?;
     }
@@ -1364,6 +1410,44 @@ fn commit_block(db: &Connection, block: &Block, receipts: &[Receipt]) -> Result<
     let height = i64::try_from(block.header.height)?;
     db.execute("DELETE FROM proposals WHERE height<=?", [height])?;
     db.execute("DELETE FROM locks WHERE height<=?", [height])?;
+    Ok(())
+}
+
+// In the same SQLite transaction as finality, expire just one old body and
+// its receipts. The compact ID list avoids decoding a multi-MiB old block.
+fn retain_history(db: &Connection, block: &Block, receipts: &[Receipt], window: u64) -> Result<()> {
+    let height = block.header.height;
+    let certificate = CertifiedHeader::try_from(block)?;
+    let ids: Vec<u8> = receipts.iter().flat_map(|r| r.hash.0).collect();
+    db.execute(
+        "INSERT INTO certificates(height,bytes,receipt_ids) VALUES(?,?,?)",
+        params![
+            i64::try_from(height)?,
+            serde_json::to_vec(&certificate)?,
+            ids
+        ],
+    )?;
+    if height > window {
+        let expired = i64::try_from(height - window)?;
+        let old: Vec<u8> = db.query_row(
+            "SELECT receipt_ids FROM certificates WHERE height=?",
+            [expired],
+            |r| r.get(0),
+        )?;
+        ensure!(old.len().is_multiple_of(32), "malformed receipt index");
+        let mut remove = db.prepare_cached("DELETE FROM receipts WHERE id=?")?;
+        for id in old.chunks_exact(32) {
+            ensure!(remove.execute([id])? == 1, "missing historical receipt");
+        }
+        db.execute(
+            "UPDATE certificates SET receipt_ids=NULL WHERE height=?",
+            [expired],
+        )?;
+        ensure!(
+            db.execute("DELETE FROM blocks WHERE height=?", [expired])? == 1,
+            "missing historical block"
+        );
+    }
     Ok(())
 }
 fn prove_send(

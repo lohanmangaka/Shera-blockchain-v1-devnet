@@ -57,7 +57,7 @@ def main():
     def request(path, body=None):
         url = f"http://{peer}/v1/{path}"
         request = urllib.request.Request(url, body, {"Content-Type": "application/json"})
-        with urllib.request.urlopen(request, timeout=2) as response:
+        with urllib.request.urlopen(request, timeout=45) as response:
             return json.load(response)
 
     cli("devnet", network, "--validators", 1, "--fixed-committee", "--base-port", port,
@@ -124,6 +124,7 @@ def main():
                         or data["intent"]["anchor"]["height"] != previous["height"] + 1):
                     raise RuntimeError("batched swap is anchored to the wrong block or nonce")
                 envelopes.append((txid, envelope.read_bytes()))
+                envelope.unlink()
                 reference_reserves.append((slot, reserve_a + amount if not reverse else reserve_a - output,
                                            reserve_b + amount if reverse else reserve_b - output))
                 metadata_by_id[txid] = reference_reserves[-1]
@@ -176,8 +177,9 @@ def main():
             wall_ms = (finalized - start) * 1000
             outcome = {
                 "submitted_calls": batch_size, "finalized_calls": len(included_ids),
-                "left_pending": batch_size - len(included_ids), "finalized_height": head["height"],
-                "proof_bytes_total": total_bytes, "proof_generation_seconds": round(proof_seconds, 2),
+                "excluded": batch_size - len(included_ids), "pending_after_commit": len(request("pending")),
+                "finalized_height": head["height"],
+                "envelope_bytes_total": total_bytes, "prepare_and_sign_seconds": round(proof_seconds, 2),
                 "batch_admission_ms": round((submitted - start) * 1000, 1),
                 "admission_to_finality_ms": round((finalized - submitted) * 1000, 1),
                 "submit_to_finality_ms": round(wall_ms, 1),

@@ -25,6 +25,10 @@ shera bench --samples 7 --batch-size 512
 
 Measure batch admission and finality across four local validator processes with `cargo run --release --locked --example finality_bench -- --transfers 512` after building the node. The workload reports the time from the first slot to all four nodes observing the certified header.
 
+The ARM64 job in [Shera checks](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/actions/workflows/checks.yml) publishes a `shera-linux-arm64` artifact on pushes. Extract `shera-linux-arm64.tar.gz` to run the prebuilt `shera` node and `shera-light` verifier on ARM64 Linux with glibc.
+
+To measure a single validator and compare full block replay with light sync, run `python3 scripts/edge_profile.py target/release/shera target/release/shera-light` on Linux with GNU `time` installed.
+
 ## How it works
 
 - **Circuit registry.** Shera assembly compiles into a deterministic instruction schedule over Goldilocks. Each immutable, versioned template records its source, input layout and verification commitment in a Merkle trie. Template calls can compose registered code and update up to four adjacent state cells atomically.

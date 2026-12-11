@@ -22,6 +22,15 @@ jobs:
         if: matrix.runner == 'ubuntu-24.04-arm'
         run: python3 scripts/edge_profile.py target/release/shera target/release/shera-light
       - run: python3 scripts/devnet_smoke.py target/release/shera target/release/shera-light
+      - name: Package ARM64 executables
+        if: matrix.runner == 'ubuntu-24.04-arm' && github.event_name == 'push'
+        run: tar -czf shera-linux-arm64.tar.gz -C target/release shera shera-light
+      - uses: actions/upload-artifact@v4
+        if: matrix.runner == 'ubuntu-24.04-arm' && github.event_name == 'push'
+        with:
+          name: shera-linux-arm64
+          path: shera-linux-arm64.tar.gz
+          if-no-files-found: error
   recursion:
     runs-on: ubuntu-latest
     steps:

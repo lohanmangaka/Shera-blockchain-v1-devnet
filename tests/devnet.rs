@@ -60,6 +60,119 @@ fn send(to: Id, amount: u128, symbol: &str) -> Action {
 }
 
 #[test]
+fn public_calls_execute_in_order_and_replay_on_an_independent_validator() {
+    use ledger::PublicCall;
+    let tmp = tempdir().unwrap();
+    let v = key(1);
+    let signers = [key(2)];
+    let alice = &signers[0];
+    let g = genesis(std::slice::from_ref(&v), alice);
+    let mut l = Ledger::initialize(&tmp.path().join("node.db"), g.clone()).unwrap();
+    let mut observer = Ledger::initialize(&tmp.path().join("observer.db"), g).unwrap();
+    let deploy = prepare(
+        &l,
+        alice,
+        Action::Deploy {
+            name: "counter".into(),
+            version: 1,
+            scope: Scope::Shared,
+            source: include_str!("../examples/counter.shera").into(),
+        },
+    );
+    let (block, receipts) = l.seal(&v, vec![deploy]).unwrap();
+    observer.accept(&block).unwrap();
+    let id = receipts[0].output.unwrap();
+    let increment = |n| PublicCall {
+        signer: 0,
+        slot: 2,
+        public: vec![n],
+    };
+    let batch = l
+        .prepare_public_calls(id, &signers, vec![increment(5), increment(7)])
+        .unwrap();
+    assert_eq!(l.slot(id, wallet(alice), 2).unwrap(), 0);
+    assert_eq!(batch[1].intent.nonce, batch[0].intent.nonce + 1);
+    let mut forged = batch[0].clone();
+    if let Action::Call { outputs, .. } = &mut forged.intent.action {
+        outputs[0] += 1;
+    }
+    assert!(l.enqueue(&forged).is_err());
+    forged.approvals = vec![Approval::new(alice, forged.authorization().unwrap())];
+    assert!(
+        l.seal(&v, vec![forged])
+            .unwrap_err()
+            .to_string()
+            .contains("output mismatch")
+    );
+    assert!(
+        l.seal(&v, vec![batch[1].clone(), batch[0].clone()])
+            .is_err()
+    );
+    let private = l
+        .templates()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.private > 0)
+        .unwrap();
+    assert!(
+        l.prepare_public_calls(private.id, &signers, vec![increment(0)])
+            .is_err()
+    );
+    let mut wrong = batch[0].clone();
+    wrong.intent.action = Action::Call {
+        template: private.id,
+        slot: 0,
+        public: vec![],
+        outputs: vec![1],
+    };
+    wrong.approvals = vec![Approval::new(alice, wrong.authorization().unwrap())];
+    assert!(l.enqueue(&wrong).is_err());
+    assert!(l.seal(&v, vec![wrong]).is_err());
+    let (block, receipts) = l.seal(&v, batch.clone()).unwrap();
+    assert_eq!(receipts.len(), 2);
+    observer.accept(&block).unwrap();
+    assert_eq!(l.head().unwrap(), observer.head().unwrap());
+    assert_eq!(observer.slot(id, wallet(alice), 2).unwrap(), 12);
+    assert!(l.enqueue_batch(&batch).is_err());
+}
+
+#[test]
+fn legacy_genesis_cannot_enable_public_execution() {
+    use crt_zkvm::chain::{ActionProof, LEGACY_VERSION};
+    let tmp = tempdir().unwrap();
+    let v = key(1);
+    let alice = key(2);
+    let mut g = genesis(std::slice::from_ref(&v), &alice);
+    g.protocol = LEGACY_VERSION;
+    let mut l = Ledger::initialize(&tmp.path().join("legacy.db"), g).unwrap();
+    let id = l
+        .templates()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.name == "field_add")
+        .unwrap()
+        .id;
+    let normal = prepare(
+        &l,
+        &alice,
+        Action::Call {
+            template: id,
+            slot: 0,
+            public: vec![1, 2],
+            outputs: vec![],
+        },
+    );
+    let mut wrong = normal.clone();
+    wrong.action_proof = ActionProof::PublicExecution;
+    wrong.approvals =
+        vec![Approval::new(&alice, wrong.authorization().unwrap()).with_public_key(&alice)];
+    assert!(l.enqueue(&wrong).is_err());
+    assert!(l.seal(&v, vec![wrong]).is_err());
+    let (block, _) = l.seal(&v, vec![normal]).unwrap();
+    assert_eq!(block.header.protocol, LEGACY_VERSION);
+}
+
+#[test]
 fn ledger_commits_only_valid_proofs_and_preserves_historical_paths() {
     let tmp = tempdir().unwrap();
     let path = tmp.path().join("chain.db");

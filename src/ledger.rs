@@ -1,8 +1,9 @@
 //! SQLite-backed state transitions. The write transaction includes the trie, blocks and receipts.
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::{HashMap, VecDeque},
     path::Path,
+    rc::Rc,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -39,6 +40,18 @@ const DB_VERSION: i64 = 4;
 const KEY_CACHE: usize = 64;
 const PENDING_LIMIT: i64 = 2048;
 const PENDING_BYTES: i64 = 32 * 1024 * 1024;
+
+/// The caller supplies wallet indices, never wallet names or secret key paths.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicCall {
+    #[serde(default)]
+    pub signer: usize,
+    #[serde(default)]
+    pub slot: u64,
+    pub public: Vec<u64>,
+}
+
 const BOOTSTRAP: &[(&str, &str)] = &[
     (
         "field_add",
@@ -321,12 +334,15 @@ impl TransitionCache {
         let transition = Arc::new(validate_transition(
             db, genesis, parent, current, block, header,
         )?);
+        self.remember(transition.clone());
+        Ok(transition)
+    }
+    fn remember(&self, transition: Arc<Transition>) {
         if let Ok(mut cache) = self.0.lock()
             && cache.as_ref().is_none_or(|t| t.height <= transition.height)
         {
-            *cache = Some(transition.clone());
+            *cache = Some(transition);
         }
-        Ok(transition)
     }
     fn finalized(&self, height: u64) {
         if let Ok(mut cache) = self.0.lock()
@@ -415,7 +431,7 @@ impl Ledger {
             }
             tree.flush([roots.state, roots.registry])?;
             let header = Header {
-                protocol: VERSION,
+                protocol: genesis.protocol,
                 genesis: id,
                 height: 0,
                 round: 0,
@@ -768,6 +784,89 @@ impl Ledger {
         tx.verify_approvals(&a, |id| registered_key(&tree, head.state_root, id))?;
         Ok(tx)
     }
+    /// Sign an ordered sequence against a single snapshot. The transient trie
+    /// includes prior calls, fees and nonces, but no writes reach the database.
+    pub fn prepare_public_calls(
+        &self,
+        id: Id,
+        keys: &[SigningKey],
+        calls: Vec<PublicCall>,
+    ) -> Result<Vec<SignedTx>> {
+        ensure!(
+            (1..=MAX_BLOCK_TXS).contains(&calls.len()),
+            "invalid batch size"
+        );
+        let db = self.db.unchecked_transaction()?;
+        let tree = Trie::new(&db);
+        let head: Header = metadata(&db, "head")?;
+        let mut roots = Roots::from(&head);
+        // Public calls carry no priority fee and cannot read time or producer.
+        let ex = Execution::new(&tree, &self.genesis, &head, Id::default(), head.time)?;
+        let cached = ex.load_template(id)?;
+        let t = &cached.template;
+        let program = ex.public_program(&cached)?;
+        let fee_cap = Amount(ex.base_fee.checked_mul(2).context("fee cap overflow")?);
+        let mut batch = Vec::with_capacity(calls.len());
+        let mut gas = 0;
+        let mut bytes = 0;
+        for PublicCall {
+            signer,
+            slot,
+            public: inputs,
+        } in calls
+        {
+            let key = keys.get(signer).context("unknown signer index")?;
+            let sender = address(public(key));
+            let call = Call {
+                env: Environment {
+                    caller: sender,
+                    slot,
+                    height: ex.anchor.height,
+                },
+                context: Id::default(),
+                public: &inputs,
+                old: read_cells(&tree, roots.state, t, sender, slot)?,
+            };
+            let result = proof::evaluate(program, call, &[])?;
+            let action = Action::Call {
+                template: id,
+                slot,
+                public: inputs,
+                outputs: result[..usize::from(t.cells)].to_vec(),
+            };
+            let gas_limit = action.gas(Some(t), false)?;
+            gas += gas_limit;
+            ensure!(gas <= BLOCK_GAS_LIMIT, "batch exceeds block gas limit");
+            let mut tx = SignedTx {
+                intent: Intent {
+                    anchor: ex.anchor.clone(),
+                    sender,
+                    nonce: account(&tree, roots.state, sender)?.nonce,
+                    gas_limit,
+                    fee_cap,
+                    tip: Amount(0),
+                    action,
+                },
+                action_proof: ActionProof::PublicExecution,
+                approvals: Vec::new(),
+                policy_proof: None,
+            };
+            let mut signature = Approval::new(key, tx.authorization()?);
+            if registered_key(&tree, head.state_root, signature.key)?.is_none() {
+                signature = signature.with_public_key(key);
+            }
+            tx.approvals.push(signature);
+            bytes += serde_json::to_vec(&tx)?.len() + 160;
+            ensure!(
+                bytes <= body_budget(head.protocol),
+                "batch exceeds block byte budget"
+            );
+            ex.apply(&mut roots, &tx, false)?;
+            batch.push(tx);
+        }
+        Ok(batch)
+    }
+
     /// Standalone mode still validates and certifies a normal network block.
     pub fn seal(
         &mut self,
@@ -793,7 +892,7 @@ impl Ledger {
             !reserved,
             "a network block is already reserved at this height"
         );
-        let (mut block, receipts) = assemble(
+        let (mut block, transition) = assemble(
             &db,
             &self.genesis,
             &parent,
@@ -812,9 +911,10 @@ impl Ledger {
         )];
         block.final_round = Some(0);
         block.verify_certified(&parent, &self.genesis, &current)?;
-        commit_block(&db, &block, &receipts)?;
+        transition.changes.apply(&db)?;
+        commit_block(&db, &block, &transition.receipts)?;
         db.commit()?;
-        Ok((block, receipts))
+        Ok((block, transition.receipts))
     }
     pub fn locked(&self) -> Result<Option<LockedBlock>> {
         let height = i64::try_from(self.head()?.anchor()?.height)?;
@@ -848,6 +948,7 @@ impl Ledger {
         if let Some(bytes) = cached {
             return Ok(serde_json::from_slice(&bytes)?);
         }
+        let mut executed = None;
         let (block, justification) = if let Some(locked) = carry {
             locked.verify(&parent, &self.genesis, &current)?;
             ensure!(
@@ -857,7 +958,7 @@ impl Ledger {
             (locked.block, Some(locked.prevotes))
         } else {
             let txs = pending(&db)?;
-            let (block, _) = assemble(
+            let (block, transition) = assemble(
                 &db,
                 &self.genesis,
                 &parent,
@@ -870,6 +971,11 @@ impl Ledger {
                     skip_invalid: true,
                 },
             )?;
+            // Deferred transfers rewrite the envelope during assembly. Always
+            // replay those blocks and verify the finished batch proof.
+            if block.transfer_proof.is_none() {
+                executed = Some(transition);
+            }
             (block, None)
         };
         let approval = Approval::new(
@@ -887,6 +993,9 @@ impl Ledger {
             params![h, round, serde_json::to_vec(&proposal)?],
         )?;
         db.commit()?;
+        if let Some(transition) = executed {
+            self.transitions.remember(Arc::new(transition));
+        }
         Ok(proposal)
     }
     pub fn prevote(&mut self, key: &SigningKey, proposal: &RoundProposal) -> Result<Approval> {
@@ -1002,6 +1111,11 @@ impl Ledger {
     pub fn pending(&self) -> Result<Vec<SignedTx>> {
         pending(&self.db)
     }
+    pub(crate) fn has_pending(&self) -> Result<bool> {
+        Ok(self
+            .db
+            .query_row("SELECT EXISTS(SELECT 1 FROM pending)", [], |r| r.get(0))?)
+    }
     pub fn enqueue(&mut self, tx: &SignedTx) -> Result<Id> {
         self.enqueue_batch(std::slice::from_ref(tx))?
             .pop()
@@ -1042,6 +1156,19 @@ impl Ledger {
             for tx in txs {
                 let checked = (|| -> Result<_> {
                     ensure!(tx.intent.anchor == anchor, "stale transaction anchor");
+                    if matches!(tx.action_proof, ActionProof::PublicExecution) {
+                        ensure!(
+                            head.protocol == VERSION,
+                            "public execution needs protocol 3"
+                        );
+                        let Action::Call { template: id, .. } = &tx.intent.action else {
+                            bail!("public execution requires a template call");
+                        };
+                        ensure!(
+                            template(&tree, head.registry_root, *id)?.private == 0,
+                            "private inputs require a proof"
+                        );
+                    }
                     ensure!(
                         !matches!(tx.action_proof, ActionProof::BatchTransfer { .. }),
                         "envelope carries a block-only transfer witness"
@@ -1217,6 +1344,11 @@ fn next_time(g: &Genesis, parent: &Header) -> Result<u64> {
         .context("timestamp overflow")
 }
 
+struct CachedTemplate {
+    template: Template,
+    program: OnceCell<Program>,
+}
+
 struct Execution<'a> {
     tree: &'a Trie<'a>,
     genesis: &'a Genesis,
@@ -1226,6 +1358,8 @@ struct Execution<'a> {
     anchor: Anchor,
     base_fee: u128,
     key_cache: RefCell<HashMap<Id, PublicKey>>,
+    // At most one expanded program per execution, bound to the parent registry.
+    last_template: RefCell<Option<Rc<CachedTemplate>>>,
 }
 impl Execution<'_> {
     fn new<'a>(
@@ -1244,7 +1378,44 @@ impl Execution<'_> {
             anchor: parent.anchor()?,
             base_fee: parent.child_fee()?,
             key_cache: RefCell::default(),
+            last_template: RefCell::default(),
         })
+    }
+    fn load_template(&self, id: Id) -> Result<Rc<CachedTemplate>> {
+        if let Some(entry) = self
+            .last_template
+            .borrow()
+            .as_ref()
+            .filter(|e| e.template.id == id)
+        {
+            return Ok(Rc::clone(entry));
+        }
+        let entry = Rc::new(CachedTemplate {
+            template: template(self.tree, self.parent.registry_root, id)?,
+            program: OnceCell::new(),
+        });
+        self.last_template.replace(Some(Rc::clone(&entry)));
+        Ok(entry)
+    }
+    fn public_program<'a>(&self, entry: &'a CachedTemplate) -> Result<&'a Program> {
+        ensure!(
+            self.genesis.protocol == VERSION,
+            "public execution needs protocol 3"
+        );
+        let t = &entry.template;
+        ensure!(t.private == 0, "private inputs require a proof");
+        if let Some(program) = entry.program.get() {
+            return Ok(program);
+        }
+        let program = resolve_program(self.tree, self.parent.registry_root, &t.source)?;
+        ensure!(
+            program.private_inputs() == 0
+                && program.public_inputs() == usize::from(t.public)
+                && program.len() == usize::from(t.steps)
+                && program.state_cells() == usize::from(t.cells),
+            "registered program metadata mismatch"
+        );
+        Ok(entry.program.get_or_init(|| program))
     }
     fn apply(
         &self,
@@ -1261,6 +1432,7 @@ impl Execution<'_> {
             ref anchor,
             base_fee,
             ref key_cache,
+            ..
         } = *self;
         let i = &tx.intent;
         ensure!(
@@ -1307,13 +1479,14 @@ impl Execution<'_> {
             _ => bail!("wrong wallet policy proof"),
         }
         let call_template = if let Action::Call { template: id, .. } = &i.action {
-            Some(template(tree, parent.registry_root, *id)?)
+            Some(self.load_template(*id)?)
         } else {
             None
         };
-        let gas = i
-            .action
-            .gas(call_template.as_ref(), tx.policy_proof.is_some())?;
+        let gas = i.action.gas(
+            call_template.as_ref().map(|c| &c.template),
+            tx.policy_proof.is_some(),
+        )?;
         let (registration, native_value) = match &i.action {
             Action::Send { symbol, amount, .. } if symbol == NATIVE => (0, amount.0),
             Action::Faucet { amount, .. } | Action::Bond { amount, .. } => (0, amount.0),
@@ -1449,9 +1622,10 @@ impl Execution<'_> {
                     public,
                     outputs,
                 },
-                ActionProof::Circuit { stark },
+                witness,
             ) => {
-                let t = call_template.as_ref().context("missing call template")?;
+                let entry = call_template.as_ref().context("missing call template")?;
+                let t = &entry.template;
                 ensure!(
                     public.len() == usize::from(t.public),
                     "incorrect template public inputs"
@@ -1473,7 +1647,19 @@ impl Execution<'_> {
                     public,
                     old,
                 };
-                proof::verify_call_in(t.key, call, proof::state_cells(outputs)?, &stark.0)?;
+                let expected = proof::state_cells(outputs)?;
+                match witness {
+                    ActionProof::Circuit { stark } => {
+                        proof::verify_call_in(t.key, call, expected, &stark.0)?
+                    }
+                    ActionProof::PublicExecution => {
+                        ensure!(
+                            proof::evaluate(self.public_program(entry)?, call, &[])? == expected,
+                            "public execution output mismatch"
+                        );
+                    }
+                    _ => bail!("invalid template call witness"),
+                }
                 let owner = t.owner(i.sender);
                 for (value, cell) in outputs.iter().zip(slot_span(*s, t.cells)?) {
                     set_value(tree, &mut roots.state, slot_key(*id, owner, cell), value)?;
@@ -1770,6 +1956,10 @@ struct AssemblyOptions {
     round: u32,
     skip_invalid: bool,
 }
+fn body_budget(protocol: u16) -> usize {
+    block_byte_limit(protocol) - 2 * proof::MAX_PROOF - MAX_CERT_BYTES - 32768
+}
+
 fn assemble(
     db: &Connection,
     g: &Genesis,
@@ -1778,7 +1968,7 @@ fn assemble(
     key: &SigningKey,
     candidates: Vec<SignedTx>,
     options: AssemblyOptions,
-) -> Result<(Block, Vec<Receipt>)> {
+) -> Result<(Block, Transition)> {
     let AssemblyOptions {
         now,
         round,
@@ -1801,7 +1991,7 @@ fn assemble(
         if chosen.len() == MAX_BLOCK_TXS {
             break;
         }
-        if bytes + size > MAX_BLOCK_BYTES - 2 * proof::MAX_PROOF - MAX_CERT_BYTES - 32768 {
+        if bytes + size > body_budget(g.protocol) {
             ensure!(skip_invalid, "block body exceeds byte budget");
             continue;
         }
@@ -1864,7 +2054,7 @@ fn assemble(
         .transpose()?
         .unwrap_or(validators);
     let header = Header {
-        protocol: VERSION,
+        protocol: g.protocol,
         genesis: parent.genesis,
         height: parent.anchor()?.height,
         parent: parent_id,
@@ -1893,8 +2083,11 @@ fn assemble(
         next_committee,
     };
     block.check_body()?;
-    if !skip_invalid {
-        tree.flush([roots.state, roots.registry])?;
-    }
-    Ok((block, receipts))
+    let transition = Transition {
+        height,
+        header: block.header.id()?,
+        changes: tree.changes([roots.state, roots.registry]),
+        receipts,
+    };
+    Ok((block, transition))
 }

@@ -20,11 +20,19 @@ use crate::{
     types::{Amount, GWEI, Id, SUPPLY, UNIT, digest, hash, public, valid_name},
 };
 
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
+pub const LEGACY_VERSION: u16 = 2;
 pub const BLOCK_GAS_LIMIT: u64 = 30_000_000;
 pub const TARGET_GAS: u64 = BLOCK_GAS_LIMIT / 2;
 pub const MAX_BLOCK_TXS: usize = 1024;
 pub const MAX_BLOCK_BYTES: usize = 16 * 1024 * 1024;
+pub fn block_byte_limit(protocol: u16) -> usize {
+    if protocol == LEGACY_VERSION {
+        8 * 1024 * 1024
+    } else {
+        MAX_BLOCK_BYTES
+    }
+}
 #[cfg(feature = "node")]
 pub const MAX_TX_BYTES: usize = MAX_PROOF * 4 + MAX_SOURCE * 6 + 8 * MAX_APPROVAL_BYTES + 8192;
 pub const MAX_VALIDATORS: usize = 32;
@@ -75,8 +83,8 @@ pub struct Genesis {
 impl Genesis {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.protocol == VERSION,
-            "this binary expects an ML-DSA protocol {VERSION} genesis"
+            matches!(self.protocol, LEGACY_VERSION | VERSION),
+            "unsupported Shera protocol"
         );
         valid_name(&self.chain_id)?;
         self.committee().validate()?;
@@ -297,7 +305,8 @@ impl Header {
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("height overflow"))?;
         ensure!(
-            self.protocol == VERSION
+            self.protocol == genesis.protocol
+                && self.protocol == parent.protocol
                 && self.genesis == parent.genesis
                 && self.parent == parent.id()?
                 && self.height == height,
@@ -405,7 +414,7 @@ impl Block {
             "batch proof commitment mismatch"
         );
         ensure!(
-            serde_json::to_vec(self)?.len() <= MAX_BLOCK_BYTES,
+            serde_json::to_vec(self)?.len() <= block_byte_limit(self.header.protocol),
             "block exceeds byte limit"
         );
         Ok(())
@@ -935,6 +944,8 @@ mod node {
     #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
     pub enum ActionProof {
         Transfer(SendProof),
+        /// Validators execute the registered program against the current cells.
+        PublicExecution,
         DeferredTransfer,
         BatchTransfer {
             debit_after: Amount,

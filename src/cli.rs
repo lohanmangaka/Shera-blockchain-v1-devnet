@@ -116,6 +116,18 @@ enum Command {
         #[command(flatten)]
         tx: TxArgs,
     },
+    /// Sign ordered, public-only calls and submit or export the batch.
+    PublicBatch {
+        template: Id,
+        /// JSON array of {signer, slot, public}. Signer indexes the --from list.
+        file: PathBuf,
+        #[arg(long)]
+        from: Vec<String>,
+        #[arg(long, required_unless_present = "peer", conflicts_with = "peer")]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        peer: Option<String>,
+    },
     /// Inspect the circuit registry.
     Template {
         #[command(subcommand)]
@@ -887,6 +899,36 @@ pub fn run() -> Result<()> {
             read_witness(witness_file.as_deref())?,
             DEFAULT,
         ),
+        Command::PublicBatch {
+            template,
+            file,
+            mut from,
+            out,
+            peer,
+        } => {
+            let calls: Vec<ledger::PublicCall> = read_json(&file, GENESIS_LIMIT)?;
+            if from.is_empty() {
+                from.push(DEFAULT.to_owned());
+            }
+            let keys = from
+                .iter()
+                .map(|name| app.keys.load(name))
+                .collect::<Result<Vec<_>>>()?;
+            let batch = app.ledger()?.prepare_public_calls(template, &keys, calls)?;
+            let ids = batch
+                .iter()
+                .map(|tx| tx.intent.id())
+                .collect::<Result<Vec<_>>>()?;
+            if let Some(path) = out {
+                write_json(&path, &batch)?;
+            } else {
+                let peer = peer.context("missing submission peer")?;
+                let accepted =
+                    network::post::<Vec<Id>>(&network::agent(), &peer, "submit-batch", &batch)?;
+                ensure!(accepted == ids, "peer returned different transaction IDs");
+            }
+            print_json(&ids)
+        }
         Command::Template { command } => match command {
             TemplateCommand::List => print_json(&app.ledger()?.templates()?),
             TemplateCommand::Info { id } => print_json(&app.ledger()?.template(id)?),

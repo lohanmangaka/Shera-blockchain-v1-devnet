@@ -431,7 +431,12 @@ fn execute(
         *dst = circuit::field(src)?;
     }
     let env = call.env.values();
-    for i in 0..program.height() {
+    let rows = if trace.is_some() {
+        program.height()
+    } else {
+        program.len()
+    };
+    for i in 0..rows {
         let regs = machine.regs;
         let skip = machine.skip;
         let step = program.steps.get(i);

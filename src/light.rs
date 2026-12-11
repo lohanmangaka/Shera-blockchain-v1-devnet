@@ -1,6 +1,6 @@
 //! Header synchronization anchored to a locally trusted checkpoint.
 use crate::{
-    chain::{CertifiedHeader, Genesis, Header, VERSION, ValidatorSet},
+    chain::{CertifiedHeader, Genesis, Header, ValidatorSet},
     transport::{HEADERS_PER_PAGE, MAX_HEADER_BYTES, get_bounded},
     types::Id,
 };
@@ -95,7 +95,8 @@ impl LightClient {
     pub fn check_checkpoint(&self) -> Result<()> {
         self.genesis.validate()?;
         ensure!(
-            self.header.protocol == VERSION && self.header.genesis == self.genesis.id()?,
+            self.header.protocol == self.genesis.protocol
+                && self.header.genesis == self.genesis.id()?,
             "inconsistent light checkpoint"
         );
         self.committee.validate()?;

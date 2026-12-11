@@ -321,10 +321,7 @@ fn tick(
     for txs in ask_peers(peers, |peer| get::<Vec<SignedTx>>(client, peer, "pending")) {
         ledger.import_pending(&txs)?;
     }
-    if current.members.len() == 1
-        && ledger.genesis().staking.is_none()
-        && ledger.pending()?.is_empty()
-    {
+    if current.members.len() == 1 && ledger.genesis().staking.is_none() && !ledger.has_pending()? {
         return Ok(());
     }
     // A later proposer carries the highest justified lock it can obtain from the quorum.
@@ -346,7 +343,11 @@ fn tick(
     let proposal = ledger.propose(key, round, time, carry)?;
     let header = &proposal.block.header;
     let reference = ProposalRef::new(&proposal)?;
-    let payload = serde_json::to_vec(&proposal)?;
+    let payload = if peers.is_empty() {
+        Vec::new()
+    } else {
+        serde_json::to_vec(&proposal)?
+    };
     let mine = ledger.prevote(key, &proposal)?;
     let prevotes = collect_votes(
         &current,

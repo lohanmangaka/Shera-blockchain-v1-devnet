@@ -6,6 +6,8 @@ use std::{io::Read, net::SocketAddr, time::Duration};
 use ureq::Agent;
 const TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const MAX_ROUND_BYTES: usize = MAX_BLOCK_BYTES + 2 * MAX_CERT_BYTES + 65536;
+pub(crate) const MAX_HEADER_BYTES: usize = MAX_CERT_BYTES + 65536;
+pub(crate) const HEADERS_PER_PAGE: u64 = 4;
 
 pub fn agent() -> Agent {
     Agent::config_builder()

@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     auth::{PublicKey, SigningKey},
@@ -519,6 +519,37 @@ impl Ledger {
             "SELECT bytes FROM blocks WHERE height=?",
             i64::try_from(height)?,
         )
+    }
+    pub(crate) fn certified_headers(&self, start: u64, count: u64) -> Result<Vec<CertifiedHeader>> {
+        ensure!(
+            start > 0 && (1..=crate::transport::HEADERS_PER_PAGE).contains(&count),
+            "invalid header range"
+        );
+        // A projection of the stored block. Serde skips transactions and proof data.
+        #[derive(Deserialize)]
+        struct StoredCertificate {
+            header: Header,
+            proposal: Approval,
+            certificate: Vec<Approval>,
+            final_round: u32,
+            next_committee: Option<ValidatorSet>,
+        }
+        let mut statement = self
+            .db
+            .prepare_cached("SELECT bytes FROM blocks WHERE height>=? ORDER BY height LIMIT ?")?;
+        let mut rows = statement.query(params![i64::try_from(start)?, count])?;
+        let mut headers = Vec::with_capacity(count as usize);
+        while let Some(row) = rows.next()? {
+            let stored: StoredCertificate = serde_json::from_slice(row.get_ref(0)?.as_blob()?)?;
+            headers.push(CertifiedHeader {
+                header: stored.header,
+                proposal: stored.proposal,
+                certificate: stored.certificate,
+                final_round: stored.final_round,
+                next_committee: stored.next_committee,
+            });
+        }
+        Ok(headers)
     }
     pub fn receipt(&self, id: Id) -> Result<Option<Receipt>> {
         load_row(&self.db, "SELECT bytes FROM receipts WHERE id=?", id)

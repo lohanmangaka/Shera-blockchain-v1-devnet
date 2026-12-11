@@ -63,6 +63,8 @@ Validators also retain the verified state changes and receipts for one proposal 
 
 Light clients pin genesis, follow the finality chain with header signatures and verify paths against the certified roots. Full observers fetch full blocks and also check their state transitions and proofs.
 
+Light sync requests up to four certified headers per round trip and verifies each in order, including any committee handoff. Nodes decode just the certificate fields from their stored blocks for these requests. Earlier protocol-2 peers remain compatible through individual header requests.
+
 ## Age presentations
 
 An issuer signs a salted Poseidon2 commitment after verifying an enrollment proof and checking the disclosed birth date with its own records. The presentation proves that date is on or before the verifier's cutoff under the signed commitment. Dates use the proleptic Gregorian calendar. At the February 29 cutoff in a year without that day, the comparison uses February 28. A verifier supplies an independent age, as-of date, issuer key and challenge, and checks credential expiry. Commitment reuse makes presentations linkable. Revocation and issuer governance are open protocol work.

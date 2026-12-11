@@ -175,6 +175,9 @@ def stake_smoke(binary, directory, light_binary=None, validators=4):
         successor = wait_for(lambda: read(first, "block/3"))
         assert any(v["key"] == candidate for v in successor["certificate"])
         assert wait_for(lambda: read(newcomer, "block/3"))["header"] == successor["header"]
+        page = read(newcomer, "headers/1/3")
+        assert page == [read(newcomer, f"header/{height}") for height in (1, 2, 3)]
+        assert page[1]["next_committee"] == boundary["next_committee"]
         if light_binary is None:
             head = json.loads(cli("light", "sync", "--peer", newcomer, "--checkpoint", checkpoint))
         else:

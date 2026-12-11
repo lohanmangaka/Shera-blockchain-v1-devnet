@@ -1,7 +1,7 @@
 //! Header synchronization anchored to a locally trusted checkpoint.
 use crate::{
-    chain::{CertifiedHeader, Genesis, Header, MAX_CERT_BYTES, VERSION, ValidatorSet},
-    transport::get_bounded,
+    chain::{CertifiedHeader, Genesis, Header, VERSION, ValidatorSet},
+    transport::{HEADERS_PER_PAGE, MAX_HEADER_BYTES, get_bounded},
     types::Id,
 };
 use anyhow::{Result, ensure};
@@ -47,20 +47,49 @@ impl LightClient {
         let target = remote
             .height
             .min(self.header.height.saturating_add(max_headers));
+        let mut paging = true;
         while self.header.height < target {
             let height = self.header.anchor()?.height;
-            let next: CertifiedHeader = get_bounded(
-                client,
-                peer,
-                &format!("header/{height}"),
-                MAX_CERT_BYTES + 65536,
-            )?;
-            self.committee = next.verify(&self.header, &self.genesis, &self.committee)?;
-            self.header = next.header;
+            let count = (target - self.header.height).min(HEADERS_PER_PAGE);
+            if paging && count > 1 {
+                let page = get_bounded::<Vec<CertifiedHeader>>(
+                    client,
+                    peer,
+                    &format!("headers/{height}/{count}"),
+                    count as usize * (MAX_HEADER_BYTES + 1) + 1,
+                );
+                match page {
+                    Ok(page) => {
+                        ensure!(page.len() == count as usize, "incomplete header page");
+                        for next in page {
+                            self.apply_header(next)?;
+                        }
+                        continue;
+                    }
+                    Err(err)
+                        if matches!(
+                            err.downcast_ref::<ureq::Error>(),
+                            Some(ureq::Error::StatusCode(400 | 404))
+                        ) =>
+                    {
+                        // Earlier protocol-2 nodes serve individual headers.
+                        paging = false;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            let next: CertifiedHeader =
+                get_bounded(client, peer, &format!("header/{height}"), MAX_HEADER_BYTES)?;
+            self.apply_header(next)?;
         }
         if self.header.height == remote.height {
             ensure!(self.header == remote, "peer reported a conflicting tip");
         }
+        Ok(())
+    }
+    fn apply_header(&mut self, next: CertifiedHeader) -> Result<()> {
+        self.committee = next.verify(&self.header, &self.genesis, &self.committee)?;
+        self.header = next.header;
         Ok(())
     }
     pub fn check_checkpoint(&self) -> Result<()> {

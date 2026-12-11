@@ -19,9 +19,9 @@ use ureq::Agent;
 use crate::{
     auth::SigningKey,
     chain::{
-        Approval, Block, CertifiedHeader, Genesis, Header, LockedBlock, MAX_BLOCK_BYTES,
-        MAX_CERT_BYTES, MAX_TX_BYTES, Phase, PrecommitRequest, PrevoteCertificate, RoundProposal,
-        SignedTx, ValidatorSet,
+        Approval, Block, Genesis, Header, LockedBlock, MAX_BLOCK_BYTES, MAX_CERT_BYTES,
+        MAX_TX_BYTES, Phase, PrecommitRequest, PrevoteCertificate, RoundProposal, SignedTx,
+        ValidatorSet,
     },
     ledger::Ledger,
     types::{Id, public},
@@ -156,8 +156,14 @@ fn route(
             to_json(ledger.block(h.parse()?)?.context("unknown block")?)
         }
         (&Method::Get, ["", "v1", "header", h]) => {
-            let b = ledger.block(h.parse()?)?.context("unknown block")?;
-            to_json(CertifiedHeader::try_from(&b)?)
+            let header = ledger
+                .certified_headers(h.parse()?, 1)?
+                .pop()
+                .context("unknown block")?;
+            to_json(header)
+        }
+        (&Method::Get, ["", "v1", "headers", start, count]) => {
+            to_json(ledger.certified_headers(start.parse()?, count.parse()?)?)
         }
         (&Method::Get, ["", "v1", "receipt", hash]) => to_json(ledger.receipt(hash.parse()?)?),
         (&Method::Get, ["", "v1", kind @ ("state" | "registry"), h, key]) => {

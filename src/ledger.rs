@@ -3,7 +3,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
     path::Path,
-    rc::Rc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -15,7 +15,7 @@ use crate::{
     auth::{PublicKey, SigningKey},
     chain::*,
     circuit::{self, Environment, Program, STATE_CELLS},
-    merkle::{self, Path as MerklePath, Trie},
+    merkle::{self, Changes, Path as MerklePath, Trie},
     proof::{self, Call, PreparedCircuit, Transfer},
     staking::{self, Bond, Exit, StakeRules},
     types::{Amount, GWEI, Id, NATIVE, UNIT, address, hash, public},
@@ -25,7 +25,6 @@ const SCHEMA:&str="
 CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS blocks (height INTEGER PRIMARY KEY, bytes BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS receipts (id BLOB PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS listing (kind TEXT, id TEXT, bytes BLOB NOT NULL, PRIMARY KEY(kind,id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS votes (
     height INTEGER NOT NULL, round INTEGER NOT NULL, phase INTEGER NOT NULL, hash BLOB NOT NULL,
     PRIMARY KEY(height,round,phase)
@@ -128,7 +127,7 @@ fn token(tree: &Trie<'_>, root: Id, symbol: &str) -> Result<Token> {
 }
 fn write_token(tree: &Trie<'_>, root: &mut Id, t: &Token) -> Result<()> {
     set_value(tree, root, token_key(&t.symbol), t)?;
-    merkle::record(tree.db, "token", &t.symbol, t)
+    tree.record("token", t.symbol.clone(), t)
 }
 fn template(tree: &Trie<'_>, root: Id, id: Id) -> Result<Template> {
     get_value(tree, root, id)?.with_context(|| format!("unknown template {id}"))
@@ -190,7 +189,7 @@ fn resolve_program(tree: &Trie<'_>, root: Id, source: &str) -> Result<Program> {
 }
 fn save_template(tree: &Trie<'_>, root: &mut Id, t: &Template) -> Result<()> {
     set_value(tree, root, t.id, t)?;
-    merkle::record(tree.db, "template", &t.id.to_string(), t)
+    tree.record("template", t.id.to_string(), t)
 }
 pub fn bond_key(validator: Id) -> Id {
     hash("Shera v2 validator bond", &[&validator.0])
@@ -201,12 +200,9 @@ fn bond(tree: &Trie<'_>, root: Id, validator: Id) -> Result<Option<Bond>> {
 fn save_bond(tree: &Trie<'_>, root: &mut Id, key: Id, record: &Bond) -> Result<()> {
     set_value(tree, root, bond_key(key), record)?;
     if record.amount.0 == 0 {
-        tree.db.execute(
-            "DELETE FROM listing WHERE kind='bond' AND id=?",
-            [key.to_string()],
-        )?;
+        tree.remove("bond", key.to_string());
     } else {
-        merkle::record(tree.db, "bond", &key.to_string(), record)?;
+        tree.record("bond", key.to_string(), record)?;
     }
     Ok(())
 }
@@ -222,7 +218,7 @@ fn settle_epoch(
         return Ok(None);
     };
     let target = height.checked_add(1).context("stake height exhausted")?;
-    let mut entries: Vec<Bond> = merkle::list(tree.db, "bond")?;
+    let mut entries: Vec<Bond> = tree.list("bond")?;
     for entry in &mut entries {
         if let Some(exit) = &mut entry.exit
             && exit.inactive_from == target
@@ -291,7 +287,54 @@ pub struct Ledger {
     db: Connection,
     genesis: Genesis,
     id: Id,
-    prepared: RefCell<VecDeque<(Id, Rc<PreparedCircuit>)>>,
+    prepared: RefCell<VecDeque<(Id, Arc<PreparedCircuit>)>>,
+    transitions: Arc<TransitionCache>,
+}
+
+// One validated block per node, shared by its independent SQLite connections.
+#[derive(Default)]
+struct TransitionCache(Mutex<Option<Arc<Transition>>>);
+
+struct Transition {
+    height: u64,
+    header: Id,
+    changes: Changes,
+    receipts: Vec<Receipt>,
+}
+
+impl TransitionCache {
+    // Call after checking the full body and current parent against the header.
+    fn check(
+        &self,
+        db: &Connection,
+        genesis: &Genesis,
+        parent: &Header,
+        current: &ValidatorSet,
+        block: &Block,
+    ) -> Result<Arc<Transition>> {
+        let header = block.header.id()?;
+        if let Ok(cache) = self.0.lock()
+            && let Some(prior) = cache.as_ref().filter(|t| t.header == header)
+        {
+            return Ok(prior.clone());
+        }
+        let transition = Arc::new(validate_transition(
+            db, genesis, parent, current, block, header,
+        )?);
+        if let Ok(mut cache) = self.0.lock()
+            && cache.as_ref().is_none_or(|t| t.height <= transition.height)
+        {
+            *cache = Some(transition.clone());
+        }
+        Ok(transition)
+    }
+    fn finalized(&self, height: u64) {
+        if let Ok(mut cache) = self.0.lock()
+            && cache.as_ref().is_some_and(|t| t.height <= height)
+        {
+            *cache = None;
+        }
+    }
 }
 impl Ledger {
     pub fn initialize(path: &Path, genesis: Genesis) -> Result<Self> {
@@ -410,9 +453,16 @@ impl Ledger {
             genesis,
             id,
             prepared: RefCell::default(),
+            transitions: Arc::default(),
         })
     }
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_cache(path, Arc::default())
+    }
+    pub(crate) fn open_worker(&self, path: &Path) -> Result<Self> {
+        Self::open_with_cache(path, self.transitions.clone())
+    }
+    fn open_with_cache(path: &Path, transitions: Arc<TransitionCache>) -> Result<Self> {
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .with_context(|| format!("opening {} (run shera init first)", path.display()))?;
         setup(&db)?;
@@ -429,6 +479,7 @@ impl Ledger {
             genesis,
             id,
             prepared: RefCell::default(),
+            transitions,
         })
     }
     pub fn genesis(&self) -> &Genesis {
@@ -503,7 +554,7 @@ impl Ledger {
             key,
         )
     }
-    fn prepared(&self, tree: &Trie<'_>, root: Id, t: &Template) -> Result<Rc<PreparedCircuit>> {
+    fn prepared(&self, tree: &Trie<'_>, root: Id, t: &Template) -> Result<Arc<PreparedCircuit>> {
         let mut cache = self.prepared.borrow_mut();
         if let Some(i) = cache.iter().position(|(id, _)| *id == t.id) {
             let entry = cache.remove(i).expect("cached position exists");
@@ -523,7 +574,7 @@ impl Ledger {
         {
             cache.pop_front();
         }
-        let setup = Rc::new(PreparedCircuit::new(program)?);
+        let setup = Arc::new(PreparedCircuit::new(program)?);
         ensure!(
             setup.key() == t.key,
             "local compiler disagrees with the registered key"
@@ -762,7 +813,6 @@ impl Ledger {
             (locked.block, Some(locked.prevotes))
         } else {
             let txs = pending(&db)?;
-            db.execute_batch("SAVEPOINT propose")?;
             let (block, _) = assemble(
                 &db,
                 &self.genesis,
@@ -776,7 +826,6 @@ impl Ledger {
                     skip_invalid: true,
                 },
             )?;
-            db.execute_batch("ROLLBACK TO propose; RELEASE propose")?;
             (block, None)
         };
         let approval = Approval::new(
@@ -822,7 +871,8 @@ impl Ledger {
                     "proposal does not match the validator lock"
                 );
             }
-            validate_for_vote(&db, &self.genesis, &parent, &current, block)?;
+            self.transitions
+                .check(&db, &self.genesis, &parent, &current, block)?;
             remember_vote(&db, height, round, Phase::Prevote, hash)?;
         }
         db.commit()?;
@@ -860,7 +910,8 @@ impl Ledger {
         if !has_vote(&db, height, round, Phase::Precommit, hash)? {
             let prevote = vote_at(&db, height, round, Phase::Prevote)?;
             if prevote != Some(hash) {
-                validate_for_vote(&db, &self.genesis, &parent, &current, block)?;
+                self.transitions
+                    .check(&db, &self.genesis, &parent, &current, block)?;
             }
             let locked = LockedBlock {
                 block: block.clone(),
@@ -895,9 +946,13 @@ impl Ledger {
         }
         let current: ValidatorSet = metadata(&db, "committee")?;
         block.verify_certified(&parent, &self.genesis, &current)?;
-        let receipts = validate_transition(&db, &self.genesis, &parent, &current, block, true)?;
-        commit_block(&db, block, &receipts)?;
+        let transition = self
+            .transitions
+            .check(&db, &self.genesis, &parent, &current, block)?;
+        transition.changes.apply(&db)?;
+        commit_block(&db, block, &transition.receipts)?;
         db.commit()?;
+        self.transitions.finalized(block.header.height);
         Ok(())
     }
     pub fn pending(&self) -> Result<Vec<SignedTx>> {
@@ -989,18 +1044,6 @@ fn remember_vote(db: &Connection, height: i64, round: u32, phase: Phase, hash: I
         "INSERT INTO votes(height,round,phase,hash) VALUES(?,?,?,?)",
         params![height, round, phase.number(), hash],
     )?;
-    Ok(())
-}
-fn validate_for_vote(
-    db: &Connection,
-    g: &Genesis,
-    parent: &Header,
-    current: &ValidatorSet,
-    block: &Block,
-) -> Result<()> {
-    db.execute_batch("SAVEPOINT verify")?;
-    validate_transition(db, g, parent, current, block, false)?;
-    db.execute_batch("ROLLBACK TO verify; RELEASE verify")?;
     Ok(())
 }
 fn pending(db: &Connection) -> Result<Vec<SignedTx>> {
@@ -1385,13 +1428,9 @@ impl Execution<'_> {
                         amount.0 >= rules.minimum_bond.0,
                         "below minimum validator bond"
                     );
-                    let slots: i64 = tree.db.query_row(
-                        "SELECT count(*) FROM listing WHERE kind='bond'",
-                        [],
-                        |r| r.get(0),
-                    )?;
+                    let slots = tree.list::<Bond>("bond")?.len();
                     ensure!(
-                        slots < staking::MAX_STAKERS as i64,
+                        slots < staking::MAX_STAKERS,
                         "validator candidate registry is full"
                     );
                     Bond {
@@ -1425,7 +1464,7 @@ impl Execution<'_> {
                     "bond cannot exit"
                 );
                 let inactive_from = rules.next_committee_height(i.anchor.height)?;
-                let entries: Vec<Bond> = merkle::list(tree.db, "bond")?;
+                let entries: Vec<Bond> = tree.list("bond")?;
                 ensure!(
                     entries
                         .iter()
@@ -1587,8 +1626,8 @@ fn validate_transition(
     parent: &Header,
     current: &ValidatorSet,
     block: &Block,
-    persist: bool,
-) -> Result<Vec<Receipt>> {
+    header: Id,
+) -> Result<Transition> {
     let mut roots = Roots::from(parent);
     let tree = Trie::new(db);
     let ex = Execution::new(&tree, g, parent, block.header.producer, block.header.time)?;
@@ -1636,10 +1675,12 @@ fn validate_transition(
             && roots.registry == block.header.registry_root,
         "computed transition does not match the block header"
     );
-    if persist {
-        tree.flush([roots.state, roots.registry])?;
-    }
-    Ok(receipts)
+    Ok(Transition {
+        height: block.header.height,
+        header,
+        changes: tree.changes([roots.state, roots.registry]),
+        receipts,
+    })
 }
 
 struct AssemblyOptions {
@@ -1684,7 +1725,6 @@ fn assemble(
         }
         let mut post = roots;
         let checkpoint = tree.checkpoint();
-        db.execute_batch("SAVEPOINT candidate")?;
         let applied = ex.apply(&mut post, &tx, true).and_then(|(receipt, batch)| {
             ensure!(
                 gas + receipt.gas_used <= BLOCK_GAS_LIMIT,
@@ -1698,7 +1738,6 @@ fn assemble(
         });
         match applied {
             Ok((receipt, batch)) => {
-                db.execute_batch("RELEASE candidate")?;
                 roots = post;
                 gas += receipt.gas_used;
                 bytes += size + 160;
@@ -1713,7 +1752,6 @@ fn assemble(
                 receipts.push(receipt);
             }
             Err(e) if skip_invalid && e.downcast_ref::<rusqlite::Error>().is_none() => {
-                db.execute_batch("ROLLBACK TO candidate; RELEASE candidate")?;
                 tree.rollback(checkpoint);
             }
             Err(e) => return Err(e),

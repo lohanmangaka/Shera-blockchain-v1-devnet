@@ -12,7 +12,10 @@ use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use crt_zkvm::{
     auth::SigningKey,
-    chain::{Action, Genesis, Intent, MAX_TX_BYTES, Policy, Receipt, Scope, SignedTx, Validator},
+    chain::{
+        Action, Approval, Genesis, Intent, MAX_TX_BYTES, Policy, Receipt, RoundProposal, Scope,
+        SignedTx, Validator,
+    },
     circuit::{self, MAX_SOURCE},
     identity::{Credential, Enrollment, HolderSecret, Presentation, Request},
     ledger::{self, Ledger},
@@ -1390,6 +1393,8 @@ fn bench(samples: usize, batch_size: usize) -> Result<()> {
     let mut transfer_times = Vec::new();
     let mut circuit_times = Vec::new();
     let mut block_times = Vec::new();
+    let mut vote_times = Vec::new();
+    let mut cached_commit_times = Vec::new();
     let tmp = tempfile::tempdir()?;
     let validator = SigningKey::from_seed(&[51; 32]);
     let sender = SigningKey::from_seed(&[52; 32]);
@@ -1407,7 +1412,8 @@ fn bench(samples: usize, batch_size: usize) -> Result<()> {
         faucet_limit: Amount(0),
     };
     let mut sequencer = Ledger::initialize(&tmp.path().join("sequencer.db"), g.clone())?;
-    let mut observer = Ledger::initialize(&tmp.path().join("observer.db"), g)?;
+    let mut observer = Ledger::initialize(&tmp.path().join("observer.db"), g.clone())?;
+    let mut voter = Ledger::initialize(&tmp.path().join("voter.db"), g)?;
     for _ in 0..samples {
         let start = Instant::now();
         let proof = proof::prove_transfer(context, t)?;
@@ -1462,8 +1468,26 @@ fn bench(samples: usize, batch_size: usize) -> Result<()> {
         let start = Instant::now();
         observer.accept(&block)?;
         let verified = start.elapsed();
+        let mut proposal_block = block.clone();
+        proposal_block.certificate.clear();
+        proposal_block.final_round = None;
+        let proposal = RoundProposal {
+            round: 0,
+            approval: Approval::new(
+                &validator,
+                RoundProposal::message(0, &proposal_block, None)?,
+            ),
+            block: proposal_block,
+            justification: None,
+        };
+        let start = Instant::now();
+        voter.prevote(&validator, &proposal)?;
+        vote_times.push(start.elapsed().as_secs_f64() * 1000.0);
+        let start = Instant::now();
+        voter.accept(&block)?;
+        cached_commit_times.push(start.elapsed().as_secs_f64() * 1000.0);
         ensure!(
-            observer.head()? == block.header,
+            observer.head()? == block.header && voter.head()? == block.header,
             "benchmark full nodes disagree"
         );
         let proof = block
@@ -1485,12 +1509,21 @@ fn bench(samples: usize, batch_size: usize) -> Result<()> {
         times.sort_by_key(|t| t.2);
         serde_json::json!({"median_prove_ms":prove,"median_verify_ms":verify,"median_proof_bytes":times[n/2].2})
     };
+    let median = |mut times: Vec<f64>| {
+        times.sort_by(f64::total_cmp);
+        times[times.len() / 2]
+    };
     print_json(&serde_json::json!({
         "arch":std::env::consts::ARCH,
         "samples":samples,
         "template_preprocessing_ms":setup,
         "transfer":summarize(transfer_times),
         "private_range_and_add":summarize(circuit_times),
-        "sqlite_block":{"transfers":batch_size,"including_apply_and_commit":summarize(block_times)}
+        "sqlite_block": {
+            "transfers": batch_size,
+            "including_apply_and_commit": summarize(block_times),
+            "voter_median_prevote_ms": median(vote_times),
+            "voter_median_commit_after_prevote_ms": median(cached_commit_times)
+        }
     }))
 }

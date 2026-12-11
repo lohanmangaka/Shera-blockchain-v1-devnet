@@ -5,7 +5,7 @@ pub use crate::transport::{agent, get, post};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex, OnceLock},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -142,14 +142,13 @@ fn to_json(value: impl Serialize) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&value)?)
 }
 fn route(
-    db: &Path,
+    ledger: &mut Ledger,
     key: Option<&SigningKey>,
     cache: &ProposalCache,
     r: &mut Request,
 ) -> Result<Vec<u8>> {
     let raw = r.url().to_owned();
     let path = raw.split('/').collect::<Vec<_>>();
-    let mut ledger = Ledger::open(db)?;
     match (r.method(), path.as_slice()) {
         (&Method::Get, ["", "v1", "head"]) => to_json(ledger.head()?),
         (&Method::Get, ["", "v1", "genesis"]) => to_json(ledger.genesis()),
@@ -173,7 +172,7 @@ fn route(
         (&Method::Post, ["", "v1", "prevote"]) => {
             let k = key.context("node has no validator key")?;
             let proposal: RoundProposal = read_body(r.as_reader(), MAX_ROUND_BYTES)?;
-            check_clock(&ledger, &proposal)?;
+            check_clock(ledger, &proposal)?;
             let vote = ledger.prevote(k, &proposal)?;
             cache.remember(proposal)?;
             to_json(vote)
@@ -182,7 +181,7 @@ fn route(
             let k = key.context("node has no validator key")?;
             let m: CertificateMessage = read_body(r.as_reader(), MAX_CERT_BYTES + 4096)?;
             let proposal = cache.find(m.proposal)?;
-            check_clock(&ledger, &proposal)?;
+            check_clock(ledger, &proposal)?;
             let prevotes = PrevoteCertificate {
                 round: m.proposal.round,
                 votes: m.votes,
@@ -192,7 +191,7 @@ fn route(
         (&Method::Post, ["", "v1", "precommit"]) => {
             let k = key.context("node has no validator key")?;
             let vote: PrecommitRequest = read_body(r.as_reader(), MAX_ROUND_BYTES)?;
-            check_clock(&ledger, &vote.proposal)?;
+            check_clock(ledger, &vote.proposal)?;
             let approval = ledger.precommit(k, &vote)?;
             cache.remember(vote.proposal)?;
             to_json(approval)
@@ -216,12 +215,12 @@ fn route(
 }
 fn worker(
     server: Arc<Server>,
-    db: PathBuf,
+    mut ledger: Ledger,
     key: Option<Arc<SigningKey>>,
     cache: Arc<ProposalCache>,
 ) {
     for mut request in server.incoming_requests() {
-        let (status, data) = match route(&db, key.as_deref(), &cache, &mut request) {
+        let (status, data) = match route(&mut ledger, key.as_deref(), &cache, &mut request) {
             Ok(value) => (200, value),
             Err(e) => (
                 400,
@@ -249,6 +248,9 @@ pub fn serve(
         url(peer, "head")?;
     }
     let mut ledger = Ledger::open(db)?;
+    let workers = (0..4)
+        .map(|_| ledger.open_worker(db))
+        .collect::<Result<Vec<_>>>()?;
     let server = Arc::new(Server::http(bind).map_err(|e| anyhow!("binding {bind}: {e}"))?);
     println!(
         "Shera {} listening at http://{}",
@@ -257,9 +259,9 @@ pub fn serve(
     );
     let key = key.map(Arc::new);
     let cache = Arc::new(ProposalCache::default());
-    for _ in 0..4 {
-        let (server, db, key, cache) = (server.clone(), db.to_owned(), key.clone(), cache.clone());
-        thread::spawn(move || worker(server, db, key, cache));
+    for worker_db in workers {
+        let (server, key, cache) = (server.clone(), key.clone(), cache.clone());
+        thread::spawn(move || worker(server, worker_db, key, cache));
     }
     let client = agent();
     let mut last_error = None;

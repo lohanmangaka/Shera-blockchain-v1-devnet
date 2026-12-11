@@ -1,7 +1,7 @@
 //! Immutable, path-compressed binary Merkle trie backed by SQLite.
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeMap, HashMap, hash_map::Entry},
     rc::Rc,
 };
 
@@ -22,6 +22,9 @@ CREATE TABLE IF NOT EXISTS trie (
     left_id BLOB,
     right_id BLOB,
     value BLOB
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS listing (
+    kind TEXT, id TEXT, bytes BLOB NOT NULL, PRIMARY KEY(kind,id)
 ) WITHOUT ROWID;";
 
 #[derive(Debug)]
@@ -82,8 +85,9 @@ fn get(db: &Connection, id: Id) -> Result<Node> {
 }
 /// Block-local view. Only nodes reachable from the final roots need SQLite writes.
 pub(crate) struct Trie<'a> {
-    pub db: &'a Connection,
+    db: &'a Connection,
     cache: RefCell<NodeCache>,
+    listings: RefCell<Vec<Listing>>,
 }
 #[derive(Default)]
 struct NodeCache {
@@ -94,11 +98,25 @@ struct CachedNode {
     node: Rc<Node>,
     persisted: bool,
 }
+struct Listing {
+    kind: &'static str,
+    id: String,
+    bytes: Option<Vec<u8>>,
+}
+pub(crate) struct Checkpoint {
+    nodes: usize,
+    listings: usize,
+}
+pub(crate) struct Changes {
+    nodes: Vec<(Id, Node)>,
+    listings: Vec<Listing>,
+}
 impl<'a> Trie<'a> {
     pub fn new(db: &'a Connection) -> Self {
         Self {
             db,
             cache: RefCell::default(),
+            listings: RefCell::default(),
         }
     }
     fn node(&self, id: Id) -> Result<Rc<Node>> {
@@ -126,15 +144,19 @@ impl<'a> Trie<'a> {
         }
         id
     }
-    pub fn checkpoint(&self) -> usize {
-        self.cache.borrow().new_ids.len()
+    pub fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            nodes: self.cache.borrow().new_ids.len(),
+            listings: self.listings.borrow().len(),
+        }
     }
-    pub fn rollback(&self, to: usize) {
+    pub fn rollback(&self, to: Checkpoint) {
         let mut cache = self.cache.borrow_mut();
-        let tail = cache.new_ids.split_off(to);
+        let tail = cache.new_ids.split_off(to.nodes);
         for id in tail {
             cache.nodes.remove(&id);
         }
+        self.listings.borrow_mut().truncate(to.listings);
     }
     fn make_leaf(&self, key: Id, value: &[u8]) -> Id {
         self.intern(
@@ -207,37 +229,113 @@ impl<'a> Trie<'a> {
         }
         Ok(None)
     }
-    pub fn flush(&self, roots: [Id; 2]) -> Result<()> {
-        let cache = self.cache.borrow();
-        let mut pending = Vec::from(roots);
-        let mut visited = HashSet::new();
-        let mut leaf = self
+    pub fn record<T: serde::Serialize>(
+        &self,
+        kind: &'static str,
+        id: String,
+        value: &T,
+    ) -> Result<()> {
+        self.listings.borrow_mut().push(Listing {
+            kind,
+            id,
+            bytes: Some(serde_json::to_vec(value)?),
+        });
+        Ok(())
+    }
+    pub fn remove(&self, kind: &'static str, id: String) {
+        self.listings.borrow_mut().push(Listing {
+            kind,
+            id,
+            bytes: None,
+        });
+    }
+    pub fn list<T: serde::de::DeserializeOwned>(&self, kind: &str) -> Result<Vec<T>> {
+        let mut statement = self
             .db
-            .prepare_cached("INSERT OR IGNORE INTO trie(id,representative,value) VALUES(?,?,?)")?;
-        let mut branch = self.db.prepare_cached(
+            .prepare_cached("SELECT id,bytes FROM listing WHERE kind=?")?;
+        let mut records = statement
+            .query_map([kind], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        for edit in self
+            .listings
+            .borrow()
+            .iter()
+            .filter(|edit| edit.kind == kind)
+        {
+            if let Some(bytes) = &edit.bytes {
+                records.insert(edit.id.clone(), bytes.clone());
+            } else {
+                records.remove(&edit.id);
+            }
+        }
+        records
+            .into_values()
+            .map(|bytes| Ok(serde_json::from_slice(&bytes)?))
+            .collect()
+    }
+    pub fn changes(self, roots: [Id; 2]) -> Changes {
+        let mut cache = self.cache.into_inner();
+        let mut pending = Vec::from(roots);
+        let mut nodes = Vec::new();
+        while let Some(id) = pending.pop() {
+            // An absent node is an unchanged child or has already been visited.
+            if let Some(cached) = cache.nodes.remove(&id)
+                && !cached.persisted
+            {
+                let node = Rc::try_unwrap(cached.node).expect("trie holds the only node reference");
+                if let Node::Branch { left, right, .. } = &node {
+                    pending.extend([*left, *right]);
+                }
+                nodes.push((id, node));
+            }
+        }
+        Changes {
+            nodes,
+            listings: self.listings.into_inner(),
+        }
+    }
+    pub fn flush(self, roots: [Id; 2]) -> Result<()> {
+        let db = self.db;
+        self.changes(roots).apply(db)
+    }
+}
+impl Changes {
+    pub fn apply(&self, db: &Connection) -> Result<()> {
+        let mut leaf =
+            db.prepare_cached("INSERT OR IGNORE INTO trie(id,representative,value) VALUES(?,?,?)")?;
+        let mut branch = db.prepare_cached(
             "
             INSERT OR IGNORE INTO trie(id,representative,depth,left_id,right_id) VALUES(?,?,?,?,?)
         ",
         )?;
-        while let Some(id) = pending.pop() {
-            // An absent node is an unchanged child of a disk-backed branch.
-            if let Some(cached) = cache.nodes.get(&id)
-                && !cached.persisted
-                && visited.insert(id)
-            {
-                match &*cached.node {
-                    Node::Leaf { key, value } => {
-                        leaf.execute(params![id, key, value])?;
-                    }
-                    Node::Branch {
-                        first,
-                        depth,
-                        left,
-                        right,
-                    } => {
-                        branch.execute(params![id, first, depth, left, right])?;
-                        pending.extend([*left, *right]);
-                    }
+        for (id, node) in &self.nodes {
+            match node {
+                Node::Leaf { key, value } => {
+                    leaf.execute(params![id, key, value])?;
+                }
+                Node::Branch {
+                    first,
+                    depth,
+                    left,
+                    right,
+                } => {
+                    branch.execute(params![id, first, depth, left, right])?;
+                }
+            }
+        }
+        if !self.listings.is_empty() {
+            let mut upsert = db.prepare_cached(
+                "INSERT INTO listing(kind,id,bytes) VALUES(?,?,?)
+                 ON CONFLICT(kind,id) DO UPDATE SET bytes=excluded.bytes",
+            )?;
+            let mut delete = db.prepare_cached("DELETE FROM listing WHERE kind=? AND id=?")?;
+            for edit in &self.listings {
+                if let Some(bytes) = &edit.bytes {
+                    upsert.execute(params![edit.kind, edit.id, bytes])?;
+                } else {
+                    delete.execute(params![edit.kind, edit.id])?;
                 }
             }
         }
@@ -286,21 +384,6 @@ pub(crate) fn list<T: serde::de::DeserializeOwned>(db: &Connection, kind: &str) 
     Ok(result)
 }
 
-pub(crate) fn record<T: serde::Serialize>(
-    db: &Connection,
-    kind: &str,
-    id: &str,
-    value: &T,
-) -> Result<()> {
-    let bytes = serde_json::to_vec(value)?;
-    db.prepare_cached(
-        "INSERT INTO listing(kind,id,bytes) VALUES(?,?,?)
-        ON CONFLICT(kind,id) DO UPDATE SET bytes=excluded.bytes",
-    )?
-    .execute(params![kind, id, bytes])?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,11 +397,17 @@ mod tests {
         let mut root = EMPTY;
         tree.insert(&mut root, key, b"transient").unwrap();
         tree.insert(&mut root, key, b"certified").unwrap();
+        tree.record("test", "kept".into(), &"certified").unwrap();
         let first = root;
         let checkpoint = tree.checkpoint();
         tree.insert(&mut root, Id([2; 32]), b"discarded").unwrap();
+        tree.remove("test", "kept".into());
+        tree.record("test", "dropped".into(), &"discarded").unwrap();
         tree.rollback(checkpoint);
+        assert!(list::<String>(&db, "test").unwrap().is_empty());
+        assert_eq!(tree.list::<String>("test").unwrap(), ["certified"]);
         tree.flush([first, EMPTY]).unwrap();
+        assert_eq!(list::<String>(&db, "test").unwrap(), ["certified"]);
         let node_count = || {
             db.query_row("SELECT count(*) FROM trie", [], |r| r.get::<_, i64>(0))
                 .unwrap()

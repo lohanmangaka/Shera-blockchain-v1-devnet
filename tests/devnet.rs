@@ -297,6 +297,11 @@ fn validators_and_light_client_agree_on_finalized_roots() {
     block.certificate = cert[..2].to_vec();
     assert!(nodes[3].accept(&block).is_err());
     block.certificate = cert;
+    let mut altered = block.clone();
+    altered.transactions.swap(0, 1);
+    assert!(nodes[0].accept(&altered).is_err());
+    assert_eq!(nodes[0].head().unwrap(), light.header);
+    nodes[2] = Ledger::open(&tmp.path().join("node2.db")).unwrap();
     CertifiedHeader::try_from(&block)
         .unwrap()
         .verify(&light.header, &g, &light.committee)

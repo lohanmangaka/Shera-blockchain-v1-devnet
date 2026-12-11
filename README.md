@@ -23,6 +23,8 @@ python3 scripts/devnet_smoke.py target/release/shera
 shera bench --samples 7 --batch-size 512
 ```
 
+Measure batch admission and finality across four local validator processes with `cargo run --release --locked --example finality_bench -- --transfers 512` after building the node. The workload reports the time from the first slot to all four nodes observing the certified header.
+
 ## How it works
 
 - **Circuit registry.** Shera assembly compiles into a deterministic instruction schedule over Goldilocks. Each immutable, versioned template records its source, input layout and verification commitment in a Merkle trie. Template calls can compose registered code and update up to four adjacent state cells atomically.

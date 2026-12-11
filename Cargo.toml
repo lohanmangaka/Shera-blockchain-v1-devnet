@@ -24,6 +24,10 @@ name = "shera-recursion"
 path = "src/bin/recursion.rs"
 required-features = ["recursion"]
 
+[[example]]
+name = "finality_bench"
+required-features = ["node"]
+
 [features]
 default = ["node"]
 light = ["dep:clap", "dep:tempfile", "dep:ureq"]

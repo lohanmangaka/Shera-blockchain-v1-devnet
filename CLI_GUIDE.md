@@ -98,6 +98,8 @@ shera --config localnet/config.toml wallet balance --wallet alice
 
 Use `--out signed.json` to prepare an envelope for later submission with `shera submit signed.json --peer 127.0.0.1:30304`. Transactions expire when their parent is finalized into a different tip. Build a fresh envelope against the new tip if the transaction misses its block.
 
+Clients that already have signed envelopes can post a JSON array to `/v1/submit-batch`. The node checks the entire batch against one finalized parent and admits it in a single SQLite transaction. The reply contains the transaction IDs in submission order. An invalid envelope rolls back the batch.
+
 ### Enroll a validator
 
 Generated networks support staking. Use `--block-ms 600` to choose a shorter block interval, `--epoch-blocks 8` for an eight-block epoch, or `--fixed-committee` for genesis-only membership.

@@ -57,6 +57,8 @@ An exit takes effect at an epoch boundary. The minimum withdrawal delay starts w
 
 The proposer sends the full proposal for the prevote. Peers cache the verified proposal for that height and round. Precommit and commit requests can then carry the proposal reference and certificates, with full payload fallback after a cache miss.
 
+The batch submission endpoint checks every signed envelope against a single finalized parent and admits the batch with one durable SQLite commit. Proposers also merge peer queues in batches. Single-validator staked devnets finalize empty blocks so epoch elections proceed when traffic is idle.
+
 Validators also retain the verified state changes and receipts for one proposal in memory. Finalization checks the certificate and the full body commitments before writing those changes atomically. A validator that missed the vote or restarted computes the transition from the finalized parent. Proposal execution stages stake and registry indexes with the authenticated nodes, so rejected proposals and skipped transactions leave the indexes intact.
 
 Light clients pin genesis, follow the finality chain with header signatures and verify paths against the certified roots. Full observers fetch full blocks and also check their state transitions and proofs.

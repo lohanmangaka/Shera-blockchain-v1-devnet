@@ -168,6 +168,10 @@ fn route(
             let t: SignedTx = read_body(r.as_reader(), MAX_TX_BYTES)?;
             to_json(ledger.enqueue(&t)?)
         }
+        (&Method::Post, ["", "v1", "submit-batch"]) => {
+            let txs: Vec<SignedTx> = read_body(r.as_reader(), MAX_BLOCK_BYTES)?;
+            to_json(ledger.enqueue_batch(&txs)?)
+        }
         (&Method::Get, ["", "v1", "lock"]) => to_json(ledger.locked()?),
         (&Method::Post, ["", "v1", "prevote"]) => {
             let k = key.context("node has no validator key")?;
@@ -309,11 +313,12 @@ fn tick(
         return Ok(());
     }
     for txs in ask_peers(peers, |peer| get::<Vec<SignedTx>>(client, peer, "pending")) {
-        for tx in txs {
-            let _ = ledger.enqueue(&tx);
-        }
+        ledger.import_pending(&txs)?;
     }
-    if current.members.len() == 1 && ledger.pending()?.is_empty() {
+    if current.members.len() == 1
+        && ledger.genesis().staking.is_none()
+        && ledger.pending()?.is_empty()
+    {
         return Ok(());
     }
     // A later proposer carries the highest justified lock it can obtain from the quorum.

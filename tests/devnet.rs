@@ -222,14 +222,27 @@ fn validators_and_light_client_agree_on_finalized_roots() {
     assert_eq!(light.header, nodes[0].head().unwrap());
     let b = wallet(&key(6));
     let c = wallet(&key(7));
+    let mut payment_batch = Vec::new();
     for (nonce, to) in [b, c].into_iter().enumerate() {
         let mut i = intent(&nodes[0], wallet(&sender), send(to, 7 * UNIT, NATIVE));
         i.nonce = nonce as u64;
         let tx = nodes[0]
             .prepare_transaction(i, &[&sender], &[], &[], true)
             .unwrap();
-        nodes[0].enqueue(&tx).unwrap();
+        payment_batch.push(tx);
     }
+    let mut invalid = payment_batch[1].clone();
+    invalid.intent.nonce += 1;
+    assert!(
+        nodes[0]
+            .enqueue_batch(&[payment_batch[0].clone(), invalid])
+            .is_err()
+    );
+    assert!(nodes[0].pending().unwrap().is_empty());
+    let accepted = nodes[0].enqueue_batch(&payment_batch).unwrap();
+    assert_eq!(accepted.len(), 2);
+    assert_eq!(nodes[0].enqueue_batch(&payment_batch).unwrap(), accepted);
+    assert_eq!(nodes[0].pending().unwrap().len(), 2);
     let proposal = nodes[0]
         .propose(&validators[0], 0, g.timestamp + 1, None)
         .unwrap();

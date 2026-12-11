@@ -135,12 +135,13 @@ def smoke(binary, directory, light_binary=None):
                 process.wait(timeout=5)
 
 
-def stake_smoke(binary, directory, light_binary=None):
-    base = free_ports(5)
+def stake_smoke(binary, directory, light_binary=None, validators=4):
+    directory.mkdir()
+    base = free_ports(validators + 1)
     net = directory / "stake-network"
     work = directory / "stake-newcomer.db"
     env = {key: value for key, value in os.environ.items() if not key.startswith("SHERA_")}
-    newcomer = f"127.0.0.1:{base + 4}"
+    newcomer = f"127.0.0.1:{base + validators}"
     first = f"127.0.0.1:{base}"
     processes = []
 
@@ -156,7 +157,7 @@ def stake_smoke(binary, directory, light_binary=None):
                 [binary, *map(str, args)], cwd=directory, env=env, stdout=log, stderr=subprocess.STDOUT,
             ))
 
-    cli("devnet", net, "--base-port", base, "--block-ms", 600, "--epoch-blocks", 2)
+    cli("devnet", net, "--base-port", base, "--validators", validators, "--block-ms", 600, "--epoch-blocks", 2)
     candidate = json.loads(client("wallet", "create", "--name", "newcomer"))["key_id"]
     bond = client("stake", "bond", "--validator-wallet", "newcomer", "--amount", 300, "--listen", newcomer)
     cli("--db-path", work, "init", "--genesis", net / "genesis.json")
@@ -166,7 +167,7 @@ def stake_smoke(binary, directory, light_binary=None):
     try:
         start("newcomer", "--db-path", work, "--wallet-dir", net / "wallets",
               "node", "serve", "--validator", "newcomer", "--listen", newcomer, "--peer", first)
-        for index in range(4):
+        for index in range(validators):
             start(f"stake-validator-{index}", "--config", net / f"node-{index}/config.toml", "node", "serve")
         assert wait_for(lambda: read(first, f"receipt/{bond}"))["height"] == 1
         boundary = wait_for(lambda: read(first, "block/2"))
@@ -196,7 +197,7 @@ def stake_smoke(binary, directory, light_binary=None):
                 [*pinned, "00" * 32, "status"], cwd=directory, env=env, capture_output=True, timeout=45,
             )
             assert wrong.returncode != 0 and b"checkpoint contains another header" in wrong.stderr
-        print("A new ML-DSA validator bonded funds, joined at the certified epoch and voted over HTTP.")
+        print(f"A new ML-DSA validator joined the {validators}-validator devnet at the certified epoch and voted.")
     except Exception:
         for path in directory.glob("stake-*.log"):
             print(f"{path.name}\n{path.read_text()}", file=sys.stderr)
@@ -217,4 +218,5 @@ if __name__ == "__main__":
     light_binary = Path(sys.argv[2]).resolve(strict=True) if len(sys.argv) > 2 else None
     with tempfile.TemporaryDirectory(prefix="shera-devnet-") as tmp:
         smoke(binary, Path(tmp), light_binary)
-        stake_smoke(binary,Path(tmp),light_binary)
+        for validators in (4, 1):
+            stake_smoke(binary, Path(tmp) / f"stake-{validators}", light_binary, validators)

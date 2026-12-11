@@ -972,55 +972,93 @@ impl Ledger {
         pending(&self.db)
     }
     pub fn enqueue(&mut self, tx: &SignedTx) -> Result<Id> {
+        self.enqueue_batch(std::slice::from_ref(tx))?
+            .pop()
+            .context("transaction was not admitted")
+    }
+    pub fn enqueue_batch(&mut self, txs: &[SignedTx]) -> Result<Vec<Id>> {
+        ensure!(!txs.is_empty(), "empty submission batch");
+        self.admit(txs, false)
+    }
+    pub(crate) fn import_pending(&mut self, txs: &[SignedTx]) -> Result<()> {
+        self.admit(txs, true)?;
+        Ok(())
+    }
+    fn admit(&mut self, txs: &[SignedTx], skip_invalid: bool) -> Result<Vec<Id>> {
         ensure!(
-            !matches!(tx.action_proof, ActionProof::BatchTransfer { .. }),
-            "envelope carries a block-only transfer witness"
+            txs.len() <= PENDING_LIMIT as usize,
+            "too many pending transactions"
         );
-        let bytes = serde_json::to_vec(tx)?;
-        ensure!(bytes.len() <= MAX_TX_BYTES, "transaction above byte limit");
-        tx.intent.action.validate_shape()?;
+        if txs.is_empty() {
+            return Ok(Vec::new());
+        }
         let db = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let head: Header = metadata(&db, "head")?;
-        ensure!(
-            tx.intent.anchor == head.anchor()?,
-            "stale transaction anchor"
-        );
-        let tree = Trie::new(&db);
-        let acct = account(&tree, head.state_root, tx.intent.sender)?;
-        tx.verify_approvals(&acct, |id| registered_key(&tree, head.state_root, id))?;
-        ensure!(
-            tx.intent.nonce >= acct.nonce
-                && tx.intent.nonce.saturating_sub(acct.nonce) <= MAX_BLOCK_TXS as u64,
-            "transaction nonce outside pending window"
-        );
-        ensure!(
-            tx.intent.fee_cap.0 >= head.child_fee()? && tx.intent.gas_limit <= BLOCK_GAS_LIMIT,
-            "invalid fee or gas limit"
-        );
-        let id = tx.intent.id()?;
-        if !db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pending WHERE id=?)",
-            [id],
-            |r| r.get::<_, bool>(0),
-        )? {
-            let (count, len): (i64, i64) = db.query_row(
+        let mut ids = Vec::with_capacity(txs.len());
+        {
+            let head: Header = metadata(&db, "head")?;
+            let anchor = head.anchor()?;
+            let fee = head.child_fee()?;
+            let tree = Trie::new(&db);
+            let (mut count, mut len): (i64, i64) = db.query_row(
                 "SELECT count(*), COALESCE(sum(length(bytes)),0) FROM pending",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            ensure!(
-                count < PENDING_LIMIT && len + bytes.len() as i64 <= PENDING_BYTES,
-                "pending pool is full"
-            );
-            db.execute(
-                "INSERT INTO pending(id,bytes) VALUES(?,?)",
-                params![id, bytes],
-            )?;
+            let mut lookup = db.prepare_cached("SELECT bytes FROM pending WHERE id=?")?;
+            let mut insert = db.prepare_cached("INSERT INTO pending(id,bytes) VALUES(?,?)")?;
+            for tx in txs {
+                let checked = (|| -> Result<_> {
+                    ensure!(tx.intent.anchor == anchor, "stale transaction anchor");
+                    ensure!(
+                        !matches!(tx.action_proof, ActionProof::BatchTransfer { .. }),
+                        "envelope carries a block-only transfer witness"
+                    );
+                    let bytes = serde_json::to_vec(tx)?;
+                    ensure!(bytes.len() <= MAX_TX_BYTES, "transaction above byte limit");
+                    let id = tx.intent.id()?;
+                    let prior: Option<Vec<u8>> = lookup.query_row([id], |r| r.get(0)).optional()?;
+                    if prior.as_deref() == Some(bytes.as_slice()) {
+                        return Ok((id, None));
+                    }
+                    tx.intent.action.validate_shape()?;
+                    let acct = account(&tree, head.state_root, tx.intent.sender)?;
+                    tx.verify_approvals(&acct, |key| registered_key(&tree, head.state_root, key))?;
+                    ensure!(
+                        tx.intent.nonce >= acct.nonce
+                            && tx.intent.nonce.saturating_sub(acct.nonce) <= MAX_BLOCK_TXS as u64,
+                        "transaction nonce outside pending window"
+                    );
+                    ensure!(
+                        tx.intent.fee_cap.0 >= fee && tx.intent.gas_limit <= BLOCK_GAS_LIMIT,
+                        "invalid fee or gas limit"
+                    );
+                    if prior.is_some() {
+                        return Ok((id, None));
+                    }
+                    ensure!(
+                        count < PENDING_LIMIT && len + bytes.len() as i64 <= PENDING_BYTES,
+                        "pending pool is full"
+                    );
+                    Ok((id, Some(bytes)))
+                })();
+                match checked {
+                    Ok((id, bytes)) => {
+                        if let Some(bytes) = bytes {
+                            insert.execute(params![id, &bytes])?;
+                            count += 1;
+                            len += bytes.len() as i64;
+                        }
+                        ids.push(id);
+                    }
+                    Err(e) if skip_invalid && e.downcast_ref::<rusqlite::Error>().is_none() => {}
+                    Err(e) => return Err(e),
+                }
+            }
         }
         db.commit()?;
-        Ok(id)
+        Ok(ids)
     }
 }
 fn vote_at(db: &Connection, height: i64, round: u32, phase: Phase) -> Result<Option<Id>> {

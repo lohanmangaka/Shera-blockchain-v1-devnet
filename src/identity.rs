@@ -1,7 +1,6 @@
 //! Issuer-attested age proofs with a holder-generated Poseidon2 commitment.
 use anyhow::{Context, Result, ensure};
 use chrono::{Datelike, NaiveDate};
-use ed25519_dalek::SigningKey;
 use p3_field::{PrimeCharacteristicRing, PrimeField64};
 use p3_goldilocks::{Goldilocks, default_goldilocks_poseidon2_8};
 use p3_symmetric::Permutation;
@@ -9,6 +8,7 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    auth::SigningKey,
     chain::{Approval, ProofBytes},
     circuit::{self, Program},
     proof,
@@ -195,7 +195,8 @@ impl Credential {
             commitment: enrollment.commitment,
             expires,
         };
-        let approval = Approval::new(issuer, digest("Shera v1 credential signature", &statement)?);
+        let approval = Approval::new(issuer, digest("Shera v2 credential signature", &statement)?)
+            .with_public_key(issuer);
         Ok(Self {
             statement,
             approval,
@@ -210,8 +211,15 @@ impl Credential {
             ordinal(self.statement.expires)? >= ordinal(as_of)?,
             "credential expired"
         );
-        self.approval
-            .verify(digest("Shera v1 credential signature", &self.statement)?)
+        let issuer_key = self
+            .approval
+            .public_key
+            .as_ref()
+            .context("credential omits issuer key")?;
+        self.approval.verify_with_key(
+            issuer_key,
+            digest("Shera v2 credential signature", &self.statement)?,
+        )
     }
 }
 impl Presentation {

@@ -17,4 +17,5 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --release --locked
       - run: cargo build --release --locked
-      - run: python3 scripts/devnet_smoke.py target/release/shera
+      - run: cargo build --release --locked --no-default-features --features light --bin shera-light
+      - run: python3 scripts/devnet_smoke.py target/release/shera target/release/shera-light

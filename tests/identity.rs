@@ -1,13 +1,13 @@
+use crt_zkvm::auth::SigningKey;
 use crt_zkvm::{
     identity::{Credential, HolderSecret, Request},
     types::{Id, public},
 };
-use ed25519_dalek::SigningKey;
 
 #[test]
 fn birth_date_stays_in_enrollment_and_age_proof_is_challenge_bound() {
     let holder = HolderSecret::new("2005-01-31".parse().unwrap()).unwrap();
-    let issuer = SigningKey::from_bytes(&[31; 32]);
+    let issuer = SigningKey::from_seed(&[31; 32]);
     let request = Request {
         minimum_age: 21,
         as_of: "2026-01-31".parse().unwrap(),
@@ -24,7 +24,7 @@ fn birth_date_stays_in_enrollment_and_age_proof_is_challenge_bound() {
     wrong.as_of = "2026-01-30".parse().unwrap();
     assert!(holder.present(c, wrong).is_err());
     assert!(
-        p.verify(public(&SigningKey::from_bytes(&[32; 32])), &request)
+        p.verify(public(&SigningKey::from_seed(&[32; 32])), &request)
             .is_err()
     );
 }

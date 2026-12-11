@@ -1,5 +1,5 @@
+use crate::auth::SigningKey;
 use anyhow::{Context, Result, bail, ensure};
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{fmt, str::FromStr};
 
@@ -32,11 +32,13 @@ impl<'de> Deserialize<'de> for Id {
             .map_err(serde::de::Error::custom)
     }
 }
+#[cfg(feature = "node")]
 impl rusqlite::ToSql for Id {
     fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
         Ok(self.0.as_slice().into())
     }
 }
+#[cfg(feature = "node")]
 impl rusqlite::types::FromSql for Id {
     fn column_result(v: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
         Ok(Self(v.as_blob()?.try_into().map_err(|_| {
@@ -58,21 +60,11 @@ pub fn hash(domain: &str, parts: &[&[u8]]) -> Id {
 pub fn digest<T: Serialize>(domain: &str, value: &T) -> Result<Id> {
     Ok(hash(domain, &[&serde_json::to_vec(value)?]))
 }
-pub fn address(pubkey: Id) -> Id {
-    hash("Shera v1 wallet address", &[&pubkey.0])
+pub fn address(key_id: Id) -> Id {
+    hash("Shera v2 wallet address", &[&key_id.0])
 }
 pub fn public(key: &SigningKey) -> Id {
-    Id(key.verifying_key().to_bytes())
-}
-pub fn sign(key: &SigningKey, msg: Id) -> String {
-    hex::encode(key.sign(&msg.0).to_bytes())
-}
-pub fn verify_sig(pubkey: Id, msg: Id, sig: &str) -> Result<()> {
-    let mut bytes = [0; 64];
-    hex::decode_to_slice(sig, &mut bytes).context("invalid signature encoding")?;
-    VerifyingKey::from_bytes(&pubkey.0)?
-        .verify_strict(&msg.0, &Signature::from_bytes(&bytes))
-        .context("signature verification failed")
+    key.verifying_key().id()
 }
 
 pub const UNIT: u128 = 1_000_000_000_000_000_000;

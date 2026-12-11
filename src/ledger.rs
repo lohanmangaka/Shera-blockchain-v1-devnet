@@ -1,12 +1,18 @@
 //! SQLite-backed state transitions. The write transaction includes the trie, blocks and receipts.
-use std::{cell::RefCell, collections::VecDeque, path::Path, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+    path::Path,
+    rc::Rc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail, ensure};
-use ed25519_dalek::SigningKey;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
+    auth::{PublicKey, SigningKey},
     chain::*,
     circuit::{self, Environment, Program, STATE_CELLS},
     merkle::{self, Path as MerklePath, Trie},
@@ -29,7 +35,8 @@ CREATE TABLE IF NOT EXISTS proposals (
 CREATE TABLE IF NOT EXISTS locks (height INTEGER PRIMARY KEY, bytes BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS pending (seq INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE, bytes BLOB NOT NULL);";
 
-const DB_VERSION: i64 = 2;
+const DB_VERSION: i64 = 3;
+const KEY_CACHE: usize = 64;
 const PENDING_LIMIT: i64 = 2048;
 const PENDING_BYTES: i64 = 16 * 1024 * 1024;
 const BOOTSTRAP: &[(&str, &str)] = &[
@@ -64,8 +71,8 @@ impl From<&Header> for Roots {
 impl Roots {
     fn empty() -> Self {
         Self {
-            state: merkle::EMPTY,
-            registry: merkle::EMPTY,
+            state: crate::state_proof::EMPTY,
+            registry: crate::state_proof::EMPTY,
         }
     }
 }
@@ -78,14 +85,13 @@ fn set_value<T: Serialize>(tree: &Trie<'_>, root: &mut Id, key: Id, value: &T) -
     tree.insert(root, key, &serde_json::to_vec(value)?)
 }
 
+pub use crate::state_proof::{balance_key, signer_key, token_key};
+
 pub fn account_key(a: Id) -> Id {
     hash("Shera v1 account key", &[&a.0])
 }
-pub fn balance_key(a: Id, symbol: &str) -> Id {
-    hash("Shera v1 balance key", &[&a.0, symbol.as_bytes()])
-}
-pub fn token_key(symbol: &str) -> Id {
-    hash("Shera v1 asset key", &[symbol.as_bytes()])
+fn registered_key(tree: &Trie<'_>, root: Id, id: Id) -> Result<Option<PublicKey>> {
+    get_value(tree, root, signer_key(id))
 }
 pub fn slot_key(template: Id, owner: Id, slot: u64) -> Id {
     hash(
@@ -241,7 +247,7 @@ impl Ledger {
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(
             version == 0 || version == DB_VERSION,
-            "unsupported database version"
+            "incompatible database version. Protocol 2 uses a fresh ML-DSA chain"
         );
         db.pragma_update(None, "journal_mode", "WAL")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -261,6 +267,14 @@ impl Ledger {
         } else {
             let tree = Trie::new(&tx);
             let mut roots = Roots::empty();
+            for validator in &genesis.validators {
+                set_value(
+                    &tree,
+                    &mut roots.state,
+                    signer_key(validator.key),
+                    &validator.public_key,
+                )?;
+            }
             write_token(&tree, &mut roots.state, &Token::native())?;
             for (a, n) in &genesis.allocations {
                 set_balance(&tree, &mut roots.state, *a, NATIVE, n.0)?;
@@ -324,7 +338,7 @@ impl Ledger {
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(
             version == DB_VERSION,
-            "database is uninitialized or uses an unsupported format"
+            "database is uninitialized or belongs to another protocol version"
         );
         let genesis: Genesis = metadata(&db, "genesis")?;
         genesis.validate()?;
@@ -556,9 +570,17 @@ impl Ledger {
             policy_proof,
         };
         let message = tx.authorization()?;
-        tx.approvals = keys.iter().map(|key| Approval::new(key, message)).collect();
+        for key in keys {
+            let approval = Approval::new(key, message);
+            let approval = if registered_key(&tree, head.state_root, approval.key)?.is_some() {
+                approval
+            } else {
+                approval.with_public_key(key)
+            };
+            tx.approvals.push(approval);
+        }
         tx.approvals.sort_by_key(|a| a.key);
-        tx.verify_approvals(&a)?;
+        tx.verify_approvals(&a, |id| registered_key(&tree, head.state_root, id))?;
         Ok(tx)
     }
     /// Standalone mode still validates and certifies a normal network block.
@@ -786,8 +808,9 @@ impl Ledger {
             tx.intent.anchor == head.anchor()?,
             "stale transaction anchor"
         );
-        let acct = account(&Trie::new(&db), head.state_root, tx.intent.sender)?;
-        tx.verify_approvals(&acct)?;
+        let tree = Trie::new(&db);
+        let acct = account(&tree, head.state_root, tx.intent.sender)?;
+        tx.verify_approvals(&acct, |id| registered_key(&tree, head.state_root, id))?;
         ensure!(
             tx.intent.nonce >= acct.nonce
                 && tx.intent.nonce.saturating_sub(acct.nonce) <= MAX_BLOCK_TXS as u64,
@@ -956,6 +979,7 @@ struct Execution<'a> {
     producer: Id,
     anchor: Anchor,
     base_fee: u128,
+    key_cache: RefCell<HashMap<Id, PublicKey>>,
 }
 impl Execution<'_> {
     fn new<'a>(
@@ -971,6 +995,7 @@ impl Execution<'_> {
             producer,
             anchor: parent.anchor()?,
             base_fee: parent.child_fee()?,
+            key_cache: RefCell::default(),
         })
     }
     fn apply(
@@ -986,6 +1011,7 @@ impl Execution<'_> {
             producer,
             ref anchor,
             base_fee,
+            ref key_cache,
         } = *self;
         let i = &tx.intent;
         ensure!(
@@ -995,7 +1021,18 @@ impl Execution<'_> {
         i.action.validate_shape()?;
         let mut a = account(tree, roots.state, i.sender)?;
         ensure!(a.nonce == i.nonce, "invalid wallet nonce");
-        tx.verify_approvals(&a)?;
+        tx.verify_approvals(&a, |id| {
+            if let Some(key) = key_cache.borrow().get(&id) {
+                return Ok(Some(key.clone()));
+            }
+            let key = registered_key(tree, parent.state_root, id)?;
+            if let Some(k) = &key
+                && key_cache.borrow().len() < KEY_CACHE
+            {
+                key_cache.borrow_mut().insert(id, k.clone());
+            }
+            Ok(key)
+        })?;
         match (a.policy.as_ref().and_then(|p| p.template), &tx.policy_proof) {
             (Some(id), Some(stark)) => {
                 let t = template(tree, parent.registry_root, id)?;
@@ -1229,6 +1266,13 @@ impl Execution<'_> {
         }
         let burned = base + registration_burn;
         a.nonce = a.nonce.checked_add(1).context("wallet nonce exhausted")?;
+        for approval in &tx.approvals {
+            if let Some(key) = &approval.public_key
+                && registered_key(tree, roots.state, approval.key)?.is_none()
+            {
+                set_value(tree, &mut roots.state, signer_key(approval.key), key)?;
+            }
+        }
         set_value(tree, &mut roots.state, account_key(i.sender), &a)?;
         let receipt = Receipt {
             hash: i.id()?,
@@ -1389,7 +1433,7 @@ fn assemble(
         if chosen.len() == MAX_BLOCK_TXS {
             break;
         }
-        if bytes + size > MAX_BLOCK_BYTES - 2 * proof::MAX_PROOF - 32768 {
+        if bytes + size > MAX_BLOCK_BYTES - 2 * proof::MAX_PROOF - MAX_CERT_BYTES - 32768 {
             ensure!(skip_invalid, "block body exceeds byte budget");
             continue;
         }

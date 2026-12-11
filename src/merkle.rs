@@ -5,12 +5,14 @@ use std::{
     rc::Rc,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use rusqlite::{Connection, params};
-use serde::{Deserialize, Serialize};
 
-use crate::types::{Id, hash};
-pub const EMPTY: Id = Id([0; 32]);
+pub use crate::state_proof::Path;
+use crate::{
+    state_proof::{EMPTY, bit, branch, leaf},
+    types::Id,
+};
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS trie (
@@ -49,9 +51,6 @@ impl Node {
         }
     }
 }
-fn bit(key: Id, depth: u8) -> bool {
-    key.0[usize::from(depth) / 8] & (0x80_u8 >> (depth % 8)) != 0
-}
 fn first_difference(a: Id, b: Id) -> u16 {
     for (i, (&a, b)) in a.0.iter().zip(b.0).enumerate() {
         if a != b {
@@ -60,13 +59,6 @@ fn first_difference(a: Id, b: Id) -> u16 {
     }
     256
 }
-fn leaf(key: Id, value: &[u8]) -> Id {
-    hash("Shera v1 trie leaf", &[&key.0, value])
-}
-fn branch(depth: u8, left: Id, right: Id) -> Id {
-    hash("Shera v1 trie branch", &[&[depth], &left.0, &right.0])
-}
-
 fn get(db: &Connection, id: Id) -> Result<Node> {
     let mut stmt = db.prepare_cached(
         "SELECT representative, depth, left_id, right_id, value FROM trie WHERE id=?",
@@ -253,43 +245,6 @@ impl<'a> Trie<'a> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Path {
-    pub key: Id,
-    pub terminal: Option<(Id, Vec<u8>)>,
-    pub siblings: Vec<(u8, Id)>,
-}
-impl Path {
-    pub fn verify(&self, root: Id) -> Result<Option<&[u8]>> {
-        let Some((terminal, value)) = &self.terminal else {
-            ensure!(
-                root == EMPTY && self.siblings.is_empty(),
-                "invalid empty trie proof"
-            );
-            return Ok(None);
-        };
-        ensure!(self.siblings.len() <= 256, "invalid trie depth");
-        let mut current = leaf(*terminal, value);
-        let mut upper = 256;
-        for &(depth, sibling) in self.siblings.iter().rev() {
-            ensure!(
-                u16::from(depth) < upper && sibling != EMPTY,
-                "invalid trie branch"
-            );
-            let right = bit(self.key, depth);
-            ensure!(right == bit(*terminal, depth), "leaf outside proved branch");
-            current = if right {
-                branch(depth, sibling, current)
-            } else {
-                branch(depth, current, sibling)
-            };
-            upper = u16::from(depth);
-        }
-        ensure!(current == root, "Merkle root mismatch");
-        Ok((*terminal == self.key).then_some(value.as_slice()))
-    }
-}
 pub(crate) fn prove(db: &Connection, mut root: Id, key: Id) -> Result<Path> {
     let mut siblings = Vec::new();
     while root != EMPTY {

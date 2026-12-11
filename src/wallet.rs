@@ -5,11 +5,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::auth::SigningKey;
 use anyhow::{Context, Result, ensure};
-use ed25519_dalek::SigningKey;
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
+use zeroize::Zeroizing;
 
 use crate::types::{Id, address, public, read_limited, valid_name};
+
+const SEED_PREFIX: &str = "shera-ml-dsa-44:";
 
 pub const DEFAULT: &str = "default";
 pub const FAUCET: &str = "faucet";
@@ -37,11 +40,13 @@ impl Keys {
     }
     pub fn load(&self, name: &str) -> Result<SigningKey> {
         let path = self.path(name)?;
-        let buf = read_limited(&path, 128).with_context(|| format!("loading wallet {name}"))?;
+        let buf = Zeroizing::new(
+            read_limited(&path, 128).with_context(|| format!("loading wallet {name}"))?,
+        );
         decode(std::str::from_utf8(&buf)?)
     }
     pub fn create(&self, name: &str) -> Result<SigningKey> {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate()?;
         self.import(name, &key)?;
         Ok(key)
     }
@@ -101,16 +106,22 @@ impl Keys {
         }
     }
 }
-pub fn decode(hex_key: &str) -> Result<SigningKey> {
-    let mut bytes = [0; 32];
-    hex::decode_to_slice(hex_key.trim(), &mut bytes).context("expected a 32-byte Ed25519 seed")?;
-    Ok(SigningKey::from_bytes(&bytes))
+pub fn decode(text: &str) -> Result<SigningKey> {
+    let seed = text
+        .trim()
+        .strip_prefix(SEED_PREFIX)
+        .context("expected a protocol 2 ML-DSA-44 seed file with the shera-ml-dsa-44 prefix")?;
+    let mut bytes = Zeroizing::new([0; 32]);
+    hex::decode_to_slice(seed, bytes.as_mut()).context("expected a 32-byte ML-DSA seed")?;
+    Ok(SigningKey::from_seed(&bytes))
+}
+pub fn encode(key: &SigningKey) -> Zeroizing<String> {
+    let seed = key.export_seed();
+    let hex_seed = Zeroizing::new(hex::encode(seed.as_ref()));
+    Zeroizing::new(format!("{SEED_PREFIX}{}\n", &*hex_seed))
 }
 pub fn write_secret(dest: &Path, key: &SigningKey) -> Result<()> {
-    write_private(
-        dest,
-        format!("{}\n", hex::encode(key.to_bytes())).as_bytes(),
-    )
+    write_private(dest, encode(key).as_bytes())
 }
 
 pub fn write_private(dest: &Path, bytes: &[u8]) -> Result<()> {
@@ -130,11 +141,11 @@ pub fn write_private(dest: &Path, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let scratch = SigningKey::generate(&mut OsRng);
-    let tmp = parent.join(format!(
-        ".shera-key-{}",
-        hex::encode(&public(&scratch).0[..16])
-    ));
+    let mut suffix = [0; 16];
+    OsRng
+        .try_fill_bytes(&mut suffix)
+        .map_err(|e| anyhow::anyhow!("OS entropy unavailable: {e}"))?;
+    let tmp = parent.join(format!(".shera-key-{}", hex::encode(suffix)));
     let mut out = opts.open(&tmp)?;
     let result = (|| -> Result<()> {
         out.write_all(bytes)?;

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crt_zkvm::auth::SigningKey;
 use crt_zkvm::{
     chain::{
         Action, Approval, CertifiedHeader, Genesis, Intent, Policy, PrecommitRequest,
@@ -9,26 +10,23 @@ use crt_zkvm::{
     network::LightClient,
     types::{Amount, GWEI, Id, NATIVE, SUPPLY, UNIT, address, public},
 };
-use ed25519_dalek::SigningKey;
 use tempfile::tempdir;
 
 fn key(n: u8) -> SigningKey {
-    SigningKey::from_bytes(&[n; 32])
+    SigningKey::from_seed(&[n; 32])
 }
 fn wallet(k: &SigningKey) -> Id {
     address(public(k))
 }
 fn genesis(validators: &[SigningKey], owner: &SigningKey) -> Genesis {
     Genesis {
+        protocol: crt_zkvm::chain::VERSION,
         chain_id: "test-devnet".into(),
         timestamp: 1_700_000_000,
         block_seconds: if validators.len() == 1 { 0 } else { 1 },
         validators: validators
             .iter()
-            .map(|key| Validator {
-                key: public(key),
-                power: 1,
-            })
+            .map(|key| Validator::new(key.verifying_key().clone(), 1))
             .collect(),
         allocations: BTreeMap::from([(wallet(owner), Amount(SUPPLY))]),
         maintenance: wallet(&key(9)),
@@ -70,6 +68,7 @@ fn ledger_commits_only_valid_proofs_and_preserves_historical_paths() {
     let a = wallet(&alice);
     let b = wallet(&bob);
     let tx = prepare(&l, &alice, send(b, 2 * UNIT, NATIVE));
+    assert!(tx.approvals[0].public_key.is_some());
     let (_, r) = l.seal(&validator, vec![tx.clone()]).unwrap();
     assert_eq!(l.balance(b, NATIVE).unwrap(), 2 * UNIT);
     assert_eq!(
@@ -96,6 +95,12 @@ fn ledger_commits_only_valid_proofs_and_preserves_historical_paths() {
     assert!(present.verify(root.registry_root).is_err());
 
     let mut tx = prepare(&l, &alice, send(b, UNIT, NATIVE));
+    assert!(tx.approvals[0].public_key.is_none());
+    let key_id = public(&alice);
+    let key_path = l.path(1, ledger::signer_key(key_id), false).unwrap();
+    let key: crt_zkvm::auth::PublicKey =
+        serde_json::from_slice(key_path.verify(root.state_root).unwrap().unwrap()).unwrap();
+    assert_eq!(key.id(), key_id);
     if let crt_zkvm::chain::ActionProof::Transfer(ref mut p) = tx.action_proof {
         p.credit_after.0 += 1;
     }

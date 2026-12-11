@@ -1,0 +1,61 @@
+//! Bounded JSON transport for full nodes and header-only clients.
+use crate::chain::{MAX_BLOCK_BYTES, MAX_CERT_BYTES};
+use anyhow::{Result, ensure};
+use serde::{Serialize, de::DeserializeOwned};
+use std::{io::Read, net::SocketAddr, time::Duration};
+use ureq::Agent;
+const TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const MAX_ROUND_BYTES: usize = MAX_BLOCK_BYTES + 2 * MAX_CERT_BYTES + 65536;
+
+pub fn agent() -> Agent {
+    Agent::config_builder()
+        .timeout_global(Some(TIMEOUT))
+        .max_redirects(0)
+        .proxy(None)
+        .build()
+        .into()
+}
+pub(crate) fn url(peer: &str, path: &str) -> Result<String> {
+    let authority = peer
+        .strip_prefix("http://")
+        .unwrap_or(peer)
+        .trim_end_matches('/');
+    ensure!(
+        authority.parse::<SocketAddr>().is_ok(),
+        "peer must be a numeric IP and port"
+    );
+    Ok(format!("http://{authority}/v1/{path}"))
+}
+pub(crate) fn read_body<T: DeserializeOwned>(r: impl Read, max: usize) -> Result<T> {
+    let mut data = Vec::new();
+    r.take(max as u64 + 1).read_to_end(&mut data)?;
+    ensure!(data.len() <= max, "RPC body exceeds byte limit");
+    Ok(serde_json::from_slice(&data)?)
+}
+pub fn get<T: DeserializeOwned>(client: &Agent, peer: &str, path: &str) -> Result<T> {
+    get_bounded(client, peer, path, MAX_ROUND_BYTES)
+}
+pub fn get_bounded<T: DeserializeOwned>(
+    client: &Agent,
+    peer: &str,
+    path: &str,
+    max: usize,
+) -> Result<T> {
+    let response = client.get(url(peer, path)?).call()?;
+    read_body(response.into_body().into_reader(), max)
+}
+pub fn post<T: DeserializeOwned>(
+    client: &Agent,
+    peer: &str,
+    path: &str,
+    value: &impl Serialize,
+) -> Result<T> {
+    let data = serde_json::to_vec(value)?;
+    let request = client
+        .post(url(peer, path)?)
+        .header("content-type", "application/json");
+    match request.send(&data) {
+        Ok(r) => read_body(r.into_body().into_reader(), MAX_ROUND_BYTES),
+        Err(e) => Err(e.into()),
+    }
+}

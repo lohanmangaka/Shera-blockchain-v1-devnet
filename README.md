@@ -29,7 +29,17 @@ shera bench --samples 7 --batch-size 512
 - **STARKs.** Plonky3 provides hiding FRI commitments over Goldilocks. Full validators verify template proofs using the authenticated key and public statement. They check transaction signatures, nonces, gas and state changes separately. A block can share one STARK across many public-balance transfers.
 - **Ledger.** SQLite WAL stores blocks, receipts and immutable, path-compressed Merkle tries. SHERA begins with 100 million coins and 18 decimal places. Checked integer balances support custom assets. Base fees burn SHERA, proposers receive tips and template registrations fund the maintenance account.
 - **Finality.** A configured, weighted validator set runs two voting phases. A precommit certificate requires more than two thirds of voting power. Validators persist votes and locks and can retry with a different proposer in a later round. Light clients follow signed headers and verify state and registry proofs from peers.
-- **Wallets and credentials.** Ed25519 keys authorize default wallets. A wallet can adopt a threshold key policy and a circuit-based spending rule. A holder can prove an issuer-attested age threshold while keeping the birth date and salt out of the presentation.
+- **Wallets and credentials.** ML-DSA-44 authenticates wallets, validators and credential issuers. A wallet can adopt a threshold key policy and a circuit-based spending rule. A holder can prove an issuer-attested age threshold while keeping the birth date and salt out of the presentation.
+
+## Edge verification
+
+Create a local checkpoint with the full CLI and use the separate header and Merkle verifier on an edge device. Its build excludes SQLite and the proving engine.
+
+```bash
+cargo build --release --locked --no-default-features --features light --bin shera-light
+```
+
+Protocol 2 uses fresh ML-DSA keys and a new genesis. The previous devnet remains readable using the protocol 1 commit `e3e53fc`. Use a new database and wallet directory for protocol 2.
 
 ## Development scope
 

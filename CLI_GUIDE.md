@@ -13,7 +13,7 @@ shera send --from alice --to default --amount 12.5
 shera query status
 ```
 
-A recipient can be a local wallet name or a 32-byte hex address. The wallet directory defaults to the database filename plus `.keys`. `shera wallet public-key` prints the Ed25519 public key, and `shera wallet address` prints the separate account address. Use `shera wallet export --name alice --out alice.key` and `shera wallet import --name alice --file alice.key` when moving keys. On Unix the CLI creates secret files with mode `0600`.
+A recipient can be a local wallet name or a 32-byte hex address. The wallet directory defaults to the database filename plus `.keys`. `shera wallet public-key` prints the ML-DSA-44 verification key. `shera wallet key-id` prints its 32-byte fingerprint for policies and issuer trust, and `shera wallet address` prints the account address. Use `shera wallet export --name alice --out alice.key` and `shera wallet import --name alice --file alice.key` when moving keys. On Unix the CLI creates secret files with mode `0600`.
 
 ```bash
 shera token create --name "Alice Token" --symbol ALC --decimals 6 --supply 1000 --from alice
@@ -54,7 +54,7 @@ Verification prints the exact public inputs, prior cells and output cells that t
 
 ### Wallet policies
 
-Switch a wallet to a threshold of public keys with `wallet policy --key <pubkey> --key <pubkey> --threshold 2`. For a wallet that uses different signing keys from its initial address, send with `--account <original-address> --from <signer-one> --co-signer <signer-two>`.
+Switch a wallet to a threshold of public keys with `wallet policy --key <key-id> --key <key-id> --threshold 2`. For a wallet that uses different signing keys from its initial address, send with `--account <original-address> --from <signer-one> --co-signer <signer-two>`.
 
 A policy may also require a registered `--template` whose single output equals one. The policy circuit starts with a zero state cell. Public inputs are the action code, four low-to-high 32-bit amount limbs, then eight intent-hash limbs. The policy sees the wallet address and target height as authenticated environment inputs. When the circuit uses private inputs, pass `--policy-witness-file`. `wallet policy --reset` restores the default key rule after the current policy approves the change.
 
@@ -91,7 +91,15 @@ alice=$(shera --config localnet/config.toml wallet address --name alice)
 shera light balance --peer 127.0.0.1:30304 --checkpoint light.json "$alice"
 ```
 
-The observer verifies full blocks, including STARKs. The light client trusts its local genesis and verifies quorum certificates and Merkle paths from peers. The checkpoint file records its latest verified header.
+The observer verifies full blocks, including STARKs. The light client trusts its local genesis and verifies quorum certificates and Merkle paths from peers. The checkpoint file records its latest verified header. The separate `shera-light` executable accepts the same checkpoint and verifies the same signatures and paths with no ledger database or prover.
+
+```bash
+cargo build --release --locked --no-default-features --features light --bin shera-light
+target/release/shera-light --checkpoint light.json sync --peer 127.0.0.1:30304
+target/release/shera-light --checkpoint light.json balance "$alice" --peer 127.0.0.1:30304
+```
+
+The initial checkpoint is trusted local input. Pass `--genesis-hash` when you have the genesis header fingerprint from a separate trusted channel.
 
 ## Age credentials
 
@@ -101,7 +109,7 @@ The holder keeps `holder.key`. The issuer verifies the disclosed birth date in `
 shera wallet create --name issuer
 shera identity enroll --birth 2004-01-31 --secret holder.key --out enrollment.json
 shera identity issue --enrollment enrollment.json --issuer issuer --expires 2030-01-01 --out credential.json
-issuer=$(shera wallet public-key --name issuer)
+issuer=$(shera wallet key-id --name issuer)
 challenge="0x$(openssl rand -hex 32)"
 shera identity prove-age --secret holder.key --credential credential.json \
   --minimum-age 21 --as-of 2026-01-31 --challenge "$challenge" --out age.proof

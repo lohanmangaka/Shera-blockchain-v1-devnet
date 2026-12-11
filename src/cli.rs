@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use crt_zkvm::{
+    auth::{PublicKey, SigningKey},
     chain::{Action, Genesis, Intent, MAX_TX_BYTES, Policy, Receipt, Scope, SignedTx, Validator},
     circuit::{self, MAX_SOURCE},
     identity::{Credential, Enrollment, HolderSecret, Presentation, Request},
@@ -26,6 +27,7 @@ use crt_zkvm::{
 use serde::{Deserialize, Serialize};
 
 const SMALL: usize = 256 * 1024;
+const GENESIS_LIMIT: usize = 1024 * 1024;
 const PROOF_JSON: usize = MAX_PROOF * 2 + 8192;
 
 #[derive(Parser)]
@@ -205,6 +207,11 @@ enum WalletCommand {
         name: String,
     },
     PublicKey {
+        #[arg(short,long,default_value=DEFAULT)]
+        name: String,
+    },
+    /// Print the 32-byte fingerprint used in wallet policies and issuer trust.
+    KeyId {
         #[arg(short,long,default_value=DEFAULT)]
         name: String,
     },
@@ -508,7 +515,7 @@ impl App {
     fn ledger(&self) -> Result<Ledger> {
         Ledger::open(&self.db)
     }
-    fn genesis(&self, chain_id: String, validator_keys: Vec<Id>) -> Result<Genesis> {
+    fn genesis(&self, chain_id: String, validator_keys: Vec<PublicKey>) -> Result<Genesis> {
         valid_name(&chain_id)?;
         let default = address(public(&self.keys.ensure(DEFAULT)?));
         let faucet = address(public(&self.keys.ensure(FAUCET)?));
@@ -519,6 +526,7 @@ impl App {
             (maintenance, Amount(SUPPLY - 11_000_000 * UNIT)),
         ]);
         Ok(Genesis {
+            protocol: crt_zkvm::chain::VERSION,
             chain_id,
             timestamp: self.config.chain.timestamp,
             block_seconds: self.config.chain.block_seconds,
@@ -528,7 +536,7 @@ impl App {
             faucet_limit: Amount(100_000 * UNIT),
             validators: validator_keys
                 .into_iter()
-                .map(|key| Validator { key, power: 1 })
+                .map(|key| Validator::new(key, 1))
                 .collect(),
         })
     }
@@ -539,12 +547,13 @@ impl App {
         export: Option<PathBuf>,
     ) -> Result<()> {
         let ledger = if let Some(file) = genesis {
-            let g: Genesis = read_json(&file, SMALL)?;
+            let g: Genesis = read_json(&file, GENESIS_LIMIT)?;
             if let Some(id) = chain_id {
                 ensure!(g.chain_id == id, "chain ID differs from genesis");
             }
             Ledger::initialize(&self.db, g)?
-        } else if let Ok(ledger) = self.ledger() {
+        } else if self.db.try_exists()? {
+            let ledger = self.ledger()?;
             if let Some(id) = chain_id {
                 ensure!(
                     ledger.genesis().chain_id == id,
@@ -555,7 +564,10 @@ impl App {
         } else {
             let id = chain_id.unwrap_or_else(|| self.config.chain.chain_id.clone());
             let key = self.keys.ensure(VALIDATOR)?;
-            Ledger::initialize(&self.db, self.genesis(id, vec![public(&key)])?)?
+            Ledger::initialize(
+                &self.db,
+                self.genesis(id, vec![key.verifying_key().clone()])?,
+            )?
         };
         if let Some(file) = export {
             write_json(&file, ledger.genesis())?;
@@ -850,8 +862,11 @@ pub fn run() -> Result<()> {
 fn wallet_command(app: &App, command: WalletCommand) -> Result<()> {
     match command {
         WalletCommand::Create { name } => {
-            let key = public(&app.keys.create(&name)?);
-            print_json(&serde_json::json!({"name":name,"address":address(key),"public_key":key}))
+            let secret = app.keys.create(&name)?;
+            let key = secret.verifying_key();
+            print_json(
+                &serde_json::json!({"name":name,"address":address(key.id()),"key_id":key.id(),"public_key":key}),
+            )
         }
         WalletCommand::List => {
             let list = app.keys.list()?;
@@ -866,7 +881,9 @@ fn wallet_command(app: &App, command: WalletCommand) -> Result<()> {
                     .as_ref()
                     .map(|l| l.balance(addr, NATIVE).map(|n| format_units(n, 18)))
                     .transpose()?;
-                results.push(serde_json::json!({"name":name,"address":addr,"public_key":key,"shera":balance}));
+                results.push(
+                    serde_json::json!({"name":name,"address":addr,"key_id":key,"shera":balance}),
+                );
             }
             print_json(&results)
         }
@@ -875,6 +892,10 @@ fn wallet_command(app: &App, command: WalletCommand) -> Result<()> {
             Ok(())
         }
         WalletCommand::PublicKey { name } => {
+            println!("{}", app.keys.load(&name)?.verifying_key());
+            Ok(())
+        }
+        WalletCommand::KeyId { name } => {
             println!("{}", public(&app.keys.load(&name)?));
             Ok(())
         }
@@ -897,7 +918,7 @@ fn wallet_command(app: &App, command: WalletCommand) -> Result<()> {
             if let Some(out) = out {
                 wallet::write_secret(&out, &key)?;
             } else {
-                println!("{}", hex::encode(key.to_bytes()));
+                print!("{}", &*wallet::encode(&key));
             }
             Ok(())
         }
@@ -988,7 +1009,7 @@ fn devnet(dir: &Path, count: usize, base_port: u16, seconds: u64, chain_id: Stri
         let root = dir.join(format!("node-{i}"));
         fs::create_dir(&root)?;
         let db = root.join("shera.db");
-        pubs.push(public(&Keys::for_db(&db).create(VALIDATOR)?));
+        pubs.push(Keys::for_db(&db).create(VALIDATOR)?.verifying_key().clone());
         let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port + i as u16);
         nodes.push((root, db, bind));
     }
@@ -1035,12 +1056,12 @@ fn light(command: LightCommand) -> Result<()> {
             genesis,
             checkpoint,
         } => {
-            let light = LightClient::new(read_json(&genesis, SMALL)?)?;
+            let light = LightClient::new(read_json(&genesis, GENESIS_LIMIT)?)?;
             write_json(&checkpoint, &light)?;
             print_json(&light.header)
         }
         LightCommand::Sync { peer, checkpoint } => {
-            let mut light: LightClient = read_json(&checkpoint, SMALL)?;
+            let mut light: LightClient = read_json(&checkpoint, GENESIS_LIMIT)?;
             light.update(&client, &peer)?;
             atomic_json(&checkpoint, &light, true)?;
             print_json(&light.header)
@@ -1051,7 +1072,7 @@ fn light(command: LightCommand) -> Result<()> {
             address,
             token,
         } => {
-            let light: LightClient = read_json(&checkpoint, SMALL)?;
+            let light: LightClient = read_json(&checkpoint, GENESIS_LIMIT)?;
             let data = light
                 .value(&client, &peer, ledger::token_key(&token), false)?
                 .context("unknown token")?;
@@ -1070,7 +1091,7 @@ fn light(command: LightCommand) -> Result<()> {
             checkpoint,
             id,
         } => {
-            let light: LightClient = read_json(&checkpoint, SMALL)?;
+            let light: LightClient = read_json(&checkpoint, GENESIS_LIMIT)?;
             let bytes = light
                 .value(&client, &peer, id, true)?
                 .context("unknown template")?;
@@ -1230,17 +1251,15 @@ fn bench(samples: usize, batch_size: usize) -> Result<()> {
     let mut circuit_times = Vec::new();
     let mut block_times = Vec::new();
     let tmp = tempfile::tempdir()?;
-    let validator = ed25519_dalek::SigningKey::from_bytes(&[51; 32]);
-    let sender = ed25519_dalek::SigningKey::from_bytes(&[52; 32]);
+    let validator = SigningKey::from_seed(&[51; 32]);
+    let sender = SigningKey::from_seed(&[52; 32]);
     let sender_addr = address(public(&sender));
     let g = Genesis {
+        protocol: crt_zkvm::chain::VERSION,
         chain_id: "shera-bench".into(),
         timestamp: 42,
         block_seconds: 0,
-        validators: vec![Validator {
-            key: public(&validator),
-            power: 1,
-        }],
+        validators: vec![Validator::new(validator.verifying_key().clone(), 1)],
         allocations: BTreeMap::from([(sender_addr, Amount(SUPPLY))]),
         maintenance: sender_addr,
         faucet: None,

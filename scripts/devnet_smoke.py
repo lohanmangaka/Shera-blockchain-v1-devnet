@@ -48,7 +48,7 @@ def wait_for(action, timeout=45):
     raise RuntimeError("network check timed out")
 
 
-def smoke(binary, directory):
+def smoke(binary, directory, light_binary=None):
     base = free_ports()
     net = directory / "network"
     processes = {}
@@ -93,9 +93,16 @@ def smoke(binary, directory):
             p = f"127.0.0.1:{base + index}"
             assert wait_for(lambda: read(p, "block/1"))["header"] == expected
 
-        cli("light", "sync", "--peer", peer, "--checkpoint", checkpoint)
-        alice_balance = json.loads(cli("light", "balance", "--peer", peer, "--checkpoint", checkpoint, alice))
-        bob_balance = json.loads(cli("light", "balance", "--peer", peer, "--checkpoint", checkpoint, bob))
+        def light(*args):
+            if light_binary is None:
+                return cli("light", *args, "--checkpoint", checkpoint)
+            return subprocess.check_output(
+                [light_binary, "--checkpoint", checkpoint, *args], cwd=directory, env=env, text=True, timeout=45,
+            ).strip()
+
+        light("sync", "--peer", peer)
+        alice_balance = json.loads(light("balance", "--peer", peer, alice))
+        bob_balance = json.loads(light("balance", "--peer", peer, bob))
         assert alice_balance["balance"] == "9", alice_balance
         assert bob_balance["balance"] == "4.25", bob_balance
 
@@ -130,5 +137,6 @@ def smoke(binary, directory):
 
 if __name__ == "__main__":
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/release/shera").resolve(strict=True)
+    light_binary = Path(sys.argv[2]).resolve(strict=True) if len(sys.argv) > 2 else None
     with tempfile.TemporaryDirectory(prefix="shera-devnet-") as tmp:
-        smoke(binary, Path(tmp))
+        smoke(binary, Path(tmp), light_binary)

@@ -14,7 +14,9 @@ Both native and custom balances are checked `u128` integers. Field arithmetic is
 
 The gas target is 15 million within a 30 million block limit. Base fees adjust toward the target with a minimum of one gwei. Send operations use 21,000 base gas and 5,000 verification gas. Deployment costs 32,000 plus 200 per source byte. Circuit calls add call, verification, storage and expanded-step costs. The base fee burns, and the proposer receives the effective priority fee. Creating a custom token burns one SHERA. Registering a template charges one SHERA with 80 percent burned and the rest credited to the maintenance address. Custom token supply is fixed at registration.
 
-Ed25519 signs authorizations. The address is the domain-separated BLAKE3 digest of the public key. The small multiplicative group in the original Goldilocks signature proposal does not provide a suitable transaction-signature security margin. A registered wallet policy can require multiple keys and a proof of its circuit's spending rule.
+Protocol 2 uses [ML-DSA-44](https://csrc.nist.gov/pubs/fips/204/final) for transactions, proposals, votes and credentials. Wallet addresses and key fingerprints remain 32-byte domain-separated digests. Verifying keys and signatures use the standard 1,312-byte and 2,420-byte encodings, represented as unpadded base64 on the JSON wire. A wallet carries its public key on first use. Later blocks can resolve the key from the authenticated state anchored by the transaction. Validator approvals reference keys in the trusted set. A wallet policy can require multiple keys and a proof of its spending rule.
+
+These are post-quantum signatures. End-to-end quantum security also depends on the hash commitments and the proof system, including their assumptions about quantum adversaries. The protocol keeps 256-bit BLAKE3 identifiers, and the devnet parameters carry no quantified end-to-end quantum security claim.
 
 ## ZK-ISA
 
@@ -52,9 +54,9 @@ Light clients pin genesis, follow the finality chain with header signatures and 
 An issuer signs a salted Poseidon2 commitment after verifying an enrollment proof and checking the disclosed birth date with its own records. The presentation proves that date is on or before the verifier's cutoff under the signed commitment. Dates use the proleptic Gregorian calendar. At the February 29 cutoff in a year without that day, the comparison uses February 28. A verifier supplies an independent age, as-of date, issuer key and challenge, and checks credential expiry. Commitment reuse makes presentations linkable. Revocation and issuer governance are open protocol work.
 
 
-## ARM64 benchmark
+## Protocol 1 ARM64 benchmark
 
-Run `shera bench --samples 7 --batch-size 512` with a release binary. The December 2026 run on the development ARM64 host measured these medians over seven samples.
+Run `shera bench --samples 7 --batch-size 512` with a release binary. The December 2026 run of protocol 1 at commit `e3e53fc` on the development ARM64 host measured these medians over seven samples.
 
 | Workload | Prove or assemble | Verify or apply | Proof size |
 | --- | ---: | ---: | ---: |

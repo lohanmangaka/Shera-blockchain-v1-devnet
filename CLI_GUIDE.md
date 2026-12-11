@@ -52,6 +52,24 @@ shera proof verify --code examples/private-range.shera --context "$challenge" re
 
 Verification prints the exact public inputs, prior cells and output cells that the proof authenticates. A caller that has its own expected values compares them to these fields.
 
+### Recursive aggregation
+
+Build the optional `shera-recursion` binary with `cargo build --release --locked --features recursion --bin shera-recursion`. Use the same Shera assembly as for registered contracts. Supply `--registry <database>` when the source uses `TEMPLATE_CALL`.
+
+Each invocation JSON file contains `context` and `caller` as 32-byte hex IDs, integer `slot` and `height`, a `public` input array, and a four-element `old` array with unused cells set to zero. Run `shera-recursion prove --source <template> --call <invocation.json> --witness <private-inputs.json> --out <leaf.json>`. The output contains the public invocation, four new cells and a salted STARK.
+
+Create two child specifications for the ordered templates. Each leaf specification is an object such as `{"kind":"leaf","source":"template.shera","leaf":"sample.json"}`. Paths are relative to each specification.
+
+```bash
+shera-recursion prepare --left left.json --right right.json --out pair.verifier
+shera-recursion aggregate --left left.json --right right.json --verifier-id "$VERIFIER_ID" --out pair.proof
+shera-recursion verify --verifier pair.verifier --verifier-id "$VERIFIER_ID" --proof pair.proof --claims expected.json
+```
+
+Prepare the verifier with locally trusted template sources. Its fingerprint is the value printed by `prepare`. Provide the fingerprint to verifiers independently of the proof and authority files. The prover can replace the sample leaves with other valid calls under the same template pair. The verifier supplies `expected.json` with the ordered public claims, each with the `invocation` and `new` fields from the expected call.
+
+Merge two aggregates with the same commands by using child specifications with `"kind":"aggregate"` and the fields `verifier`, `verifier_id`, `proof` and `claims`. Use trusted fingerprints for both children. The resulting claim order is all left claims followed by all right claims. A proof can cover up to 16 calls. This workflow runs off-chain.
+
 ### Wallet policies
 
 Switch a wallet to a threshold of public keys with `wallet policy --key <key-id> --key <key-id> --threshold 2`. For a wallet that uses different signing keys from its initial address, send with `--account <original-address> --from <signer-one> --co-signer <signer-two>`.

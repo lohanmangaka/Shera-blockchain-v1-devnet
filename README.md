@@ -43,6 +43,6 @@ Protocol 2 uses fresh ML-DSA keys and a new genesis. The previous devnet remains
 
 ## Development scope
 
-The executable targets a devnet with fixed or stake-elected validators. The remaining milestones from the [original whitepaper](WHITEPAPER.md) include recursive aggregation of arbitrary contract proofs, a public proof-of-stake rollout, and comparable throughput measurements on Raspberry Pi and phone deployments. The original performance figures are design targets. The benchmark command reports measured proof sizes and timings on the machine that runs it.
+The executable targets a devnet with fixed or stake-elected validators. The optional `shera-recursion` command aggregates proofs for Shera templates off-chain. Consensus integration for aggregates, a public proof-of-stake rollout, and sustained multi-host throughput benchmarks are open milestones. The performance figures in the [original whitepaper](WHITEPAPER.md) are design targets. The benchmark command reports measured proof sizes and timings on the machine that runs it.
 
 See the [protocol notes](PROTOCOL.md) for the concrete wire, proof, consensus and fee rules. Shera is distributed under the [MIT license](LICENSE).

@@ -1,4 +1,7 @@
 //! Goldilocks STARK proofs for registered circuits and integer transfers.
+#[cfg(feature = "recursion")]
+pub mod recursive;
+
 use anyhow::{Context, Result, anyhow, ensure};
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_blake3::Blake3;

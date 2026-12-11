@@ -41,6 +41,12 @@ A template with multiple cells addresses consecutive slots starting at the calle
 
 Plonky3 supplies transparent FRI, BLAKE3 commitments and witness blinding. The field extension is cubic, with a factor-16 FRI domain expansion and 43 queries. These parameters are devnet parameters. Independent review and comparative device benchmarks are open milestones.
 
+### Recursive contract proofs
+
+The optional recursion prover uses the same execution AIR and circuit preprocessing with a recursion-compatible Goldilocks configuration. Each leaf uses a quadratic extension, Poseidon2 commitments with independent input and FRI salts, fresh OS randomness, factor-16 expansion and 43 queries. A recursive STARK checks two child proofs. Its verifier binds the child preprocessing commitments and the ordered call statements. Further layers can combine two previous aggregates, with a bound of 16 calls. The outer trace uses the hiding leaf proofs as its witnesses.
+
+The verifier requires an independently authenticated fingerprint of the prepared verifier and expected public claims. Proofs and prepared verifier files are portable. Validators use cubic BLAKE3 protocol proofs for consensus. The experimental recursion parameters await independent end-to-end quantum security analysis.
+
 ## Consensus and light nodes
 
 Validators rotate by height and round using the committee announced by the certified parent. A proposed value first needs prevotes from more than two thirds of voting power. A validator records its lock before releasing a precommit. A later proposer can bring the highest known valid prevote certificate to re-propose its block. A conflicting block needs a newer prevote quorum to move a lock. Finality requires a precommit quorum for one block and one round. Votes and locks survive restart in SQLite. Run one durable voting database per validator key.

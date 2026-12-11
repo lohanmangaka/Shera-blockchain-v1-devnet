@@ -1,540 +1,112 @@
-# Shera Blockchain CLI Documentation
+# Shera CLI
 
-The Shera Blockchain CLI (`shera`) provides a comprehensive command-line interface for interacting with the Shera network. This guide covers all available commands, their usage, and examples.
+Install with `cargo install --locked --path .` or use `target/release/shera` after `cargo build --release --locked`. The CLI uses `config.toml` in the current directory by default. Use `--config`, `--db-path` and `--wallet-dir` to choose other locations. They also accept `SHERA_CONFIG`, `SHERA_DB_PATH` and `SHERA_WALLET_DIR`.
 
-## Table of Contents
-
-- [Installation](#installation)
-- [Quick Start](#quick-start)
-- [Global Options](#global-options)
-- [Commands](#commands)
-  - [Blockchain Initialization](#blockchain-initialization)
-  - [Wallet Management](#wallet-management)
-  - [Sending Transactions](#sending-transactions)
-  - [Token Operations](#token-operations)
-  - [Faucet](#faucet)
-  - [Querying the Blockchain](#querying-the-blockchain)
-  - [Deployment](#deployment)
-- [Examples](#examples)
-- [Configuration](#configuration)
-- [Troubleshooting](#troubleshooting)
-
-## Installation
-
-### From Source
+## Standalone ledger
 
 ```bash
-# Clone the repository
-git clone <repository-url>
-cd crt-zkvm
-
-# Build the CLI
-cargo build --release
-
-# The binary will be at target/release/crt-zkvm
-# You can create a symlink for easier access:
-ln -s $(pwd)/target/release/crt-zkvm /usr/local/bin/shera
-```
-
-### Using Cargo
-
-```bash
-# Install directly
-cargo install --path .
-```
-
-## Quick Start
-
-```bash
-# Initialize the blockchain
-shera init
-
-# Check your balance
-shera wallet balance
-
-# Request test tokens from faucet
-shera faucet --amount 1000
-
-# Send tokens to another address
-shera send --to <recipient-address> --amount 100 --token SHERA
-```
-
-## Global Options
-
-These options can be used with any command:
-
-```
--d, --db-path <PATH>     Path to database [default: ./data/shera.db]
--c, --config <PATH>      Path to config file [default: ./config.toml]
--h, --help               Print help
--V, --version            Print version
-```
-
-## Commands
-
-### Blockchain Initialization
-
-Initialize a new Shera blockchain instance.
-
-```bash
-shera init [OPTIONS]
-```
-
-**Options:**
-- `--chain-id <ID>` - Chain identifier [default: shera-dev]
-
-**Example:**
-```bash
-# Initialize with default settings
-shera init
-
-# Initialize with custom chain ID
-shera init --chain-id my-testnet
-```
-
-**What happens:**
-- Creates the database and data directory
-- Creates a faucet wallet with 1,000,000,000 SHERA
-- Creates a default wallet with 1,000,000 SHERA
-- Initializes the genesis state
-
-### Wallet Management
-
-#### Create Wallet
-
-Create a new wallet.
-
-```bash
-shera wallet create [OPTIONS]
-```
-
-**Options:**
-- `-n, --name <NAME>` - Wallet name [default: default]
-
-**Example:**
-```bash
-# Create wallet with default name
-shera wallet create
-
-# Create named wallet
+shera init --chain-id my-devnet --export-genesis genesis.json
 shera wallet create --name alice
-```
-
-**Output:**
-```
-✓ Wallet 'alice' created successfully!
-  Address: 0x1234...5678
-  Public Key: 0xabcd...ef01
-
-⚠️  IMPORTANT: Save your private key securely!
-  Use 'shera wallet export --name alice' to view it.
-```
-
-#### List Wallets
-
-List all wallets with their balances.
-
-```bash
-shera wallet list
-```
-
-**Output:**
-```
-Wallets:
-NAME                 ADDRESS                                                          BALANCE (SHERA)
---------------------------------------------------------------------------------------------------------------
-default              0x0000000000000000000000000000000000000000000000000000000000000001  1000000
-alice                0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef  5000
-faucet               0xfeed000000000000000000000000000000000000000000000000000000000000  999999000
-```
-
-#### Check Balance
-
-Check wallet balance for all tokens or a specific token.
-
-```bash
-shera wallet balance [OPTIONS]
-```
-
-**Options:**
-- `-w, --wallet <NAME>` - Wallet name or address [default: default]
-- `-t, --token <SYMBOL>` - Token symbol (default: all tokens)
-
-**Examples:**
-```bash
-# Check default wallet's SHERA balance
-shera wallet balance
-
-# Check specific wallet
+shera faucet --address alice --amount 1000
 shera wallet balance --wallet alice
-
-# Check specific token
-shera wallet balance --wallet alice --token MYTOKEN
-```
-
-**Output:**
-```
-Wallet: alice
-Address: 0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef
-
-SHERA: 5000
-```
-
-#### Export Private Key
-
-Export a wallet's private key (use with caution!).
-
-```bash
-shera wallet export [OPTIONS]
-```
-
-**Options:**
-- `-n, --name <NAME>` - Wallet name [default: default]
-
-**Example:**
-```bash
-shera wallet export --name alice
-```
-
-**Output:**
-```
-⚠️  WARNING: Never share your private key with anyone!
-
-Wallet: alice
-Address: 0x1234...5678
-
-Private Key (hex): a1b2c3d4e5f6...
-```
-
-### Sending Transactions
-
-Send Shera or custom tokens to another address.
-
-```bash
-shera send [OPTIONS] --to <ADDRESS> --amount <AMOUNT>
-```
-
-**Options:**
-- `-t, --to <ADDRESS>` - Recipient address (required)
-- `-a, --amount <AMOUNT>` - Amount to send (required)
-- `--token <SYMBOL>` - Token symbol [default: SHERA]
-- `--gas-limit <LIMIT>` - Gas limit [default: 21000]
-- `--gas-price <PRICE>` - Gas price in gwei [default: 1]
-- `-f, --from <NAME>` - Sender wallet name [default: default]
-
-**Examples:**
-```bash
-# Send 100 SHERA
-shera send --to 0x1234...5678 --amount 100
-
-# Send with custom gas
-shera send --to 0x1234...5678 --amount 100 --gas-limit 50000 --gas-price 2
-
-# Send from specific wallet
-shera send --to 0x1234...5678 --amount 100 --from alice
-```
-
-**Output:**
-```
-Sending 100 SHERA to 0x1234...5678...
-✓ Transaction sent successfully!
-  Amount: 100 SHERA
-  To: 0x1234...5678
-  Gas Used: 21000
-  Tx Hash: 0xabcd...ef01
-```
-
-### Token Operations
-
-#### Create Token
-
-Create a new custom token (costs 1 SHERA).
-
-```bash
-shera token create [OPTIONS] --name <NAME> --symbol <SYMBOL>
-```
-
-**Options:**
-- `-n, --name <NAME>` - Token name (required)
-- `-s, --symbol <SYMBOL>` - Token symbol (required)
-- `-d, --decimals <NUM>` - Number of decimals [default: 18]
-- `--supply <AMOUNT>` - Initial supply [default: 1000000]
-- `-f, --from <NAME>` - Creator wallet name [default: default]
-
-**Example:**
-```bash
-shera token create \
-  --name "My Token" \
-  --symbol MTK \
-  --decimals 18 \
-  --supply 10000000 \
-  --from alice
-```
-
-**Output:**
-```
-Creating token 'My Token' (MTK)...
-  Decimals: 18
-  Initial Supply: 10000000
-  Creator: 0x1234...5678
-✓ Token created successfully!
-  Token ID: 12345
-  Symbol: MTK
-  Name: My Token
-  Initial Supply: 10000000
-```
-
-#### List Tokens
-
-List all registered tokens.
-
-```bash
-shera token list
-```
-
-**Output:**
-```
-Tokens:
-ID         SYMBOL     NAME                           DECIMALS   SUPPLY
-------------------------------------------------------------------------------------------
-0          SHERA      Shera                          18         100000000
-12345      MTK        My Token                       18         10000000
-```
-
-### Faucet
-
-Request test Shera from the faucet.
-
-```bash
-shera faucet [OPTIONS]
-```
-
-**Options:**
-- `-a, --address <ADDRESS>` - Address to fund (optional, uses default wallet if not specified)
-- `--amount <AMOUNT>` - Amount to request [default: 1000]
-
-**Examples:**
-```bash
-# Request 1000 SHERA to default wallet
-shera faucet
-
-# Request specific amount
-shera faucet --amount 5000
-
-# Fund specific address
-shera faucet --address 0x1234...5678 --amount 10000
-```
-
-**Output:**
-```
-Requesting 1000 SHERA from faucet...
-✓ Faucet transfer successful!
-  Amount: 1000 SHERA
-  To: 0x1234...5678
-  Gas Used: 21000
-  Tx Hash: 0xabcd...ef01
-```
-
-### Querying the Blockchain
-
-#### Chain Status
-
-Get current blockchain status.
-
-```bash
+shera send --from alice --to default --amount 12.5
 shera query status
 ```
 
-**Output:**
-```
-Shera Blockchain Status
-=======================
-Block Height: 0
-State Root: 0xabcd...ef01
-
-Default Wallet Balance: 1000000 SHERA
-```
-
-### Deployment
-
-#### Deploy Template
-
-Deploy a CRT template (placeholder).
+A recipient can be a local wallet name or a 32-byte hex address. The wallet directory defaults to the database filename plus `.keys`. `shera wallet public-key` prints the Ed25519 public key, and `shera wallet address` prints the separate account address. Use `shera wallet export --name alice --out alice.key` and `shera wallet import --name alice --file alice.key` when moving keys. On Unix the CLI creates secret files with mode `0600`.
 
 ```bash
-shera deploy [OPTIONS] --code <PATH>
+shera token create --name "Alice Token" --symbol ALC --decimals 6 --supply 1000 --from alice
+shera send --from alice --to default --amount 2.125 --token ALC
+shera token info ALC
+shera wallet balance --token ALC
+shera query block 1
 ```
 
-**Options:**
-- `-c, --code <PATH>` - Path to template code file (required)
-- `-k, --kind <TYPE>` - Type: template or contract [default: template]
-- `-f, --from <NAME>` - Deployer wallet [default: default]
-- `--gas-limit <LIMIT>` - Gas limit [default: 100000]
+Amount flags are whole units with an optional fractional part. JSON protocol amounts are strings in the asset's smallest unit. Transaction flags include `--gas-limit` in gas units, `--gas-price` for the fee cap in gwei, and `--priority-fee` for the proposer tip in gwei. The CLI estimates gas from the action and current wallet policy. The faucet has a fixed starting balance and a per-request limit in genesis.
 
-**Example:**
-```bash
-shera deploy --code ./my_template.bin --kind template
-```
-
-## Examples
-
-### Complete Workflow Example
+## Register and call a template
 
 ```bash
-# 1. Initialize the blockchain
-shera init --chain-id my-localnet
-
-# 2. Create a new wallet
-shera wallet create --name alice
-
-# 3. Fund the wallet from faucet
-shera faucet --address <alice-address> --amount 10000
-
-# 4. Check balance
-shera wallet balance --wallet alice
-
-# 5. Send tokens to another address
-shera send \
-  --to 0x0000000000000000000000000000000000000000000000000000000000000002 \
-  --amount 500 \
-  --from alice
-
-# 6. Create a custom token
-shera token create \
-  --name "Alice Token" \
-  --symbol ALC \
-  --decimals 18 \
-  --supply 1000000 \
-  --from alice
-
-# 7. Check new token balance
-shera wallet balance --wallet alice --token ALC
+shera deploy --code examples/counter.shera --name counter | tee deployment.json
+template=$(jq -r .output deployment.json)
+shera call "$template" --public 5 --slot 0
+shera call "$template" --public 7 --slot 0
+shera template state "$template"
+shera template info "$template"
 ```
 
-### Development Workflow
+The final cell value is 12. Cells are scoped to the caller's account by default. A template registered with `--scope shared` can update shared cells and use the authenticated `caller0` through `caller7` inputs in its access rules. Pick a new `--version` and register new source to deploy a new template version.
+
+Use `--witness-file` with a JSON array of Goldilocks field values for private input. The file is read locally. It stays outside the transaction envelope. Distinct block parents and wallet nonces bind proofs to the context in which they were authorized.
+
+### Standalone proof
 
 ```bash
-# Start a fresh development environment
-rm -rf ./data
-shera init
-
-# Get test funds
-shera faucet --amount 100000
-
-# Deploy a contract (when implemented)
-shera deploy --code ./contract.bin --kind contract
-
-# Query status
-shera query status
+challenge="0x$(openssl rand -hex 32)"
+printf '[7]\n' > witness.json
+shera proof prove --code examples/private-range.shera --witness-file witness.json \
+  --context "$challenge" --out result.proof
+shera proof verify --code examples/private-range.shera --context "$challenge" result.proof
 ```
 
-## Configuration
+Verification prints the exact public inputs, prior cells and output cells that the proof authenticates. A caller that has its own expected values compares them to these fields.
 
-The CLI uses a TOML configuration file. Default location: `./config.toml`
+### Wallet policies
 
-### Example Configuration
+Switch a wallet to a threshold of public keys with `wallet policy --key <pubkey> --key <pubkey> --threshold 2`. For a wallet that uses different signing keys from its initial address, send with `--account <original-address> --from <signer-one> --co-signer <signer-two>`.
 
-```toml
-[chain]
-chain_id = "shera-dev"
-genesis_alloc = [
-    { address = "0x...", balance = "1000000000000000000000000" },
-]
+A policy may also require a registered `--template` whose single output equals one. The policy circuit starts with a zero state cell. Public inputs are the action code, four low-to-high 32-bit amount limbs, then eight intent-hash limbs. The policy sees the wallet address and target height as authenticated environment inputs. When the circuit uses private inputs, pass `--policy-witness-file`. `wallet policy --reset` restores the default key rule after the current policy approves the change.
 
-[storage]
-db_path = "./data/shera.db"
-wel_mode = true
+## Multi-validator devnet
 
-[gas]
-min_gas_price = "1000000000"  # 1 gwei
-```
-
-## Troubleshooting
-
-### "Database not found" Error
-
-**Solution:** Initialize the blockchain first:
-```bash
-shera init
-```
-
-### "Insufficient balance" Error
-
-**Solution:** Request funds from faucet:
-```bash
-shera faucet --amount 1000
-```
-
-### "Wallet not found" Error
-
-**Solution:** Create the wallet:
-```bash
-shera wallet create --name <wallet-name>
-```
-
-### Invalid Address Format
-
-Addresses must be:
-- 32 bytes (64 hex characters)
-- Prefixed with `0x` or raw hex
-- Example: `0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef`
-
-### Gas Price Too Low
-
-If your transaction fails with gas errors, increase the gas price:
-```bash
-shera send --to <address> --amount 100 --gas-price 10
-```
-
-## Security Best Practices
-
-1. **Never share private keys**: Keep your wallet exports secure
-2. **Use test networks**: For development, always use `--chain-id` with a test identifier
-3. **Secure the data directory**: The `data/` folder contains sensitive wallet information
-4. **Backup wallets**: Export and securely store private keys for important wallets
-
-## Advanced Usage
-
-### Scripting with the CLI
+Generate four directories with separate validator keys, databases and configs.
 
 ```bash
-#!/bin/bash
-
-# Create multiple wallets
-for name in alice bob charlie; do
-    shera wallet create --name $name
-done
-
-# Fund all wallets
-for name in alice bob charlie; do
-    address=$(shera wallet list | grep $name | awk '{print $2}')
-    shera faucet --address $address --amount 10000
-done
+shera devnet ./localnet
+shera --config localnet/node-0/config.toml node serve
+shera --config localnet/node-1/config.toml node serve
+shera --config localnet/node-2/config.toml node serve
+shera --config localnet/node-3/config.toml node serve
 ```
 
-### Environment Variables
-
-You can set default values via environment variables:
+Run each server in its own terminal. The top-level `localnet/config.toml` points the client at the first database and keeps its wallets separate from the validator keys. Use `--peer` to send an envelope to a running peer. A transaction hash is returned when the peer accepts it into its pending pool. The receipt appears after finality.
 
 ```bash
-export SHERA_DB_PATH=/custom/path/to/shera.db
-export SHERA_CONFIG=/custom/path/to/config.toml
+shera --config localnet/config.toml wallet create --name alice
+shera --config localnet/config.toml faucet --address alice --amount 100 --peer 127.0.0.1:30304
+shera --config localnet/config.toml wallet balance --wallet alice
 ```
 
-## API Reference
+Use `--out signed.json` to prepare an envelope for later submission with `shera submit signed.json --peer 127.0.0.1:30304`. Transactions expire when their parent is finalized into a different tip. Build a fresh envelope against the new tip if the transaction misses its block.
 
-For programmatic access, use the library directly:
+### Observer and light client
 
-```rust
-use crt_zkvm::cli::CliHandler;
-
-let handler = CliHandler::new(PathBuf::from("./data/shera.db"))?;
-handler.wallet_create("alice")?;
+```bash
+shera -d observer.db init --genesis localnet/genesis.json
+shera -d observer.db node sync --peer 127.0.0.1:30304
+shera light init --genesis localnet/genesis.json --checkpoint light.json
+shera light sync --peer 127.0.0.1:30304 --checkpoint light.json
+alice=$(shera --config localnet/config.toml wallet address --name alice)
+shera light balance --peer 127.0.0.1:30304 --checkpoint light.json "$alice"
 ```
 
-## Support
+The observer verifies full blocks, including STARKs. The light client trusts its local genesis and verifies quorum certificates and Merkle paths from peers. The checkpoint file records its latest verified header.
 
-For issues and questions:
-- GitHub Issues: https://github.com/crt-zkvm/issues
-- Documentation: https://docs.shera.network
-- Discord: https://discord.gg/shera
+## Age credentials
+
+The holder keeps `holder.key`. The issuer verifies the disclosed birth date in `enrollment.json` against its records before issuing a credential. A relying party provides its trusted issuer public key, age threshold, date and fresh challenge.
+
+```bash
+shera wallet create --name issuer
+shera identity enroll --birth 2004-01-31 --secret holder.key --out enrollment.json
+shera identity issue --enrollment enrollment.json --issuer issuer --expires 2030-01-01 --out credential.json
+issuer=$(shera wallet public-key --name issuer)
+challenge="0x$(openssl rand -hex 32)"
+shera identity prove-age --secret holder.key --credential credential.json \
+  --minimum-age 21 --as-of 2026-01-31 --challenge "$challenge" --out age.proof
+shera identity verify-age --presentation age.proof --issuer-key "$issuer" \
+  --minimum-age 21 --as-of 2026-01-31 --challenge "$challenge"
+```
+
+The enrollment contains the birth date for the issuer. The presentation reveals the issuer attestation, commitment and threshold request. Repeated presentations of the same credential share a commitment.

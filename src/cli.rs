@@ -1,0 +1,1336 @@
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Write,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use chrono::NaiveDate;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use crt_zkvm::{
+    chain::{Action, Genesis, Intent, MAX_TX_BYTES, Policy, Receipt, Scope, SignedTx, Validator},
+    circuit::{self, MAX_SOURCE},
+    identity::{Credential, Enrollment, HolderSecret, Presentation, Request},
+    ledger::{self, Ledger},
+    network::{self, LightClient},
+    proof::{self, MAX_PROOF, VerificationKey},
+    types::{
+        Amount, Id, NATIVE, SUPPLY, UNIT, address, format_units, parse_units, public, read_json,
+        read_limited, valid_name,
+    },
+    wallet::{self, DEFAULT, FAUCET, Keys, TREASURY, VALIDATOR},
+};
+use serde::{Deserialize, Serialize};
+
+const SMALL: usize = 256 * 1024;
+const PROOF_JSON: usize = MAX_PROOF * 2 + 8192;
+
+#[derive(Parser)]
+#[command(
+    name = "shera",
+    version,
+    about = "Shera Goldilocks STARK blockchain devnet"
+)]
+struct Cli {
+    #[arg(short = 'd', long, global = true, env = "SHERA_DB_PATH")]
+    db_path: Option<PathBuf>,
+    #[arg(short = 'c', long, global = true, env = "SHERA_CONFIG")]
+    config: Option<PathBuf>,
+    #[arg(long, global = true, env = "SHERA_WALLET_DIR")]
+    wallet_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+#[derive(Subcommand)]
+enum Command {
+    /// Create or reopen a chain database.
+    Init {
+        #[arg(long)]
+        chain_id: Option<String>,
+        #[arg(long)]
+        genesis: Option<PathBuf>,
+        #[arg(long)]
+        export_genesis: Option<PathBuf>,
+    },
+    /// Manage local signing keys and on-chain wallet policies.
+    Wallet {
+        #[command(subcommand)]
+        command: WalletCommand,
+    },
+    /// Transfer SHERA or a custom token with an integer STARK proof.
+    Send {
+        #[arg(short, long)]
+        to: String,
+        #[arg(short, long)]
+        amount: String,
+        #[arg(long,default_value=NATIVE)]
+        token: String,
+        #[command(flatten)]
+        tx: TxArgs,
+    },
+    /// Send test funds from the configured faucet wallet.
+    Faucet {
+        #[arg(short, long)]
+        address: Option<String>,
+        #[arg(long, default_value = "1000")]
+        amount: String,
+        #[command(flatten)]
+        tx: TxArgs,
+    },
+    /// Create and inspect custom assets.
+    Token {
+        #[command(subcommand)]
+        command: TokenCommand,
+    },
+    /// Compile and register a circuit template.
+    Deploy {
+        #[arg(long)]
+        code: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value_t = 1)]
+        version: u32,
+        #[arg(long, value_enum, default_value = "account")]
+        scope: StateScope,
+        #[command(flatten)]
+        tx: TxArgs,
+    },
+    /// Prove a registered template call and submit its public state update.
+    Call {
+        template: Id,
+        #[arg(long, default_value_t = 0)]
+        slot: u64,
+        #[arg(long, value_delimiter = ',')]
+        public: Vec<u64>,
+        #[arg(long)]
+        witness_file: Option<PathBuf>,
+        #[command(flatten)]
+        tx: TxArgs,
+    },
+    /// Inspect the circuit registry.
+    Template {
+        #[command(subcommand)]
+        command: TemplateCommand,
+    },
+    /// Inspect blocks, receipts, balances and Merkle proofs.
+    Query {
+        #[command(subcommand)]
+        command: QueryCommand,
+    },
+    /// Submit a previously signed transaction envelope.
+    Submit {
+        file: PathBuf,
+        #[arg(long)]
+        peer: Vec<String>,
+    },
+    /// Start a node or catch up from a peer.
+    Node {
+        #[command(subcommand)]
+        command: NodeCommand,
+    },
+    /// Generate local validator directories and a shared genesis.
+    Devnet {
+        directory: PathBuf,
+        #[arg(long, default_value_t = 4)]
+        validators: usize,
+        #[arg(long, default_value_t = 30303)]
+        base_port: u16,
+        #[arg(long, default_value_t = 12)]
+        block_seconds: u64,
+        #[arg(long, default_value = "shera-dev")]
+        chain_id: String,
+    },
+    /// Follow finality certificates and verify account or registry data.
+    Light {
+        #[command(subcommand)]
+        command: LightCommand,
+    },
+    /// Generate or verify standalone circuit proofs.
+    Proof {
+        #[command(subcommand)]
+        command: ProofCommand,
+    },
+    /// Issue and prove age credentials.
+    Identity {
+        #[command(subcommand)]
+        command: IdentityCommand,
+    },
+    /// Measure real proving and verification on this machine.
+    Bench {
+        #[arg(long, default_value_t = 5)]
+        samples: usize,
+        #[arg(long, default_value_t = 256)]
+        batch_size: usize,
+    },
+}
+
+#[derive(Args, Default)]
+struct TxArgs {
+    #[arg(short = 'f', long)]
+    from: Option<String>,
+    /// Account address when signing under a multi-key policy.
+    #[arg(long)]
+    account: Option<Id>,
+    #[arg(long)]
+    co_signer: Vec<String>,
+    #[arg(long)]
+    policy_witness_file: Option<PathBuf>,
+    #[arg(long)]
+    gas_limit: Option<u64>,
+    /// Maximum gas price in gwei.
+    #[arg(long)]
+    gas_price: Option<String>,
+    /// Priority fee in gwei.
+    #[arg(long, default_value = "0")]
+    priority_fee: String,
+    /// Write the signed envelope to a new file.
+    #[arg(long, conflicts_with = "peer")]
+    out: Option<PathBuf>,
+    /// Submit directly to one or more devnet peers.
+    #[arg(long)]
+    peer: Vec<String>,
+}
+#[derive(Subcommand)]
+enum WalletCommand {
+    Create {
+        #[arg(short,long,default_value=DEFAULT)]
+        name: String,
+    },
+    List,
+    Address {
+        #[arg(short,long,default_value=DEFAULT)]
+        name: String,
+    },
+    PublicKey {
+        #[arg(short,long,default_value=DEFAULT)]
+        name: String,
+    },
+    Balance {
+        #[arg(short,long,default_value=DEFAULT)]
+        wallet: String,
+        #[arg(short, long)]
+        token: Option<String>,
+    },
+    Export {
+        #[arg(short,long,default_value=DEFAULT)]
+        name: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    Import {
+        #[arg(short,long,default_value=DEFAULT)]
+        name: String,
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Replace the wallet's spending policy with a key threshold and optional circuit.
+    Policy {
+        #[arg(long)]
+        key: Vec<Id>,
+        #[arg(long, default_value_t = 1)]
+        threshold: u8,
+        #[arg(long)]
+        template: Option<Id>,
+        #[arg(long,conflicts_with_all=["key","template"])]
+        reset: bool,
+        #[command(flatten)]
+        tx: Box<TxArgs>,
+    },
+}
+#[derive(Subcommand)]
+enum TokenCommand {
+    Create {
+        #[arg(short, long)]
+        name: String,
+        #[arg(short, long)]
+        symbol: String,
+        #[arg(long, default_value_t = 18)]
+        decimals: u8,
+        #[arg(long, default_value = "1000000")]
+        supply: String,
+        #[command(flatten)]
+        tx: Box<TxArgs>,
+    },
+    List,
+    Info {
+        symbol: String,
+    },
+}
+#[derive(Subcommand)]
+enum TemplateCommand {
+    List,
+    Info {
+        id: Id,
+    },
+    State {
+        id: Id,
+        #[arg(long,default_value=DEFAULT)]
+        wallet: String,
+        #[arg(long, default_value_t = 0)]
+        slot: u64,
+    },
+}
+#[derive(Subcommand)]
+enum QueryCommand {
+    Status,
+    Block {
+        height: u64,
+    },
+    Latest,
+    Transaction {
+        id: Id,
+    },
+    Account {
+        wallet: String,
+    },
+    Prove {
+        key: Id,
+        #[arg(long)]
+        registry: bool,
+        #[arg(long)]
+        height: Option<u64>,
+    },
+}
+#[derive(Subcommand)]
+enum NodeCommand {
+    Serve {
+        #[arg(long)]
+        listen: Option<SocketAddr>,
+        #[arg(long)]
+        peer: Vec<String>,
+        #[arg(long,default_value=VALIDATOR)]
+        validator: String,
+        #[arg(long)]
+        observer: bool,
+    },
+    Sync {
+        #[arg(long)]
+        peer: String,
+    },
+}
+#[derive(Subcommand)]
+enum LightCommand {
+    Init {
+        #[arg(long)]
+        genesis: PathBuf,
+        #[arg(long)]
+        checkpoint: PathBuf,
+    },
+    Sync {
+        #[arg(long)]
+        peer: String,
+        #[arg(long)]
+        checkpoint: PathBuf,
+    },
+    Balance {
+        #[arg(long)]
+        peer: String,
+        #[arg(long)]
+        checkpoint: PathBuf,
+        address: Id,
+        #[arg(long,default_value=NATIVE)]
+        token: String,
+    },
+    Template {
+        #[arg(long)]
+        peer: String,
+        #[arg(long)]
+        checkpoint: PathBuf,
+        id: Id,
+    },
+}
+#[derive(Subcommand)]
+enum ProofCommand {
+    Prove {
+        #[arg(long)]
+        code: PathBuf,
+        #[arg(long)]
+        context: Id,
+        #[arg(long, value_delimiter = ',')]
+        public: Vec<u64>,
+        #[arg(long)]
+        witness_file: Option<PathBuf>,
+        #[arg(long, value_delimiter = ',')]
+        old: Vec<u64>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    Verify {
+        #[arg(long)]
+        code: PathBuf,
+        #[arg(long)]
+        context: Id,
+        file: PathBuf,
+    },
+}
+#[derive(Subcommand)]
+enum IdentityCommand {
+    Enroll {
+        #[arg(long)]
+        birth: NaiveDate,
+        #[arg(long)]
+        secret: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    Issue {
+        #[arg(long)]
+        enrollment: PathBuf,
+        #[arg(long)]
+        issuer: String,
+        #[arg(long)]
+        expires: NaiveDate,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    ProveAge {
+        #[arg(long)]
+        secret: PathBuf,
+        #[arg(long)]
+        credential: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[command(flatten)]
+        request: AgeRequest,
+    },
+    VerifyAge {
+        #[arg(long)]
+        presentation: PathBuf,
+        #[arg(long)]
+        issuer_key: Id,
+        #[command(flatten)]
+        request: AgeRequest,
+    },
+}
+#[derive(Args)]
+struct AgeRequest {
+    #[arg(long)]
+    minimum_age: u8,
+    #[arg(long)]
+    as_of: NaiveDate,
+    #[arg(long)]
+    challenge: Id,
+}
+impl From<AgeRequest> for Request {
+    fn from(r: AgeRequest) -> Self {
+        Self {
+            minimum_age: r.minimum_age,
+            as_of: r.as_of,
+            challenge: r.challenge,
+        }
+    }
+}
+#[derive(Clone, Copy, ValueEnum)]
+enum StateScope {
+    Account,
+    Shared,
+}
+impl From<StateScope> for Scope {
+    fn from(s: StateScope) -> Self {
+        match s {
+            StateScope::Account => Self::Account,
+            StateScope::Shared => Self::Shared,
+        }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Config {
+    chain: ChainConfig,
+    storage: StorageConfig,
+    network: NetworkConfig,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ChainConfig {
+    chain_id: String,
+    timestamp: u64,
+    block_seconds: u64,
+}
+impl Default for ChainConfig {
+    fn default() -> Self {
+        Self {
+            chain_id: "shera-dev".to_owned(),
+            timestamp: 1_700_000_000,
+            block_seconds: 0,
+        }
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct StorageConfig {
+    db_path: PathBuf,
+    wallet_dir: Option<PathBuf>,
+}
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            db_path: "data/shera.db".into(),
+            wallet_dir: None,
+        }
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct NetworkConfig {
+    listen: SocketAddr,
+    peers: Vec<String>,
+}
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            listen: SocketAddr::from(([127, 0, 0, 1], 30303)),
+            peers: Vec::new(),
+        }
+    }
+}
+impl Config {
+    fn read(path: Option<&Path>) -> Result<Self> {
+        let p = path.unwrap_or(Path::new("config.toml"));
+        if path.is_none() && !p.try_exists()? {
+            return Ok(Self::default());
+        }
+        let bytes = read_limited(p, SMALL)?;
+        toml::from_str(std::str::from_utf8(&bytes)?)
+            .with_context(|| format!("reading {}", p.display()))
+    }
+}
+struct App {
+    db: PathBuf,
+    keys: Keys,
+    config: Config,
+}
+impl App {
+    fn ledger(&self) -> Result<Ledger> {
+        Ledger::open(&self.db)
+    }
+    fn genesis(&self, chain_id: String, validator_keys: Vec<Id>) -> Result<Genesis> {
+        valid_name(&chain_id)?;
+        let default = address(public(&self.keys.ensure(DEFAULT)?));
+        let faucet = address(public(&self.keys.ensure(FAUCET)?));
+        let maintenance = address(public(&self.keys.ensure(TREASURY)?));
+        let allocations = BTreeMap::from([
+            (default, Amount(1_000_000 * UNIT)),
+            (faucet, Amount(10_000_000 * UNIT)),
+            (maintenance, Amount(SUPPLY - 11_000_000 * UNIT)),
+        ]);
+        Ok(Genesis {
+            chain_id,
+            timestamp: self.config.chain.timestamp,
+            block_seconds: self.config.chain.block_seconds,
+            allocations,
+            maintenance,
+            faucet: Some(faucet),
+            faucet_limit: Amount(100_000 * UNIT),
+            validators: validator_keys
+                .into_iter()
+                .map(|key| Validator { key, power: 1 })
+                .collect(),
+        })
+    }
+    fn init(
+        &self,
+        chain_id: Option<String>,
+        genesis: Option<PathBuf>,
+        export: Option<PathBuf>,
+    ) -> Result<()> {
+        let ledger = if let Some(file) = genesis {
+            let g: Genesis = read_json(&file, SMALL)?;
+            if let Some(id) = chain_id {
+                ensure!(g.chain_id == id, "chain ID differs from genesis");
+            }
+            Ledger::initialize(&self.db, g)?
+        } else if let Ok(ledger) = self.ledger() {
+            if let Some(id) = chain_id {
+                ensure!(
+                    ledger.genesis().chain_id == id,
+                    "database already belongs to another chain"
+                );
+            }
+            ledger
+        } else {
+            let id = chain_id.unwrap_or_else(|| self.config.chain.chain_id.clone());
+            let key = self.keys.ensure(VALIDATOR)?;
+            Ledger::initialize(&self.db, self.genesis(id, vec![public(&key)])?)?
+        };
+        if let Some(file) = export {
+            write_json(&file, ledger.genesis())?;
+        }
+        print_json(&ledger.head()?)
+    }
+    fn transact(
+        &self,
+        action: Action,
+        tx: TxArgs,
+        witness: Vec<u64>,
+        default_wallet: &str,
+    ) -> Result<()> {
+        let ledger = self.ledger()?;
+        let names = std::iter::once(tx.from.as_deref().unwrap_or(default_wallet))
+            .chain(tx.co_signer.iter().map(String::as_str));
+        let keys = names
+            .map(|n| self.keys.load(n))
+            .collect::<Result<Vec<_>>>()?;
+        let sender = tx.account.unwrap_or_else(|| address(public(&keys[0])));
+        let info = ledger.account(sender)?;
+        let head = ledger.head()?;
+        let policy_witness = read_witness(tx.policy_witness_file.as_deref())?;
+        let tip = parse_units(&tx.priority_fee, 9)?;
+        let fee_cap = if let Some(price) = tx.gas_price {
+            parse_units(&price, 9)?
+        } else {
+            head.child_fee()?
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(tip))
+                .context("fee cap overflow")?
+        };
+        let t = if let Action::Call { template, .. } = &action {
+            Some(ledger.template(*template)?)
+        } else {
+            None
+        };
+        let gas_used = action.gas(
+            t.as_ref(),
+            info.policy.as_ref().is_some_and(|p| p.template.is_some()),
+        )?;
+        let intent = Intent {
+            anchor: head.anchor()?,
+            sender,
+            nonce: info.nonce,
+            gas_limit: tx.gas_limit.unwrap_or(gas_used),
+            fee_cap: Amount(fee_cap),
+            tip: Amount(tip),
+            action,
+        };
+        let signers: Vec<_> = keys.iter().collect();
+        let defer =
+            tx.out.is_none() && (!tx.peer.is_empty() || ledger.genesis().validators.len() > 1);
+        let envelope =
+            ledger.prepare_transaction(intent, &signers, &witness, &policy_witness, defer)?;
+        if let Some(out) = tx.out {
+            write_json(&out, &envelope)?;
+            println!("{}", envelope.intent.id()?);
+            return Ok(());
+        }
+        self.submit(envelope, &tx.peer)
+    }
+    fn submit(&self, tx: SignedTx, peers: &[String]) -> Result<()> {
+        if !peers.is_empty() {
+            let client = network::agent();
+            let mut accepted = false;
+            for peer in peers {
+                match network::post::<Id>(&client, peer, "submit", &tx) {
+                    Ok(id) => {
+                        ensure!(
+                            id == tx.intent.id()?,
+                            "peer returned a different transaction ID"
+                        );
+                        accepted = true;
+                    }
+                    Err(e) => eprintln!("{peer}: {e:#}"),
+                }
+            }
+            ensure!(accepted, "no peer accepted the transaction");
+            println!("{}", tx.intent.id()?);
+            return Ok(());
+        }
+        let mut ledger = self.ledger()?;
+        if ledger.genesis().validators.len() == 1 && self.keys.exists(VALIDATOR)? {
+            let key = self.keys.load(VALIDATOR)?;
+            let (_, r) = ledger.seal(&key, vec![tx])?;
+            return print_json(&r[0]);
+        }
+        println!("{}", ledger.enqueue(&tx)?);
+        Ok(())
+    }
+}
+fn read_code(path: &Path) -> Result<String> {
+    Ok(String::from_utf8(read_limited(path, MAX_SOURCE)?)?)
+}
+fn read_witness(path: Option<&Path>) -> Result<Vec<u64>> {
+    path.map(|p| read_json(p, 1024))
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+fn print_json(value: &impl Serialize) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    serde_json::to_writer_pretty(&mut out, value)?;
+    writeln!(out)?;
+    Ok(())
+}
+fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    atomic_json(path, value, false)
+}
+fn atomic_json(path: &Path, value: &impl Serialize, replace: bool) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(value)?;
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(&bytes)?;
+    file.write_all(b"\n")?;
+    file.as_file().sync_all()?;
+    if replace {
+        file.persist(path)?;
+    } else {
+        file.persist_noclobber(path)?;
+    }
+    Ok(())
+}
+
+pub fn run() -> Result<()> {
+    let cli = Cli::parse();
+    let config = Config::read(cli.config.as_deref())?;
+    let db = cli
+        .db_path
+        .unwrap_or_else(|| config.storage.db_path.clone());
+    let keys = cli
+        .wallet_dir
+        .or_else(|| config.storage.wallet_dir.clone())
+        .map_or_else(|| Keys::for_db(&db), Keys::new);
+    let app = App { db, keys, config };
+    match cli.command {
+        Command::Init {
+            chain_id,
+            genesis,
+            export_genesis,
+        } => app.init(chain_id, genesis, export_genesis),
+        Command::Wallet { command } => wallet_command(&app, command),
+        Command::Send {
+            to,
+            amount,
+            token,
+            tx,
+        } => {
+            let t = app.ledger()?.token(&token)?;
+            app.transact(
+                Action::Send {
+                    to: app.keys.resolve(&to)?,
+                    symbol: token,
+                    amount: Amount(parse_units(&amount, t.decimals)?),
+                },
+                tx,
+                Vec::new(),
+                DEFAULT,
+            )
+        }
+        Command::Faucet {
+            address,
+            amount,
+            tx,
+        } => {
+            let dest = app.keys.resolve(address.as_deref().unwrap_or(DEFAULT))?;
+            app.transact(
+                Action::Faucet {
+                    to: dest,
+                    amount: Amount(parse_units(&amount, 18)?),
+                },
+                tx,
+                Vec::new(),
+                FAUCET,
+            )
+        }
+        Command::Token { command } => match command {
+            TokenCommand::Create {
+                name,
+                symbol,
+                decimals,
+                supply,
+                tx,
+            } => app.transact(
+                Action::CreateToken {
+                    name,
+                    symbol,
+                    decimals,
+                    supply: Amount(parse_units(&supply, decimals)?),
+                },
+                *tx,
+                Vec::new(),
+                DEFAULT,
+            ),
+            TokenCommand::List => print_json(&app.ledger()?.tokens()?),
+            TokenCommand::Info { symbol } => print_json(&app.ledger()?.token(&symbol)?),
+        },
+        Command::Deploy {
+            code,
+            name,
+            version,
+            scope,
+            tx,
+        } => {
+            let name = name
+                .or_else(|| code.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
+                .context("missing template name")?;
+            app.transact(
+                Action::Deploy {
+                    name,
+                    version,
+                    scope: scope.into(),
+                    source: read_code(&code)?,
+                },
+                tx,
+                Vec::new(),
+                DEFAULT,
+            )
+        }
+        Command::Call {
+            template,
+            slot,
+            public,
+            witness_file,
+            tx,
+        } => app.transact(
+            Action::Call {
+                template,
+                slot,
+                public,
+                outputs: Vec::new(),
+            },
+            tx,
+            read_witness(witness_file.as_deref())?,
+            DEFAULT,
+        ),
+        Command::Template { command } => match command {
+            TemplateCommand::List => print_json(&app.ledger()?.templates()?),
+            TemplateCommand::Info { id } => print_json(&app.ledger()?.template(id)?),
+            TemplateCommand::State { id, wallet, slot } => {
+                print_json(&app.ledger()?.slot(id, app.keys.resolve(&wallet)?, slot)?)
+            }
+        },
+        Command::Query { command } => query(&app, command),
+        Command::Submit { file, peer } => app.submit(read_json(&file, MAX_TX_BYTES)?, &peer),
+        Command::Node { command } => match command {
+            NodeCommand::Serve {
+                listen,
+                mut peer,
+                validator,
+                observer,
+            } => {
+                peer.extend(app.config.network.peers.clone());
+                peer.sort();
+                peer.dedup();
+                let key = if observer {
+                    None
+                } else {
+                    Some(app.keys.load(&validator)?)
+                };
+                network::serve(
+                    &app.db,
+                    listen.unwrap_or(app.config.network.listen),
+                    peer,
+                    key,
+                )
+            }
+            NodeCommand::Sync { peer } => {
+                let head = network::synchronize(&mut app.ledger()?, &network::agent(), &peer)?;
+                print_json(&head)
+            }
+        },
+        Command::Devnet {
+            directory,
+            validators,
+            base_port,
+            block_seconds,
+            chain_id,
+        } => devnet(&directory, validators, base_port, block_seconds, chain_id),
+        Command::Light { command } => light(command),
+        Command::Proof { command } => detached(&app, command),
+        Command::Identity { command } => identity_command(&app, command),
+        Command::Bench {
+            samples,
+            batch_size,
+        } => bench(samples, batch_size),
+    }
+}
+fn wallet_command(app: &App, command: WalletCommand) -> Result<()> {
+    match command {
+        WalletCommand::Create { name } => {
+            let key = public(&app.keys.create(&name)?);
+            print_json(&serde_json::json!({"name":name,"address":address(key),"public_key":key}))
+        }
+        WalletCommand::List => {
+            let list = app.keys.list()?;
+            let db = if app.db.try_exists()? {
+                Some(app.ledger()?)
+            } else {
+                None
+            };
+            let mut results = Vec::new();
+            for (name, addr, key) in list {
+                let balance = db
+                    .as_ref()
+                    .map(|l| l.balance(addr, NATIVE).map(|n| format_units(n, 18)))
+                    .transpose()?;
+                results.push(serde_json::json!({"name":name,"address":addr,"public_key":key,"shera":balance}));
+            }
+            print_json(&results)
+        }
+        WalletCommand::Address { name } => {
+            println!("{}", app.keys.resolve(&name)?);
+            Ok(())
+        }
+        WalletCommand::PublicKey { name } => {
+            println!("{}", public(&app.keys.load(&name)?));
+            Ok(())
+        }
+        WalletCommand::Balance { wallet, token } => {
+            let l = app.ledger()?;
+            let a = app.keys.resolve(&wallet)?;
+            let tokens = match token {
+                Some(s) => vec![l.token(&s)?],
+                None => l.tokens()?,
+            };
+            let mut balances = BTreeMap::new();
+            for t in tokens {
+                let n = format_units(l.balance(a, &t.symbol)?, t.decimals);
+                balances.insert(t.symbol, n);
+            }
+            print_json(&balances)
+        }
+        WalletCommand::Export { name, out } => {
+            let key = app.keys.load(&name)?;
+            if let Some(out) = out {
+                wallet::write_secret(&out, &key)?;
+            } else {
+                println!("{}", hex::encode(key.to_bytes()));
+            }
+            Ok(())
+        }
+        WalletCommand::Import { name, file } => {
+            let key = wallet::decode(std::str::from_utf8(&read_limited(&file, 128)?)?)?;
+            app.keys.import(&name, &key)?;
+            println!("{}", address(public(&key)));
+            Ok(())
+        }
+        WalletCommand::Policy {
+            mut key,
+            threshold,
+            template,
+            reset,
+            tx,
+        } => {
+            let policy = if reset {
+                None
+            } else {
+                if key.is_empty() {
+                    key.push(public(
+                        &app.keys.load(tx.from.as_deref().unwrap_or(DEFAULT))?,
+                    ));
+                }
+                key.sort();
+                Some(Policy {
+                    keys: key,
+                    threshold,
+                    template,
+                })
+            };
+            app.transact(Action::SetPolicy { policy }, *tx, Vec::new(), DEFAULT)
+        }
+    }
+}
+fn query(app: &App, command: QueryCommand) -> Result<()> {
+    let l = app.ledger()?;
+    match command {
+        QueryCommand::Status => {
+            print_json(&serde_json::json!({"chain_id":l.genesis().chain_id,"head":l.head()?}))
+        }
+        QueryCommand::Block { height } => print_json(&l.block(height)?.context("block not found")?),
+        QueryCommand::Latest => print_json(&l.block(l.head()?.height)?.context("block not found")?),
+        QueryCommand::Transaction { id } => {
+            let receipt: Receipt = l.receipt(id)?.context("transaction not finalized")?;
+            print_json(&receipt)
+        }
+        QueryCommand::Account { wallet } => print_json(&l.account(app.keys.resolve(&wallet)?)?),
+        QueryCommand::Prove {
+            key,
+            registry,
+            height,
+        } => print_json(&l.path(height.unwrap_or(l.head()?.height), key, registry)?),
+    }
+}
+fn devnet(dir: &Path, count: usize, base_port: u16, seconds: u64, chain_id: String) -> Result<()> {
+    valid_name(&chain_id)?;
+    ensure!(
+        (1..=crt_zkvm::chain::MAX_VALIDATORS).contains(&count),
+        "invalid validator count"
+    );
+    ensure!(
+        (1..=3600).contains(&seconds),
+        "block interval must be between 1 and 3600 seconds"
+    );
+    ensure!(
+        base_port != 0 && base_port.checked_add(count as u16 - 1).is_some(),
+        "invalid port range"
+    );
+    fs::create_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let dir = dir.canonicalize()?;
+    let timestamp = network::now()?;
+    let client = App {
+        db: dir.join("node-0/shera.db"),
+        keys: Keys::new(dir.join("wallets")),
+        config: Config {
+            chain: ChainConfig {
+                chain_id: chain_id.clone(),
+                timestamp,
+                block_seconds: seconds,
+            },
+            ..Default::default()
+        },
+    };
+    let mut nodes = Vec::new();
+    let mut pubs = Vec::new();
+    for i in 0..count {
+        let root = dir.join(format!("node-{i}"));
+        fs::create_dir(&root)?;
+        let db = root.join("shera.db");
+        pubs.push(public(&Keys::for_db(&db).create(VALIDATOR)?));
+        let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port + i as u16);
+        nodes.push((root, db, bind));
+    }
+    let genesis = client.genesis(chain_id, pubs)?;
+    write_json(&dir.join("genesis.json"), &genesis)?;
+    for (root, db, bind) in &nodes {
+        let peers = nodes
+            .iter()
+            .map(|n| n.2)
+            .filter(|p| p != bind)
+            .map(|a| a.to_string())
+            .collect();
+        let config = Config {
+            storage: StorageConfig {
+                db_path: db.clone(),
+                wallet_dir: None,
+            },
+            network: NetworkConfig {
+                listen: *bind,
+                peers,
+            },
+            ..Default::default()
+        };
+        fs::write(root.join("config.toml"), toml::to_string_pretty(&config)?)?;
+        Ledger::initialize(db, genesis.clone())?;
+    }
+    let config = Config {
+        storage: StorageConfig {
+            db_path: client.db,
+            wallet_dir: Some(dir.join("wallets")),
+        },
+        ..Default::default()
+    };
+    fs::write(dir.join("config.toml"), toml::to_string_pretty(&config)?)?;
+    print_json(
+        &serde_json::json!({"genesis":dir.join("genesis.json"),"client_config":dir.join("config.toml"),
+        "validators":nodes.iter().map(|(root,_,bind)|serde_json::json!({"config":root.join("config.toml"),"listen":bind})).collect::<Vec<_>>()}),
+    )
+}
+fn light(command: LightCommand) -> Result<()> {
+    let client = network::agent();
+    match command {
+        LightCommand::Init {
+            genesis,
+            checkpoint,
+        } => {
+            let light = LightClient::new(read_json(&genesis, SMALL)?)?;
+            write_json(&checkpoint, &light)?;
+            print_json(&light.header)
+        }
+        LightCommand::Sync { peer, checkpoint } => {
+            let mut light: LightClient = read_json(&checkpoint, SMALL)?;
+            light.update(&client, &peer)?;
+            atomic_json(&checkpoint, &light, true)?;
+            print_json(&light.header)
+        }
+        LightCommand::Balance {
+            peer,
+            checkpoint,
+            address,
+            token,
+        } => {
+            let light: LightClient = read_json(&checkpoint, SMALL)?;
+            let data = light
+                .value(&client, &peer, ledger::token_key(&token), false)?
+                .context("unknown token")?;
+            let asset: crt_zkvm::chain::Token = serde_json::from_slice(&data)?;
+            let data = light.value(&client, &peer, ledger::balance_key(address, &token), false)?;
+            let amount = data
+                .map(|d| serde_json::from_slice::<Amount>(&d))
+                .transpose()?
+                .unwrap_or_default();
+            print_json(
+                &serde_json::json!({"height":light.header.height,"symbol":token,"balance":format_units(amount.0,asset.decimals)}),
+            )
+        }
+        LightCommand::Template {
+            peer,
+            checkpoint,
+            id,
+        } => {
+            let light: LightClient = read_json(&checkpoint, SMALL)?;
+            let bytes = light
+                .value(&client, &peer, id, true)?
+                .context("unknown template")?;
+            print_json(&serde_json::from_slice::<crt_zkvm::chain::Template>(
+                &bytes,
+            )?)
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Detached {
+    key: VerificationKey,
+    public: Vec<u64>,
+    old: Vec<u64>,
+    output: Vec<u64>,
+    proof: crt_zkvm::chain::ProofBytes,
+}
+fn detached(app: &App, command: ProofCommand) -> Result<()> {
+    let compile = |code: &Path| -> Result<circuit::Program> {
+        let source = read_code(code)?;
+        if app.db.try_exists()? {
+            app.ledger()?.compile(&source)
+        } else {
+            circuit::compile(&source, &|_| {
+                bail!("TEMPLATE_CALL requires a local chain registry")
+            })
+        }
+    };
+    match command {
+        ProofCommand::Prove {
+            code,
+            context,
+            public,
+            witness_file,
+            mut old,
+            out,
+        } => {
+            let p = compile(&code)?;
+            let prepared = proof::PreparedCircuit::new(p)?;
+            let cells = prepared.program().state_cells();
+            if old.is_empty() {
+                old.resize(cells, 0);
+            }
+            ensure!(old.len() == cells, "incorrect old state cell count");
+            let call = proof::Call {
+                context,
+                env: Default::default(),
+                public: &public,
+                old: proof::state_cells(&old)?,
+            };
+            let (out_cells, stark) =
+                prepared.prove(call, &read_witness(witness_file.as_deref())?)?;
+            let output = out_cells[..cells].to_vec();
+            write_json(
+                &out,
+                &Detached {
+                    key: prepared.key(),
+                    public,
+                    old,
+                    output: output.clone(),
+                    proof: crt_zkvm::chain::ProofBytes(stark),
+                },
+            )?;
+            print_json(&output)
+        }
+        ProofCommand::Verify {
+            code,
+            context,
+            file,
+        } => {
+            let d: Detached = read_json(&file, PROOF_JSON)?;
+            let program = compile(&code)?;
+            let key = proof::verification_key(&program)?;
+            ensure!(
+                d.key == key
+                    && d.public.len() == program.public_inputs()
+                    && d.old.len() == program.state_cells()
+                    && d.output.len() == program.state_cells(),
+                "proof is for another circuit"
+            );
+            let call = proof::Call {
+                context,
+                env: Default::default(),
+                public: &d.public,
+                old: proof::state_cells(&d.old)?,
+            };
+            proof::verify_call_in(key, call, proof::state_cells(&d.output)?, &d.proof.0)?;
+            print_json(
+                &serde_json::json!({"verified":true,"public":d.public,"old":d.old,"output":d.output}),
+            )
+        }
+    }
+}
+fn identity_command(app: &App, command: IdentityCommand) -> Result<()> {
+    match command {
+        IdentityCommand::Enroll { birth, secret, out } => {
+            let s = HolderSecret::new(birth)?;
+            let e = s.enrollment()?;
+            wallet::write_private(&secret, &serde_json::to_vec(&s)?)?;
+            write_json(&out, &e)
+        }
+        IdentityCommand::Issue {
+            enrollment,
+            issuer,
+            expires,
+            out,
+        } => {
+            let e: Enrollment = read_json(&enrollment, PROOF_JSON)?;
+            let cred = Credential::issue(&e, &app.keys.load(&issuer)?, expires)?;
+            write_json(&out, &cred)
+        }
+        IdentityCommand::ProveAge {
+            secret,
+            credential,
+            out,
+            request,
+        } => {
+            let s: HolderSecret = read_json(&secret, 1024)?;
+            let cred = read_json(&credential, SMALL)?;
+            write_json(&out, &s.present(cred, request.into())?)
+        }
+        IdentityCommand::VerifyAge {
+            presentation,
+            issuer_key,
+            request,
+        } => {
+            let p: Presentation = read_json(&presentation, PROOF_JSON)?;
+            p.verify(issuer_key, &request.into())?;
+            println!("Age requirement verified");
+            Ok(())
+        }
+    }
+}
+fn bench(samples: usize, batch_size: usize) -> Result<()> {
+    ensure!((1..=100).contains(&samples), "samples must be in 1..=100");
+    ensure!(
+        (1..=proof::MAX_BATCH_TRANSFERS).contains(&batch_size),
+        "batch size outside protocol bounds"
+    );
+    let src = "READ r0\nLOAD r1 priv0\nRANGE_CHECK r1 16\nADD r0 r0 r1\nWRITE r0\nHALT\n";
+    let p = circuit::compile(src, &|_| unreachable!())?;
+    let clock = Instant::now();
+    let prepared = proof::PreparedCircuit::new(p)?;
+    let setup = clock.elapsed().as_secs_f64() * 1000.0;
+    let t = proof::Transfer {
+        debit_before: 100 * UNIT,
+        amount: UNIT,
+        debit_after: 99 * UNIT,
+        credit_before: 0,
+        credit_after: UNIT,
+    };
+    let context = Id([42; 32]);
+    let call = proof::Call::detached(context, &[], 4);
+    let mut transfer_times = Vec::new();
+    let mut circuit_times = Vec::new();
+    let mut block_times = Vec::new();
+    let tmp = tempfile::tempdir()?;
+    let validator = ed25519_dalek::SigningKey::from_bytes(&[51; 32]);
+    let sender = ed25519_dalek::SigningKey::from_bytes(&[52; 32]);
+    let sender_addr = address(public(&sender));
+    let g = Genesis {
+        chain_id: "shera-bench".into(),
+        timestamp: 42,
+        block_seconds: 0,
+        validators: vec![Validator {
+            key: public(&validator),
+            power: 1,
+        }],
+        allocations: BTreeMap::from([(sender_addr, Amount(SUPPLY))]),
+        maintenance: sender_addr,
+        faucet: None,
+        faucet_limit: Amount(0),
+    };
+    let mut sequencer = Ledger::initialize(&tmp.path().join("sequencer.db"), g.clone())?;
+    let mut observer = Ledger::initialize(&tmp.path().join("observer.db"), g)?;
+    for _ in 0..samples {
+        let start = Instant::now();
+        let proof = proof::prove_transfer(context, t)?;
+        let proved = start.elapsed();
+        let start = Instant::now();
+        proof::verify_transfer(context, t, &proof)?;
+        transfer_times.push((
+            proved.as_secs_f64() * 1000.0,
+            start.elapsed().as_secs_f64() * 1000.0,
+            proof.len(),
+        ));
+
+        let start = Instant::now();
+        let (out, proof) = prepared.prove(call, &[13])?;
+        let proved = start.elapsed();
+        let start = Instant::now();
+        proof::verify_call_in(prepared.key(), call, out, &proof)?;
+        circuit_times.push((
+            proved.as_secs_f64() * 1000.0,
+            start.elapsed().as_secs_f64() * 1000.0,
+            proof.len(),
+        ));
+
+        let anchor = sequencer.head()?.anchor()?;
+        let nonce = sequencer.account(sender_addr)?.nonce;
+        let fee_cap = Amount(sequencer.head()?.child_fee()?);
+        let transactions = (0..batch_size)
+            .map(|i| {
+                let to = crt_zkvm::types::hash(
+                    "Shera reproducible benchmark receiver",
+                    &[&(i as u64).to_le_bytes()],
+                );
+                let intent = Intent {
+                    anchor: anchor.clone(),
+                    sender: sender_addr,
+                    nonce: nonce + i as u64,
+                    gas_limit: 26_000,
+                    fee_cap,
+                    tip: Amount(0),
+                    action: Action::Send {
+                        to,
+                        symbol: NATIVE.to_owned(),
+                        amount: Amount(UNIT),
+                    },
+                };
+                sequencer.prepare_transaction(intent, &[&sender], &[], &[], true)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let start = Instant::now();
+        let (block, _) = sequencer.seal(&validator, transactions)?;
+        let proved = start.elapsed();
+        let start = Instant::now();
+        observer.accept(&block)?;
+        let verified = start.elapsed();
+        ensure!(
+            observer.head()? == block.header,
+            "benchmark full nodes disagree"
+        );
+        let proof = block
+            .transfer_proof
+            .as_ref()
+            .context("no benchmark transfer proof")?;
+        block_times.push((
+            proved.as_secs_f64() * 1000.0,
+            verified.as_secs_f64() * 1000.0,
+            proof.0.len(),
+        ));
+    }
+    let summarize = |mut times: Vec<(f64, f64, usize)>| {
+        let n = times.len();
+        times.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let prove = times[n / 2].0;
+        times.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let verify = times[n / 2].1;
+        times.sort_by_key(|t| t.2);
+        serde_json::json!({"median_prove_ms":prove,"median_verify_ms":verify,"median_proof_bytes":times[n/2].2})
+    };
+    print_json(&serde_json::json!({
+        "arch":std::env::consts::ARCH,
+        "samples":samples,
+        "template_preprocessing_ms":setup,
+        "transfer":summarize(transfer_times),
+        "private_range_and_add":summarize(circuit_times),
+        "sqlite_block":{"transfers":batch_size,"including_apply_and_commit":summarize(block_times)}
+    }))
+}

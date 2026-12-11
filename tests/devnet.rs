@@ -1,0 +1,305 @@
+use std::collections::BTreeMap;
+
+use crt_zkvm::{
+    chain::{
+        Action, Approval, CertifiedHeader, Genesis, Intent, Policy, PrecommitRequest,
+        PrevoteCertificate, RoundProposal, Scope, SignedTx, Validator,
+    },
+    ledger::{self, Ledger},
+    network::LightClient,
+    types::{Amount, GWEI, Id, NATIVE, SUPPLY, UNIT, address, public},
+};
+use ed25519_dalek::SigningKey;
+use tempfile::tempdir;
+
+fn key(n: u8) -> SigningKey {
+    SigningKey::from_bytes(&[n; 32])
+}
+fn wallet(k: &SigningKey) -> Id {
+    address(public(k))
+}
+fn genesis(validators: &[SigningKey], owner: &SigningKey) -> Genesis {
+    Genesis {
+        chain_id: "test-devnet".into(),
+        timestamp: 1_700_000_000,
+        block_seconds: if validators.len() == 1 { 0 } else { 1 },
+        validators: validators
+            .iter()
+            .map(|key| Validator {
+                key: public(key),
+                power: 1,
+            })
+            .collect(),
+        allocations: BTreeMap::from([(wallet(owner), Amount(SUPPLY))]),
+        maintenance: wallet(&key(9)),
+        faucet: None,
+        faucet_limit: Amount(0),
+    }
+}
+fn intent(ledger: &Ledger, sender: Id, action: Action) -> Intent {
+    Intent {
+        anchor: ledger.head().unwrap().anchor().unwrap(),
+        sender,
+        nonce: ledger.account(sender).unwrap().nonce,
+        gas_limit: 1_000_000,
+        fee_cap: Amount(2 * GWEI),
+        tip: Amount(0),
+        action,
+    }
+}
+fn prepare(ledger: &Ledger, from: &SigningKey, action: Action) -> SignedTx {
+    ledger
+        .prove_transaction(intent(ledger, wallet(from), action), &[from], &[], &[])
+        .unwrap()
+}
+fn send(to: Id, amount: u128, symbol: &str) -> Action {
+    Action::Send {
+        to,
+        symbol: symbol.to_owned(),
+        amount: Amount(amount),
+    }
+}
+
+#[test]
+fn ledger_commits_only_valid_proofs_and_preserves_historical_paths() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("chain.db");
+    let (validator, alice, bob) = (key(1), key(2), key(3));
+    let mut l =
+        Ledger::initialize(&path, genesis(std::slice::from_ref(&validator), &alice)).unwrap();
+    let a = wallet(&alice);
+    let b = wallet(&bob);
+    let tx = prepare(&l, &alice, send(b, 2 * UNIT, NATIVE));
+    let (_, r) = l.seal(&validator, vec![tx.clone()]).unwrap();
+    assert_eq!(l.balance(b, NATIVE).unwrap(), 2 * UNIT);
+    assert_eq!(
+        l.balance(a, NATIVE).unwrap(),
+        SUPPLY - 2 * UNIT - r[0].fee.0
+    );
+    assert_eq!(l.token(NATIVE).unwrap().supply.0, SUPPLY - r[0].burned.0);
+    assert!(l.seal(&validator, vec![tx]).is_err());
+
+    let root = l.head().unwrap();
+    let absent = l.path(0, ledger::balance_key(b, NATIVE), false).unwrap();
+    assert!(
+        absent
+            .verify(l.block(0).unwrap().unwrap().header.state_root)
+            .unwrap()
+            .is_none()
+    );
+    let present = l.path(1, ledger::balance_key(b, NATIVE), false).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Amount>(present.verify(root.state_root).unwrap().unwrap())
+            .unwrap(),
+        Amount(2 * UNIT)
+    );
+    assert!(present.verify(root.registry_root).is_err());
+
+    let mut tx = prepare(&l, &alice, send(b, UNIT, NATIVE));
+    if let crt_zkvm::chain::ActionProof::Transfer(ref mut p) = tx.action_proof {
+        p.credit_after.0 += 1;
+    }
+    assert!(l.seal(&validator, vec![tx]).is_err());
+    assert_eq!(l.head().unwrap(), root);
+    assert_eq!(l.receipt(r[0].hash).unwrap().unwrap().height, 1);
+    let persisted = Ledger::open(&path).unwrap();
+    assert_eq!(persisted.head().unwrap(), root);
+    assert_eq!(persisted.account(a).unwrap().nonce, 1);
+}
+
+#[test]
+fn token_registry_deploy_call_and_multisig_policy_are_persistent() {
+    let tmp = tempdir().unwrap();
+    let (v, a, b, c) = (key(1), key(2), key(3), key(4));
+    let mut l = Ledger::initialize(
+        &tmp.path().join("chain.db"),
+        genesis(std::slice::from_ref(&v), &a),
+    )
+    .unwrap();
+    let tx = prepare(
+        &l,
+        &a,
+        Action::CreateToken {
+            name: "Test token".into(),
+            symbol: "TEST".into(),
+            decimals: 6,
+            supply: Amount(10_000_000),
+        },
+    );
+    l.seal(&v, vec![tx]).unwrap();
+    let tx = prepare(&l, &a, send(wallet(&b), 1_230_000, "TEST"));
+    l.seal(&v, vec![tx]).unwrap();
+    assert_eq!(l.balance(wallet(&b), "TEST").unwrap(), 1_230_000);
+    assert_eq!(l.balance(wallet(&a), "TEST").unwrap(), 8_770_000);
+
+    let callee = l
+        .templates()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.name == "field_add")
+        .unwrap();
+    let code = format!(
+        "TEMPLATE_CALL {}\nREAD r0\nMUL r0 r0 r0\nWRITE r0\nWRITE 1 r0\nHALT\n",
+        callee.id
+    );
+    let tx = prepare(
+        &l,
+        &a,
+        Action::Deploy {
+            name: "square_sum".into(),
+            version: 1,
+            scope: Scope::Account,
+            source: code,
+        },
+    );
+    let (_, r) = l.seal(&v, vec![tx]).unwrap();
+    let id = r[0].output.unwrap();
+    let tx = prepare(
+        &l,
+        &a,
+        Action::Call {
+            template: id,
+            slot: 1,
+            public: vec![2, 3],
+            outputs: Vec::new(),
+        },
+    );
+    l.seal(&v, vec![tx]).unwrap();
+    assert_eq!(l.slot(id, wallet(&a), 1).unwrap(), 25);
+    assert_eq!(l.slot(id, wallet(&a), 2).unwrap(), 25);
+    assert_eq!(l.slot(id, wallet(&b), 1).unwrap(), 0);
+    let root = l.head().unwrap().registry_root;
+    let entry = l.path(l.head().unwrap().height, id, true).unwrap();
+    assert!(entry.verify(root).unwrap().is_some());
+
+    let private_range = l
+        .templates()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.name == "private_range")
+        .unwrap();
+    let mut keys = vec![public(&b), public(&c)];
+    keys.sort();
+    let tx = prepare(
+        &l,
+        &a,
+        Action::SetPolicy {
+            policy: Some(Policy {
+                keys,
+                threshold: 2,
+                template: Some(private_range.id),
+            }),
+        },
+    );
+    l.seal(&v, vec![tx]).unwrap();
+    let i = intent(&l, wallet(&a), send(wallet(&b), UNIT, NATIVE));
+    assert!(l.prove_transaction(i.clone(), &[&b], &[], &[7]).is_err());
+    assert!(
+        l.prove_transaction(i.clone(), &[&b, &c], &[], &[65_536])
+            .is_err()
+    );
+    let tx = l.prove_transaction(i, &[&c, &b], &[], &[7]).unwrap();
+    l.seal(&v, vec![tx]).unwrap();
+    assert_eq!(l.balance(wallet(&b), NATIVE).unwrap(), UNIT);
+}
+
+#[test]
+fn validators_and_light_client_agree_on_finalized_roots() {
+    let tmp = tempdir().unwrap();
+    let validators = [key(1), key(2), key(3), key(4)];
+    let sender = key(5);
+    let g = genesis(&validators, &sender);
+    let mut nodes = (0..4)
+        .map(|i| Ledger::initialize(&tmp.path().join(format!("node{i}.db")), g.clone()).unwrap())
+        .collect::<Vec<_>>();
+    let light = LightClient::new(g.clone()).unwrap();
+    assert_eq!(light.header, nodes[0].head().unwrap());
+    let b = wallet(&key(6));
+    let c = wallet(&key(7));
+    for (nonce, to) in [b, c].into_iter().enumerate() {
+        let mut i = intent(&nodes[0], wallet(&sender), send(to, 7 * UNIT, NATIVE));
+        i.nonce = nonce as u64;
+        let tx = nodes[0]
+            .prepare_transaction(i, &[&sender], &[], &[], true)
+            .unwrap();
+        nodes[0].enqueue(&tx).unwrap();
+    }
+    let proposal = nodes[0]
+        .propose(&validators[0], 0, g.timestamp + 1, None)
+        .unwrap();
+    assert_eq!(proposal.block.transactions.len(), 2);
+    assert!(proposal.block.transfer_proof.is_some());
+    let mut prevotes = Vec::new();
+    for i in 0..3 {
+        prevotes.push(nodes[i].prevote(&validators[i], &proposal).unwrap());
+    }
+    let mut alternate = proposal.clone();
+    alternate.block.header.time += 1;
+    alternate.block.proposal = Some(Approval::new(
+        &validators[0],
+        alternate.block.header.proposal_message().unwrap(),
+    ));
+    alternate.approval = Approval::new(
+        &validators[0],
+        RoundProposal::message(0, &alternate.block, None).unwrap(),
+    );
+    assert!(nodes[0].prevote(&validators[0], &alternate).is_err());
+
+    // One validator locks the block before the round-zero leader becomes unavailable.
+    prevotes.sort_by_key(|v| v.key);
+    let request = PrecommitRequest {
+        proposal: proposal.clone(),
+        prevotes: PrevoteCertificate {
+            round: 0,
+            votes: prevotes,
+        },
+    };
+    nodes[0].precommit(&validators[0], &request).unwrap();
+    let locked = Ledger::open(&tmp.path().join("node0.db"))
+        .unwrap()
+        .locked()
+        .unwrap()
+        .unwrap();
+
+    // A fresh value without a justification cannot override that lock.
+    let fresh = nodes[1]
+        .propose(&validators[1], 1, g.timestamp + 2, None)
+        .unwrap();
+    assert!(nodes[0].prevote(&validators[0], &fresh).is_err());
+
+    // The next leader re-proposes the justified block and obtains a finality certificate.
+    let carry = nodes[2]
+        .propose(&validators[2], 2, g.timestamp + 3, Some(locked))
+        .unwrap();
+    assert_eq!(carry.block.header, proposal.block.header);
+    let mut votes = Vec::new();
+    for i in 0..3 {
+        votes.push(nodes[i].prevote(&validators[i], &carry).unwrap());
+    }
+    votes.sort_by_key(|v| v.key);
+    let request = PrecommitRequest {
+        proposal: carry,
+        prevotes: PrevoteCertificate { round: 2, votes },
+    };
+    let mut cert = Vec::new();
+    for i in 0..3 {
+        cert.push(nodes[i].precommit(&validators[i], &request).unwrap());
+    }
+    cert.sort_by_key(|v| v.key);
+    let mut block = request.proposal.block;
+    block.final_round = Some(2);
+    block.certificate = cert[..2].to_vec();
+    assert!(nodes[3].accept(&block).is_err());
+    block.certificate = cert;
+    CertifiedHeader::try_from(&block)
+        .unwrap()
+        .verify(&light.header, &g)
+        .unwrap();
+    for node in &mut nodes {
+        node.accept(&block).unwrap();
+        node.accept(&block).unwrap();
+        assert_eq!(node.head().unwrap(), block.header);
+        assert_eq!(node.balance(b, NATIVE).unwrap(), 7 * UNIT);
+        assert_eq!(node.balance(c, NATIVE).unwrap(), 7 * UNIT);
+    }
+}

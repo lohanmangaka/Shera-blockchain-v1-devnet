@@ -1,0 +1,153 @@
+//! Local signing keys, stored outside chain state and peer RPC.
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, ensure};
+use ed25519_dalek::SigningKey;
+use rand_core::OsRng;
+
+use crate::types::{Id, address, public, read_limited, valid_name};
+
+pub const DEFAULT: &str = "default";
+pub const FAUCET: &str = "faucet";
+pub const TREASURY: &str = "treasury";
+pub const VALIDATOR: &str = "validator";
+
+pub struct Keys {
+    dir: PathBuf,
+}
+impl Keys {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+    pub fn for_db(db: &Path) -> Self {
+        let mut path = db.as_os_str().to_os_string();
+        path.push(".keys");
+        Self::new(path.into())
+    }
+    fn path(&self, name: &str) -> Result<PathBuf> {
+        valid_name(name)?;
+        Ok(self.dir.join(format!("{name}.key")))
+    }
+    pub fn exists(&self, name: &str) -> Result<bool> {
+        Ok(self.path(name)?.try_exists()?)
+    }
+    pub fn load(&self, name: &str) -> Result<SigningKey> {
+        let path = self.path(name)?;
+        let buf = read_limited(&path, 128).with_context(|| format!("loading wallet {name}"))?;
+        decode(std::str::from_utf8(&buf)?)
+    }
+    pub fn create(&self, name: &str) -> Result<SigningKey> {
+        let key = SigningKey::generate(&mut OsRng);
+        self.import(name, &key)?;
+        Ok(key)
+    }
+    pub fn ensure(&self, name: &str) -> Result<SigningKey> {
+        if self.exists(name)? {
+            self.load(name)
+        } else {
+            self.create(name)
+        }
+    }
+    pub fn import(&self, name: &str, key: &SigningKey) -> Result<()> {
+        let dest = self.path(name)?;
+        if !self.dir.try_exists()? {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&self.dir)?;
+        }
+        write_secret(&dest, key)
+    }
+    pub fn list(&self) -> Result<Vec<(String, Id, Id)>> {
+        if !self.dir.try_exists()? {
+            return Ok(Vec::new());
+        }
+        let mut names = Vec::new();
+        for file in fs::read_dir(&self.dir)? {
+            let file = file?;
+            if file.file_type()?.is_file()
+                && let Some(n) = file
+                    .file_name()
+                    .to_str()
+                    .and_then(|s| s.strip_suffix(".key"))
+            {
+                names.push(n.to_owned());
+            }
+        }
+        names.sort();
+        names
+            .into_iter()
+            .map(|name| {
+                let key = public(&self.load(&name)?);
+                Ok((name, address(key), key))
+            })
+            .collect()
+    }
+    pub fn resolve(&self, input: &str) -> Result<Id> {
+        if input.starts_with("0x")
+            || (input.len() == 64 && input.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            input.parse()
+        } else {
+            Ok(address(public(&self.load(input)?)))
+        }
+    }
+}
+pub fn decode(hex_key: &str) -> Result<SigningKey> {
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(hex_key.trim(), &mut bytes).context("expected a 32-byte Ed25519 seed")?;
+    Ok(SigningKey::from_bytes(&bytes))
+}
+pub fn write_secret(dest: &Path, key: &SigningKey) -> Result<()> {
+    write_private(
+        dest,
+        format!("{}\n", hex::encode(key.to_bytes())).as_bytes(),
+    )
+}
+
+pub fn write_private(dest: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    ensure!(
+        !dest.try_exists()?,
+        "key file already exists at {}",
+        dest.display()
+    );
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let scratch = SigningKey::generate(&mut OsRng);
+    let tmp = parent.join(format!(
+        ".shera-key-{}",
+        hex::encode(&public(&scratch).0[..16])
+    ));
+    let mut out = opts.open(&tmp)?;
+    let result = (|| -> Result<()> {
+        out.write_all(bytes)?;
+        out.sync_all()?;
+        fs::hard_link(&tmp, dest)
+            .with_context(|| format!("creating key file {}", dest.display()))?;
+        #[cfg(unix)]
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    drop(out);
+    let cleanup = fs::remove_file(tmp);
+    result?;
+    cleanup?;
+    Ok(())
+}

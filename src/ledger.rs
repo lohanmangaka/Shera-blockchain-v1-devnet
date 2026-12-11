@@ -1,0 +1,1455 @@
+//! SQLite-backed state transitions. The write transaction includes the trie, blocks and receipts.
+use std::{cell::RefCell, collections::VecDeque, path::Path, rc::Rc, time::Duration};
+
+use anyhow::{Context, Result, bail, ensure};
+use ed25519_dalek::SigningKey;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use serde::{Serialize, de::DeserializeOwned};
+
+use crate::{
+    chain::*,
+    circuit::{self, Environment, Program, STATE_CELLS},
+    merkle::{self, Path as MerklePath},
+    proof::{self, Call, PreparedCircuit, Transfer},
+    types::{Amount, GWEI, Id, NATIVE, address, hash, public},
+};
+
+const SCHEMA:&str="
+CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS blocks (height INTEGER PRIMARY KEY, bytes BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS receipts (id BLOB PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS listing (kind TEXT, id TEXT, bytes BLOB NOT NULL, PRIMARY KEY(kind,id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS votes (
+    height INTEGER NOT NULL, round INTEGER NOT NULL, phase INTEGER NOT NULL, hash BLOB NOT NULL,
+    PRIMARY KEY(height,round,phase)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS proposals (
+    height INTEGER NOT NULL, round INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(height,round)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS locks (height INTEGER PRIMARY KEY, bytes BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS pending (seq INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE, bytes BLOB NOT NULL);";
+
+const DB_VERSION: i64 = 2;
+const PENDING_LIMIT: i64 = 2048;
+const PENDING_BYTES: i64 = 16 * 1024 * 1024;
+const BOOTSTRAP: &[(&str, &str)] = &[
+    (
+        "field_add",
+        "LOAD r0 pub0\nLOAD r1 pub1\nADD r0 r0 r1\nWRITE r0\nHALT\n",
+    ),
+    (
+        "private_range",
+        "LOAD r0 priv0\nRANGE_CHECK r0 16\nWRITE 1\nHALT\n",
+    ),
+];
+
+fn setup(db: &Connection) -> Result<()> {
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.pragma_update(None, "synchronous", "FULL")?;
+    Ok(())
+}
+#[derive(Clone, Copy)]
+struct Roots {
+    state: Id,
+    registry: Id,
+}
+impl From<&Header> for Roots {
+    fn from(h: &Header) -> Self {
+        Self {
+            state: h.state_root,
+            registry: h.registry_root,
+        }
+    }
+}
+impl Roots {
+    fn empty() -> Self {
+        Self {
+            state: merkle::EMPTY,
+            registry: merkle::EMPTY,
+        }
+    }
+}
+fn get_value<T: DeserializeOwned>(db: &Connection, root: Id, key: Id) -> Result<Option<T>> {
+    merkle::lookup(db, root, key)?
+        .map(|b| Ok(serde_json::from_slice(&b)?))
+        .transpose()
+}
+fn set_value<T: Serialize>(db: &Connection, root: &mut Id, key: Id, value: &T) -> Result<()> {
+    merkle::insert(db, root, key, &serde_json::to_vec(value)?)
+}
+
+pub fn account_key(a: Id) -> Id {
+    hash("Shera v1 account key", &[&a.0])
+}
+pub fn balance_key(a: Id, symbol: &str) -> Id {
+    hash("Shera v1 balance key", &[&a.0, symbol.as_bytes()])
+}
+pub fn token_key(symbol: &str) -> Id {
+    hash("Shera v1 asset key", &[symbol.as_bytes()])
+}
+pub fn slot_key(template: Id, owner: Id, slot: u64) -> Id {
+    hash(
+        "Shera v1 circuit state key",
+        &[&template.0, &owner.0, &slot.to_le_bytes()],
+    )
+}
+fn balance(db: &Connection, root: Id, a: Id, symbol: &str) -> Result<u128> {
+    Ok(get_value::<Amount>(db, root, balance_key(a, symbol))?
+        .unwrap_or_default()
+        .0)
+}
+fn set_balance(db: &Connection, root: &mut Id, a: Id, symbol: &str, n: u128) -> Result<()> {
+    set_value(db, root, balance_key(a, symbol), &Amount(n))
+}
+fn add_balance(db: &Connection, root: &mut Id, a: Id, symbol: &str, n: u128) -> Result<()> {
+    let value = balance(db, *root, a, symbol)?
+        .checked_add(n)
+        .context("balance overflow")?;
+    set_balance(db, root, a, symbol, value)
+}
+fn sub_balance(db: &Connection, root: &mut Id, a: Id, symbol: &str, n: u128) -> Result<()> {
+    let value = balance(db, *root, a, symbol)?
+        .checked_sub(n)
+        .context("insufficient balance")?;
+    set_balance(db, root, a, symbol, value)
+}
+fn account(db: &Connection, root: Id, a: Id) -> Result<Account> {
+    Ok(get_value(db, root, account_key(a))?.unwrap_or_default())
+}
+fn token(db: &Connection, root: Id, symbol: &str) -> Result<Token> {
+    get_value(db, root, token_key(symbol))?.with_context(|| format!("unknown token {symbol}"))
+}
+fn write_token(db: &Connection, root: &mut Id, t: &Token) -> Result<()> {
+    set_value(db, root, token_key(&t.symbol), t)?;
+    merkle::record(db, "token", &t.symbol, t)
+}
+fn template(db: &Connection, root: Id, id: Id) -> Result<Template> {
+    get_value(db, root, id)?.with_context(|| format!("unknown template {id}"))
+}
+fn slot(db: &Connection, root: Id, t: &Template, caller: Id, slot: u64) -> Result<u64> {
+    Ok(get_value(db, root, slot_key(t.id, t.owner(caller), slot))?.unwrap_or_default())
+}
+fn slot_span(base: u64, count: u8) -> Result<std::ops::RangeInclusive<u64>> {
+    ensure!(
+        (1..=STATE_CELLS as u8).contains(&count),
+        "invalid template state cell count"
+    );
+    let last = base
+        .checked_add(u64::from(count) - 1)
+        .context("template slot span overflows")?;
+    Ok(base..=last)
+}
+fn read_cells(
+    db: &Connection,
+    root: Id,
+    t: &Template,
+    caller: Id,
+    base: u64,
+) -> Result<[u64; STATE_CELLS]> {
+    let mut cells = [0; STATE_CELLS];
+    for (dst, slot_id) in cells.iter_mut().zip(slot_span(base, t.cells)?) {
+        *dst = slot(db, root, t, caller, slot_id)?;
+    }
+    Ok(cells)
+}
+fn resolve_program(db: &Connection, root: Id, source: &str) -> Result<Program> {
+    // A registered callee only points to templates that already existed on deployment.
+    // Bound both recursion and total expansion when rebuilding reusable prover data.
+    fn resolve(
+        db: &Connection,
+        root: Id,
+        src: &str,
+        depth: usize,
+        budget: &std::cell::Cell<usize>,
+    ) -> Result<Program> {
+        ensure!(depth <= 16, "template call depth exceeds 16");
+        let left = budget
+            .get()
+            .checked_sub(src.len())
+            .context("expanded template source exceeds compiler budget")?;
+        budget.set(left);
+        circuit::compile(src, &|id| {
+            let callee = template(db, root, id)?;
+            resolve(db, root, &callee.source, depth + 1, budget)
+        })
+    }
+    resolve(
+        db,
+        root,
+        source,
+        0,
+        &std::cell::Cell::new(circuit::MAX_SOURCE * 16),
+    )
+}
+fn save_template(db: &Connection, root: &mut Id, t: &Template) -> Result<()> {
+    set_value(db, root, t.id, t)?;
+    merkle::record(db, "template", &t.id.to_string(), t)
+}
+fn synthesis(
+    source: String,
+    scope: Scope,
+    name: String,
+    version: u32,
+    creator: Option<Id>,
+    height: u64,
+    program: &Program,
+) -> Result<Template> {
+    Ok(Template {
+        id: Template::address(scope, &source),
+        source,
+        scope,
+        name,
+        version,
+        creator,
+        height,
+        key: proof::verification_key(program)?,
+        steps: program.len() as u16,
+        public: program.public as u8,
+        private: program.private as u8,
+        cells: program.cells as u8,
+    })
+}
+fn metadata<T: DeserializeOwned>(db: &Connection, name: &str) -> Result<T> {
+    let bytes: Vec<u8> =
+        db.query_row("SELECT bytes FROM metadata WHERE name=?", [name], |row| {
+            row.get(0)
+        })?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+fn set_metadata<T: Serialize>(db: &Connection, name: &str, data: &T) -> Result<()> {
+    db.execute("INSERT INTO metadata(name,bytes) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET bytes=excluded.bytes",
+        params![name,serde_json::to_vec(data)?])?;
+    Ok(())
+}
+
+pub struct Ledger {
+    db: Connection,
+    genesis: Genesis,
+    id: Id,
+    prepared: RefCell<VecDeque<(Id, Rc<PreparedCircuit>)>>,
+}
+impl Ledger {
+    pub fn initialize(path: &Path, genesis: Genesis) -> Result<Self> {
+        genesis.validate()?;
+        let id = genesis.id()?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut db =
+            Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        setup(&db)?;
+        let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        ensure!(
+            version == 0 || version == DB_VERSION,
+            "unsupported database version"
+        );
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(merkle::SCHEMA)?;
+        tx.execute_batch(SCHEMA)?;
+        let existing: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM metadata WHERE name='genesis')",
+            [],
+            |r| r.get(0),
+        )?;
+        if existing {
+            let old: Genesis = metadata(&tx, "genesis")?;
+            ensure!(
+                old == genesis,
+                "database already belongs to a different genesis"
+            );
+        } else {
+            let mut roots = Roots::empty();
+            write_token(&tx, &mut roots.state, &Token::native())?;
+            for (a, n) in &genesis.allocations {
+                set_balance(&tx, &mut roots.state, *a, NATIVE, n.0)?;
+            }
+            for &(name, code) in BOOTSTRAP {
+                let program = resolve_program(&tx, roots.registry, code)?;
+                let t = synthesis(
+                    code.to_owned(),
+                    Scope::Account,
+                    name.to_owned(),
+                    1,
+                    None,
+                    0,
+                    &program,
+                )?;
+                save_template(&tx, &mut roots.registry, &t)?;
+            }
+            let header = Header {
+                protocol: VERSION,
+                genesis: id,
+                height: 0,
+                round: 0,
+                parent: Id::default(),
+                time: genesis.timestamp,
+                producer: Id::default(),
+                state_root: roots.state,
+                registry_root: roots.registry,
+                tx_root: tx_root(&[])?,
+                transfer_proof_hash: Id::default(),
+                tx_count: 0,
+                gas_used: 0,
+                base_fee: Amount(GWEI),
+            };
+            store_block(
+                &tx,
+                &Block {
+                    header,
+                    transactions: Vec::new(),
+                    transfer_proof: None,
+                    proposal: None,
+                    certificate: Vec::new(),
+                    final_round: None,
+                },
+            )?;
+            set_metadata(&tx, "genesis", &genesis)?;
+        }
+        tx.pragma_update(None, "user_version", DB_VERSION)?;
+        tx.commit()?;
+        Ok(Self {
+            db,
+            genesis,
+            id,
+            prepared: RefCell::default(),
+        })
+    }
+    pub fn open(path: &Path) -> Result<Self> {
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .with_context(|| format!("opening {} (run shera init first)", path.display()))?;
+        setup(&db)?;
+        let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        ensure!(
+            version == DB_VERSION,
+            "database is uninitialized or uses an unsupported format"
+        );
+        let genesis: Genesis = metadata(&db, "genesis")?;
+        genesis.validate()?;
+        let id = genesis.id()?;
+        Ok(Self {
+            db,
+            genesis,
+            id,
+            prepared: RefCell::default(),
+        })
+    }
+    pub fn genesis(&self) -> &Genesis {
+        &self.genesis
+    }
+    pub fn id(&self) -> Id {
+        self.id
+    }
+    pub fn head(&self) -> Result<Header> {
+        metadata(&self.db, "head")
+    }
+    pub fn block(&self, height: u64) -> Result<Option<Block>> {
+        load_row(
+            &self.db,
+            "SELECT bytes FROM blocks WHERE height=?",
+            i64::try_from(height)?,
+        )
+    }
+    pub fn receipt(&self, id: Id) -> Result<Option<Receipt>> {
+        load_row(&self.db, "SELECT bytes FROM receipts WHERE id=?", id)
+    }
+    pub fn account(&self, a: Id) -> Result<Account> {
+        account(&self.db, self.head()?.state_root, a)
+    }
+    pub fn balance(&self, a: Id, symbol: &str) -> Result<u128> {
+        balance(&self.db, self.head()?.state_root, a, symbol)
+    }
+    pub fn token(&self, symbol: &str) -> Result<Token> {
+        token(&self.db, self.head()?.state_root, symbol)
+    }
+    pub fn tokens(&self) -> Result<Vec<Token>> {
+        merkle::list(&self.db, "token")
+    }
+    pub fn templates(&self) -> Result<Vec<Template>> {
+        merkle::list(&self.db, "template")
+    }
+    pub fn template(&self, id: Id) -> Result<Template> {
+        template(&self.db, self.head()?.registry_root, id)
+    }
+    pub fn compile(&self, source: &str) -> Result<Program> {
+        resolve_program(&self.db, self.head()?.registry_root, source)
+    }
+    pub fn slot(&self, id: Id, caller: Id, key: u64) -> Result<u64> {
+        let head = self.head()?;
+        slot(
+            &self.db,
+            head.state_root,
+            &template(&self.db, head.registry_root, id)?,
+            caller,
+            key,
+        )
+    }
+    pub fn path(&self, height: u64, key: Id, registry: bool) -> Result<MerklePath> {
+        let b = self.block(height)?.context("block not found")?;
+        merkle::prove(
+            &self.db,
+            if registry {
+                b.header.registry_root
+            } else {
+                b.header.state_root
+            },
+            key,
+        )
+    }
+    fn prepared(&self, db: &Connection, root: Id, t: &Template) -> Result<Rc<PreparedCircuit>> {
+        let mut cache = self.prepared.borrow_mut();
+        if let Some(i) = cache.iter().position(|(id, _)| *id == t.id) {
+            let entry = cache.remove(i).expect("cached position exists");
+            let result = entry.1.clone();
+            cache.push_back(entry);
+            return Ok(result);
+        }
+        let program = resolve_program(db, root, &t.source)?;
+        let height = program.height();
+        // The expanded preprocessing matrices grow linearly with the trace height.
+        while cache
+            .iter()
+            .map(|(_, p)| p.program().height())
+            .sum::<usize>()
+            + height
+            > 2048
+        {
+            cache.pop_front();
+        }
+        let setup = Rc::new(PreparedCircuit::new(program)?);
+        ensure!(
+            setup.key() == t.key,
+            "local compiler disagrees with the registered key"
+        );
+        cache.push_back((t.id, setup.clone()));
+        Ok(setup)
+    }
+    /// Prepare a complete, signed envelope using a consistent snapshot of the current tip.
+    pub fn prove_transaction(
+        &self,
+        intent: Intent,
+        keys: &[&SigningKey],
+        witness: &[u64],
+        policy_witness: &[u64],
+    ) -> Result<SignedTx> {
+        self.prepare_transaction(intent, keys, witness, policy_witness, false)
+    }
+    /// Authorize a transfer for batched proving by the proposer, or prove it locally.
+    pub fn prepare_transaction(
+        &self,
+        mut intent: Intent,
+        keys: &[&SigningKey],
+        witness: &[u64],
+        policy_witness: &[u64],
+        defer_transfer: bool,
+    ) -> Result<SignedTx> {
+        let db = self.db.unchecked_transaction()?;
+        let head: Header = metadata(&db, "head")?;
+        ensure!(
+            intent.anchor == head.anchor()?,
+            "transaction requires the current tip"
+        );
+        intent.action.validate_shape()?;
+        // The output is part of the signed intent, so evaluate it before deriving the transcript.
+        let caller = intent.sender;
+        let height = intent.anchor.height;
+        let prepared = if let Action::Call {
+            template: id,
+            slot: s,
+            public,
+            outputs,
+        } = &mut intent.action
+        {
+            let t = template(&db, head.registry_root, *id)?;
+            let p = self.prepared(&db, head.registry_root, &t)?;
+            let old = read_cells(&db, head.state_root, &t, caller, *s)?;
+            let env = Environment {
+                caller,
+                slot: *s,
+                height,
+            };
+            let input = Call {
+                context: Id::default(),
+                env,
+                public,
+                old,
+            };
+            let result = proof::evaluate(p.program(), input, witness)?;
+            *outputs = result[..usize::from(t.cells)].to_vec();
+            Some((p, old, env))
+        } else {
+            ensure!(witness.is_empty(), "only circuit calls accept a witness");
+            None
+        };
+        let action_proof = match &intent.action {
+            Action::Send { .. } | Action::Faucet { .. } if defer_transfer => {
+                ActionProof::DeferredTransfer
+            }
+            Action::Send { to, symbol, amount } => {
+                ActionProof::Transfer(prove_send(&db, &head, &intent, *to, symbol, amount.0)?)
+            }
+            Action::Faucet { to, amount } => {
+                ActionProof::Transfer(prove_send(&db, &head, &intent, *to, NATIVE, amount.0)?)
+            }
+            Action::Call {
+                public, outputs, ..
+            } => {
+                let (p, old, env) = prepared.context("missing circuit preprocessing")?;
+                let (after, stark) = p.prove(
+                    Call {
+                        context: intent.action_context()?,
+                        env,
+                        public,
+                        old,
+                    },
+                    witness,
+                )?;
+                ensure!(
+                    after == proof::state_cells(outputs)?,
+                    "inconsistent circuit output"
+                );
+                ActionProof::Circuit {
+                    stark: ProofBytes(stark),
+                }
+            }
+            _ => ActionProof::None,
+        };
+        let a = account(&db, head.state_root, intent.sender)?;
+        let policy_proof = if let Some(template_id) = a.policy.as_ref().and_then(|p| p.template) {
+            let t = template(&db, head.registry_root, template_id)?;
+            let p = self.prepared(&db, head.registry_root, &t)?;
+            let inputs = intent.action.policy_inputs(intent.id()?);
+            let public = inputs
+                .get(..usize::from(t.public))
+                .context("wallet template has too many public inputs")?;
+            let env = Environment {
+                caller,
+                slot: 0,
+                height,
+            };
+            let (accept, stark) = p.prove(
+                Call {
+                    context: intent.policy_context()?,
+                    env,
+                    public,
+                    old: [0; STATE_CELLS],
+                },
+                policy_witness,
+            )?;
+            ensure!(
+                accept == proof::one_cell(1),
+                "wallet policy declined the transaction"
+            );
+            Some(ProofBytes(stark))
+        } else {
+            ensure!(policy_witness.is_empty(), "wallet has no circuit policy");
+            None
+        };
+        let mut tx = SignedTx {
+            intent,
+            approvals: Vec::new(),
+            action_proof,
+            policy_proof,
+        };
+        let message = tx.authorization()?;
+        tx.approvals = keys.iter().map(|key| Approval::new(key, message)).collect();
+        tx.approvals.sort_by_key(|a| a.key);
+        tx.verify_approvals(&a)?;
+        Ok(tx)
+    }
+    /// Standalone mode still validates and certifies a normal network block.
+    pub fn seal(
+        &mut self,
+        key: &SigningKey,
+        transactions: Vec<SignedTx>,
+    ) -> Result<(Block, Vec<Receipt>)> {
+        ensure!(
+            self.genesis.validators.len() == 1,
+            "use the network to form a multi-validator certificate"
+        );
+        let db = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let parent: Header = metadata(&db, "head")?;
+        let height = i64::try_from(parent.anchor()?.height)?;
+        let reserved:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM proposals WHERE height=?1) OR EXISTS(SELECT 1 FROM votes WHERE height=?1)",[height],|r|r.get(0))?;
+        ensure!(
+            !reserved,
+            "a network block is already reserved at this height"
+        );
+        let (mut block, receipts) = assemble(
+            &db,
+            &self.genesis,
+            &parent,
+            key,
+            transactions,
+            ProposalTime {
+                now: next_time(&self.genesis, &parent)?,
+                round: 0,
+            },
+            false,
+        )?;
+        block.certificate = vec![Approval::new(
+            key,
+            block.header.vote_message(0, Phase::Precommit)?,
+        )];
+        block.final_round = Some(0);
+        block.verify_certified(&parent, &self.genesis)?;
+        commit_block(&db, &block, &receipts)?;
+        db.commit()?;
+        Ok((block, receipts))
+    }
+    pub fn locked(&self) -> Result<Option<LockedBlock>> {
+        let height = i64::try_from(self.head()?.anchor()?.height)?;
+        load_row(&self.db, "SELECT bytes FROM locks WHERE height=?", height)
+    }
+    pub fn propose(
+        &mut self,
+        key: &SigningKey,
+        round: u32,
+        time: u64,
+        carry: Option<LockedBlock>,
+    ) -> Result<RoundProposal> {
+        let db = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let parent: Header = metadata(&db, "head")?;
+        let height = parent.anchor()?.height;
+        ensure!(
+            public(key) == self.genesis.leader(height, round),
+            "this validator is outside its round"
+        );
+        let h = i64::try_from(height)?;
+        let cached: Option<Vec<u8>> = db
+            .query_row(
+                "SELECT bytes FROM proposals WHERE height=? AND round=?",
+                params![h, round],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(bytes) = cached {
+            return Ok(serde_json::from_slice(&bytes)?);
+        }
+        let (block, justification) = if let Some(locked) = carry {
+            locked.verify(&parent, &self.genesis)?;
+            ensure!(
+                locked.prevotes.round < round,
+                "cannot re-propose from this or a later round"
+            );
+            (locked.block, Some(locked.prevotes))
+        } else {
+            let txs = pending(&db)?;
+            db.execute_batch("SAVEPOINT propose")?;
+            let (block, _) = assemble(
+                &db,
+                &self.genesis,
+                &parent,
+                key,
+                txs,
+                ProposalTime { round, now: time },
+                true,
+            )?;
+            db.execute_batch("ROLLBACK TO propose; RELEASE propose")?;
+            (block, None)
+        };
+        let approval = Approval::new(
+            key,
+            RoundProposal::message(round, &block, justification.as_ref().map(|p| p.round))?,
+        );
+        let proposal = RoundProposal {
+            round,
+            block,
+            justification,
+            approval,
+        };
+        db.execute(
+            "INSERT INTO proposals(height,round,bytes) VALUES(?,?,?)",
+            params![h, round, serde_json::to_vec(&proposal)?],
+        )?;
+        db.commit()?;
+        Ok(proposal)
+    }
+    pub fn prevote(&mut self, key: &SigningKey, proposal: &RoundProposal) -> Result<Approval> {
+        self.genesis.check_validator(public(key))?;
+        let db = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let parent: Header = metadata(&db, "head")?;
+        proposal.verify(&parent, &self.genesis)?;
+        let block = &proposal.block;
+        let header = &block.header;
+        let height = i64::try_from(header.height)?;
+        let round = proposal.round;
+        let hash = header.id()?;
+        if !has_vote(&db, height, round, Phase::Prevote, hash)? {
+            if let Some(lock) =
+                load_row::<LockedBlock>(&db, "SELECT bytes FROM locks WHERE height=?", height)?
+            {
+                ensure!(
+                    lock.block.header.id()? == hash
+                        || proposal
+                            .justification
+                            .as_ref()
+                            .is_some_and(|q| q.round >= lock.prevotes.round),
+                    "proposal does not match the validator lock"
+                );
+            }
+            validate_for_vote(&db, &self.genesis, &parent, block)?;
+            remember_vote(&db, height, round, Phase::Prevote, hash)?;
+        }
+        db.commit()?;
+        Ok(Approval::new(
+            key,
+            header.vote_message(round, Phase::Prevote)?,
+        ))
+    }
+    pub fn precommit(&mut self, key: &SigningKey, request: &PrecommitRequest) -> Result<Approval> {
+        self.genesis.check_validator(public(key))?;
+        let db = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let parent: Header = metadata(&db, "head")?;
+        let proposal = &request.proposal;
+        proposal.verify(&parent, &self.genesis)?;
+        let block = &proposal.block;
+        let header = &block.header;
+        let height = i64::try_from(header.height)?;
+        let round = proposal.round;
+        let hash = header.id()?;
+        ensure!(
+            request.prevotes.round == round,
+            "prevote certificate is for another round"
+        );
+        request.prevotes.verify(&self.genesis, header)?;
+        if !has_vote(&db, height, round, Phase::Precommit, hash)? {
+            let prevote = vote_at(&db, height, round, Phase::Prevote)?;
+            if prevote != Some(hash) {
+                validate_for_vote(&db, &self.genesis, &parent, block)?;
+            }
+            let locked = LockedBlock {
+                block: block.clone(),
+                prevotes: request.prevotes.clone(),
+            };
+            db.execute("INSERT INTO locks(height,bytes) VALUES(?,?) ON CONFLICT(height) DO UPDATE SET bytes=excluded.bytes",
+                params![height,serde_json::to_vec(&locked)?])?;
+            remember_vote(&db, height, round, Phase::Precommit, hash)?;
+        }
+        db.commit()?;
+        Ok(Approval::new(
+            key,
+            header.vote_message(round, Phase::Precommit)?,
+        ))
+    }
+    pub fn accept(&mut self, block: &Block) -> Result<()> {
+        let db = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let parent: Header = metadata(&db, "head")?;
+        if block.header.height <= parent.height {
+            let existing: Option<Block> = load_row(
+                &db,
+                "SELECT bytes FROM blocks WHERE height=?",
+                i64::try_from(block.header.height)?,
+            )?;
+            ensure!(
+                existing.is_some_and(|b| b.header == block.header),
+                "block conflicts with finalized history"
+            );
+            return Ok(());
+        }
+        block.verify_certified(&parent, &self.genesis)?;
+        let receipts = validate_transition(&db, &self.genesis, &parent, block)?;
+        commit_block(&db, block, &receipts)?;
+        db.commit()?;
+        Ok(())
+    }
+    pub fn pending(&self) -> Result<Vec<SignedTx>> {
+        pending(&self.db)
+    }
+    pub fn enqueue(&mut self, tx: &SignedTx) -> Result<Id> {
+        ensure!(
+            !matches!(tx.action_proof, ActionProof::BatchTransfer { .. }),
+            "envelope carries a block-only transfer witness"
+        );
+        let bytes = serde_json::to_vec(tx)?;
+        ensure!(bytes.len() <= MAX_TX_BYTES, "transaction above byte limit");
+        tx.intent.action.validate_shape()?;
+        let db = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let head: Header = metadata(&db, "head")?;
+        ensure!(
+            tx.intent.anchor == head.anchor()?,
+            "stale transaction anchor"
+        );
+        let acct = account(&db, head.state_root, tx.intent.sender)?;
+        tx.verify_approvals(&acct)?;
+        ensure!(
+            tx.intent.nonce >= acct.nonce
+                && tx.intent.nonce.saturating_sub(acct.nonce) <= MAX_BLOCK_TXS as u64,
+            "transaction nonce outside pending window"
+        );
+        ensure!(
+            tx.intent.fee_cap.0 >= head.child_fee()? && tx.intent.gas_limit <= BLOCK_GAS_LIMIT,
+            "invalid fee or gas limit"
+        );
+        let id = tx.intent.id()?;
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending WHERE id=?)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            let (count, len): (i64, i64) = db.query_row(
+                "SELECT count(*), COALESCE(sum(length(bytes)),0) FROM pending",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            ensure!(
+                count < PENDING_LIMIT && len + bytes.len() as i64 <= PENDING_BYTES,
+                "pending pool is full"
+            );
+            db.execute(
+                "INSERT INTO pending(id,bytes) VALUES(?,?)",
+                params![id, bytes],
+            )?;
+        }
+        db.commit()?;
+        Ok(id)
+    }
+}
+fn vote_at(db: &Connection, height: i64, round: u32, phase: Phase) -> Result<Option<Id>> {
+    Ok(db
+        .query_row(
+            "SELECT hash FROM votes WHERE height=? AND round=? AND phase=?",
+            params![height, round, phase.number()],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+fn has_vote(db: &Connection, height: i64, round: u32, phase: Phase, hash: Id) -> Result<bool> {
+    let latest: Option<u32> = db.query_row(
+        "SELECT MAX(round) FROM votes WHERE height=?",
+        [height],
+        |r| r.get(0),
+    )?;
+    ensure!(
+        latest.is_none_or(|max| round >= max),
+        "validator already advanced past this round"
+    );
+    if let Some(prior) = vote_at(db, height, round, phase)? {
+        ensure!(
+            prior == hash,
+            "validator already voted for another block in this phase and round"
+        );
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+fn remember_vote(db: &Connection, height: i64, round: u32, phase: Phase, hash: Id) -> Result<()> {
+    db.execute(
+        "INSERT INTO votes(height,round,phase,hash) VALUES(?,?,?,?)",
+        params![height, round, phase.number(), hash],
+    )?;
+    Ok(())
+}
+fn validate_for_vote(db: &Connection, g: &Genesis, parent: &Header, block: &Block) -> Result<()> {
+    db.execute_batch("SAVEPOINT verify")?;
+    validate_transition(db, g, parent, block)?;
+    db.execute_batch("ROLLBACK TO verify; RELEASE verify")?;
+    Ok(())
+}
+fn pending(db: &Connection) -> Result<Vec<SignedTx>> {
+    let mut statement = db.prepare("SELECT bytes FROM pending ORDER BY seq")?;
+    let mut rows = statement.query([])?;
+    let mut txs = Vec::new();
+    let mut bytes = 0;
+    while let Some(row) = rows.next()? {
+        let raw: Vec<u8> = row.get(0)?;
+        bytes += raw.len();
+        if bytes > MAX_BLOCK_BYTES {
+            break;
+        }
+        txs.push(serde_json::from_slice(&raw)?);
+    }
+    Ok(txs)
+}
+fn load_row<T: DeserializeOwned>(
+    db: &Connection,
+    sql: &str,
+    id: impl rusqlite::ToSql,
+) -> Result<Option<T>> {
+    let bytes: Option<Vec<u8>> = db.query_row(sql, [id], |r| r.get(0)).optional()?;
+    bytes.map(|v| Ok(serde_json::from_slice(&v)?)).transpose()
+}
+fn store_block(db: &Connection, block: &Block) -> Result<()> {
+    db.execute(
+        "INSERT INTO blocks(height,bytes) VALUES(?,?)",
+        params![
+            i64::try_from(block.header.height)?,
+            serde_json::to_vec(block)?
+        ],
+    )?;
+    set_metadata(db, "head", &block.header)
+}
+fn commit_block(db: &Connection, block: &Block, receipts: &[Receipt]) -> Result<()> {
+    store_block(db, block)?;
+    for r in receipts {
+        db.execute(
+            "INSERT INTO receipts(id,bytes) VALUES(?,?)",
+            params![r.hash, serde_json::to_vec(r)?],
+        )?;
+    }
+    db.execute("DELETE FROM pending", [])?;
+    let height = i64::try_from(block.header.height)?;
+    db.execute("DELETE FROM proposals WHERE height<=?", [height])?;
+    db.execute("DELETE FROM locks WHERE height<=?", [height])?;
+    Ok(())
+}
+fn prove_send(
+    db: &Connection,
+    head: &Header,
+    intent: &Intent,
+    to: Id,
+    symbol: &str,
+    n: u128,
+) -> Result<SendProof> {
+    ensure!(intent.sender != to, "cannot transfer to the sender");
+    token(db, head.state_root, symbol)?;
+    let from = balance(db, head.state_root, intent.sender, symbol)?;
+    let dest = balance(db, head.state_root, to, symbol)?;
+    let debit_after = from
+        .checked_sub(n)
+        .context("insufficient transfer balance")?;
+    let credit_after = dest.checked_add(n).context("recipient balance overflow")?;
+    let stark = proof::prove_transfer(
+        intent.action_context()?,
+        Transfer {
+            debit_before: from,
+            amount: n,
+            debit_after,
+            credit_before: dest,
+            credit_after,
+        },
+    )?;
+    Ok(SendProof {
+        debit_after: Amount(debit_after),
+        credit_after: Amount(credit_after),
+        stark: ProofBytes(stark),
+    })
+}
+fn next_time(g: &Genesis, parent: &Header) -> Result<u64> {
+    parent
+        .time
+        .checked_add(g.block_seconds)
+        .context("timestamp overflow")
+}
+
+struct Execution<'a> {
+    db: &'a Connection,
+    genesis: &'a Genesis,
+    parent: &'a Header,
+    producer: Id,
+    base_fee: u128,
+}
+impl Execution<'_> {
+    fn new<'a>(
+        db: &'a Connection,
+        genesis: &'a Genesis,
+        parent: &'a Header,
+        producer: Id,
+    ) -> Result<Execution<'a>> {
+        Ok(Execution {
+            db,
+            genesis,
+            parent,
+            producer,
+            base_fee: parent.child_fee()?,
+        })
+    }
+    fn apply(
+        &self,
+        roots: &mut Roots,
+        tx: &SignedTx,
+        proposing: bool,
+    ) -> Result<(Receipt, Option<Transfer>)> {
+        let Self {
+            db,
+            genesis,
+            parent,
+            producer,
+            base_fee,
+        } = *self;
+        let i = &tx.intent;
+        ensure!(
+            i.anchor == parent.anchor()?,
+            "transaction is bound to another parent"
+        );
+        i.action.validate_shape()?;
+        let mut a = account(db, roots.state, i.sender)?;
+        ensure!(a.nonce == i.nonce, "invalid wallet nonce");
+        tx.verify_approvals(&a)?;
+        match (a.policy.as_ref().and_then(|p| p.template), &tx.policy_proof) {
+            (Some(id), Some(stark)) => {
+                let t = template(db, parent.registry_root, id)?;
+                let inputs = i.action.policy_inputs(i.id()?);
+                let relevant = inputs
+                    .get(..usize::from(t.public))
+                    .context("wallet template has too many public inputs")?;
+
+                let env = Environment {
+                    caller: i.sender,
+                    slot: 0,
+                    height: i.anchor.height,
+                };
+                let call = Call {
+                    env,
+                    context: i.policy_context()?,
+                    public: relevant,
+                    old: [0; STATE_CELLS],
+                };
+                proof::verify_call_in(t.key, call, proof::one_cell(1), &stark.0)?;
+            }
+            (None, None) => {}
+            _ => bail!("wrong wallet policy proof"),
+        }
+        let call_template = if let Action::Call { template: id, .. } = &i.action {
+            Some(template(db, parent.registry_root, *id)?)
+        } else {
+            None
+        };
+        let gas = i
+            .action
+            .gas(call_template.as_ref(), tx.policy_proof.is_some())?;
+        let (registration, native_value) = match &i.action {
+            Action::Send { symbol, amount, .. } if symbol == NATIVE => (0, amount.0),
+            Action::Faucet { amount, .. } => (0, amount.0),
+            Action::Deploy { .. } | Action::CreateToken { .. } => (REGISTER_FEE, 0),
+            _ => (0, 0),
+        };
+        ensure!(
+            i.gas_limit >= gas && i.gas_limit <= BLOCK_GAS_LIMIT,
+            "gas limit below {gas} or above block limit"
+        );
+        ensure!(i.fee_cap.0 >= base_fee, "fee cap below base fee");
+        let reserve = i
+            .fee_cap
+            .0
+            .checked_mul(u128::from(i.gas_limit))
+            .and_then(|v| v.checked_add(registration))
+            .and_then(|v| v.checked_add(native_value))
+            .context("fee reservation overflow")?;
+        ensure!(
+            balance(db, roots.state, i.sender, NATIVE)? >= reserve,
+            "insufficient SHERA for value and fee cap"
+        );
+        let tip = i.tip.0.min(i.fee_cap.0 - base_fee) * u128::from(gas);
+        let base = base_fee * u128::from(gas);
+        let mut registration_burn = registration;
+        let mut batched = None;
+        let output = match (&i.action, &tx.action_proof) {
+            (Action::Send { to, symbol, amount }, p) => {
+                batched = self.apply_send(
+                    roots,
+                    i,
+                    SendTerms {
+                        to: *to,
+                        symbol,
+                        amount: amount.0,
+                    },
+                    p,
+                    proposing,
+                )?;
+                None
+            }
+            (Action::Faucet { to, amount }, p) => {
+                ensure!(
+                    genesis.faucet == Some(i.sender) && amount.0 <= genesis.faucet_limit.0,
+                    "invalid faucet request"
+                );
+                batched = self.apply_send(
+                    roots,
+                    i,
+                    SendTerms {
+                        to: *to,
+                        symbol: NATIVE,
+                        amount: amount.0,
+                    },
+                    p,
+                    proposing,
+                )?;
+                None
+            }
+            (
+                Action::CreateToken {
+                    name,
+                    symbol,
+                    decimals,
+                    supply,
+                },
+                ActionProof::None,
+            ) => {
+                ensure!(
+                    get_value::<Token>(db, roots.state, token_key(symbol))?.is_none(),
+                    "token symbol already registered"
+                );
+                let id = hash(
+                    "Shera v1 custom token id",
+                    &[&parent.genesis.0, symbol.as_bytes()],
+                );
+                write_token(
+                    db,
+                    &mut roots.state,
+                    &Token {
+                        id,
+                        name: name.clone(),
+                        symbol: symbol.clone(),
+                        decimals: *decimals,
+                        supply: *supply,
+                        issuer: Some(i.sender),
+                    },
+                )?;
+                set_balance(db, &mut roots.state, i.sender, symbol, supply.0)?;
+                Some(id)
+            }
+            (
+                Action::Deploy {
+                    name,
+                    version,
+                    scope,
+                    source,
+                },
+                ActionProof::None,
+            ) => {
+                let id = Template::address(*scope, source);
+                ensure!(
+                    get_value::<Template>(db, roots.registry, id)?.is_none(),
+                    "template already deployed"
+                );
+                let version_key = hash(
+                    "Shera v1 template version",
+                    &[&i.sender.0, name.as_bytes(), &version.to_le_bytes()],
+                );
+                ensure!(
+                    get_value::<Id>(db, roots.registry, version_key)?.is_none(),
+                    "template name and version already exist"
+                );
+                let p = resolve_program(db, parent.registry_root, source)?;
+                let t = synthesis(
+                    source.clone(),
+                    *scope,
+                    name.clone(),
+                    *version,
+                    Some(i.sender),
+                    i.anchor.height,
+                    &p,
+                )?;
+                save_template(db, &mut roots.registry, &t)?;
+                set_value(db, &mut roots.registry, version_key, &id)?;
+                registration_burn = registration * 4 / 5;
+                Some(id)
+            }
+            (
+                Action::Call {
+                    template: id,
+                    slot: s,
+                    public,
+                    outputs,
+                },
+                ActionProof::Circuit { stark },
+            ) => {
+                let t = call_template.as_ref().context("missing call template")?;
+                ensure!(
+                    public.len() == usize::from(t.public),
+                    "incorrect template public inputs"
+                );
+                ensure!(
+                    outputs.len() == usize::from(t.cells),
+                    "incorrect template output count"
+                );
+                let old = read_cells(db, roots.state, t, i.sender, *s)?;
+
+                let env = Environment {
+                    caller: i.sender,
+                    slot: *s,
+                    height: i.anchor.height,
+                };
+                let call = Call {
+                    env,
+                    context: i.action_context()?,
+                    public,
+                    old,
+                };
+                proof::verify_call_in(t.key, call, proof::state_cells(outputs)?, &stark.0)?;
+                let owner = t.owner(i.sender);
+                for (value, cell) in outputs.iter().zip(slot_span(*s, t.cells)?) {
+                    set_value(db, &mut roots.state, slot_key(*id, owner, cell), value)?;
+                }
+                Some(*id)
+            }
+            (Action::SetPolicy { policy }, ActionProof::None) => {
+                if let Some(id) = policy.as_ref().and_then(|p| p.template) {
+                    let t = template(db, parent.registry_root, id)?;
+                    ensure!(
+                        t.public <= 13 && t.cells == 1,
+                        "wallet policy needs at most 13 public inputs and one output cell"
+                    );
+                }
+                a.policy = policy.clone();
+                None
+            }
+            _ => bail!("transaction proof does not match the action"),
+        };
+        sub_balance(
+            db,
+            &mut roots.state,
+            i.sender,
+            NATIVE,
+            base + tip + registration,
+        )?;
+        if tip > 0 {
+            add_balance(db, &mut roots.state, address(producer), NATIVE, tip)?;
+        }
+        let maintenance = registration - registration_burn;
+        if maintenance > 0 {
+            add_balance(
+                db,
+                &mut roots.state,
+                genesis.maintenance,
+                NATIVE,
+                maintenance,
+            )?;
+        }
+        let burned = base + registration_burn;
+        a.nonce = a.nonce.checked_add(1).context("wallet nonce exhausted")?;
+        set_value(db, &mut roots.state, account_key(i.sender), &a)?;
+        let receipt = Receipt {
+            hash: i.id()?,
+            height: i.anchor.height,
+            sender: i.sender,
+            gas_used: gas,
+            fee: Amount(base + tip + registration),
+            burned: Amount(burned),
+            output,
+        };
+        Ok((receipt, batched))
+    }
+    fn apply_send(
+        &self,
+        roots: &mut Roots,
+        i: &Intent,
+        terms: SendTerms<'_>,
+        proof: &ActionProof,
+        proposing: bool,
+    ) -> Result<Option<Transfer>> {
+        let SendTerms { to, symbol, amount } = terms;
+        ensure!(to != i.sender, "cannot transfer to the sender");
+        let db = self.db;
+        token(db, roots.state, symbol)?;
+        let debit_before = balance(db, roots.state, i.sender, symbol)?;
+        let credit_before = balance(db, roots.state, to, symbol)?;
+        let (debit_after, credit_after) = match proof {
+            ActionProof::Transfer(p) => (p.debit_after.0, p.credit_after.0),
+            ActionProof::DeferredTransfer if proposing => (
+                debit_before
+                    .checked_sub(amount)
+                    .context("insufficient transfer balance")?,
+                credit_before
+                    .checked_add(amount)
+                    .context("recipient balance overflow")?,
+            ),
+            ActionProof::BatchTransfer {
+                debit_after,
+                credit_after,
+            } if !proposing => (debit_after.0, credit_after.0),
+            _ => bail!("wrong transfer witness for this stage"),
+        };
+        let t = Transfer {
+            debit_before,
+            amount,
+            debit_after,
+            credit_before,
+            credit_after,
+        };
+        let batch = if let ActionProof::Transfer(p) = proof {
+            proof::verify_transfer(i.action_context()?, t, &p.stark.0)?;
+            None
+        } else {
+            Some(t)
+        };
+        set_balance(db, &mut roots.state, i.sender, symbol, debit_after)?;
+        set_balance(db, &mut roots.state, to, symbol, credit_after)?;
+        Ok(batch)
+    }
+}
+struct SendTerms<'a> {
+    to: Id,
+    symbol: &'a str,
+    amount: u128,
+}
+
+fn record_burns(db: &Connection, roots: &mut Roots, receipts: &[Receipt]) -> Result<()> {
+    let burned = receipts
+        .iter()
+        .try_fold(0u128, |total, r| total.checked_add(r.burned.0))
+        .context("block burn total overflow")?;
+    if burned > 0 {
+        let mut native = token(db, roots.state, NATIVE)?;
+        native.supply.0 = native
+            .supply
+            .0
+            .checked_sub(burned)
+            .context("native supply below fee burn")?;
+        write_token(db, &mut roots.state, &native)?;
+    }
+    Ok(())
+}
+fn validate_transition(
+    db: &Connection,
+    g: &Genesis,
+    parent: &Header,
+    block: &Block,
+) -> Result<Vec<Receipt>> {
+    let mut roots = Roots::from(parent);
+    let ex = Execution::new(db, g, parent, block.header.producer)?;
+    let mut gas = 0;
+    let mut receipts = Vec::new();
+    let mut transfers = Vec::new();
+    for tx in &block.transactions {
+        let (r, batch) = ex.apply(&mut roots, tx, false)?;
+        gas += r.gas_used;
+        ensure!(gas <= BLOCK_GAS_LIMIT, "block gas exhaustion");
+        if let Some(t) = batch {
+            transfers.push(t);
+        }
+        receipts.push(r);
+    }
+    if transfers.is_empty() {
+        ensure!(block.transfer_proof.is_none(), "unexpected batch proof");
+    } else {
+        let batch = block
+            .transfer_proof
+            .as_ref()
+            .context("missing batch transfer proof")?;
+        proof::verify_batch(
+            transfer_batch_context(block.header.parent, block.header.tx_root),
+            &transfers,
+            &batch.0,
+        )?;
+    }
+    record_burns(db, &mut roots, &receipts)?;
+    ensure!(
+        gas == block.header.gas_used
+            && roots.state == block.header.state_root
+            && roots.registry == block.header.registry_root,
+        "computed transition does not match the block header"
+    );
+    Ok(receipts)
+}
+
+struct ProposalTime {
+    now: u64,
+    round: u32,
+}
+fn assemble(
+    db: &Connection,
+    g: &Genesis,
+    parent: &Header,
+    key: &SigningKey,
+    candidates: Vec<SignedTx>,
+    time: ProposalTime,
+    skip_invalid: bool,
+) -> Result<(Block, Vec<Receipt>)> {
+    ensure!(
+        skip_invalid || candidates.len() <= MAX_BLOCK_TXS,
+        "too many transactions"
+    );
+    let mut roots = Roots::from(parent);
+    let ex = Execution::new(db, g, parent, public(key))?;
+    let mut chosen = Vec::new();
+    let mut receipts = Vec::new();
+    let mut transfers = Vec::new();
+    let mut gas = 0;
+    let mut bytes = 0;
+    for mut tx in candidates {
+        let size = serde_json::to_vec(&tx)?.len();
+        if chosen.len() == MAX_BLOCK_TXS {
+            break;
+        }
+        if bytes + size > MAX_BLOCK_BYTES - 2 * proof::MAX_PROOF - 32768 {
+            ensure!(skip_invalid, "block body exceeds byte budget");
+            continue;
+        }
+        let mut post = roots;
+        db.execute_batch("SAVEPOINT candidate")?;
+        let applied = ex.apply(&mut post, &tx, true).and_then(|(receipt, batch)| {
+            ensure!(
+                gas + receipt.gas_used <= BLOCK_GAS_LIMIT,
+                "block gas exhaustion"
+            );
+            ensure!(
+                batch.is_none() || transfers.len() < proof::MAX_BATCH_TRANSFERS,
+                "too many batch transfers"
+            );
+            Ok((receipt, batch))
+        });
+        match applied {
+            Ok((receipt, batch)) => {
+                db.execute_batch("RELEASE candidate")?;
+                roots = post;
+                gas += receipt.gas_used;
+                bytes += size + 160;
+                if let Some(t) = batch {
+                    tx.action_proof = ActionProof::BatchTransfer {
+                        debit_after: Amount(t.debit_after),
+                        credit_after: Amount(t.credit_after),
+                    };
+                    transfers.push(t);
+                }
+                chosen.push(tx);
+                receipts.push(receipt);
+            }
+            Err(e) if skip_invalid && e.downcast_ref::<rusqlite::Error>().is_none() => {
+                db.execute_batch("ROLLBACK TO candidate; RELEASE candidate")?
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    record_burns(db, &mut roots, &receipts)?;
+    let tx_root = tx_root(&chosen)?;
+    let parent_id = parent.id()?;
+    let transfer_proof = if transfers.is_empty() {
+        None
+    } else {
+        let batch = proof::prove_batch(transfer_batch_context(parent_id, tx_root), &transfers)?;
+        Some(ProofBytes(batch))
+    };
+    let header = Header {
+        protocol: VERSION,
+        genesis: parent.genesis,
+        height: parent.anchor()?.height,
+        parent: parent_id,
+        time: time.now,
+        round: time.round,
+        producer: public(key),
+        state_root: roots.state,
+        registry_root: roots.registry,
+        tx_root,
+        transfer_proof_hash: transfer_proof_hash(transfer_proof.as_ref()),
+        tx_count: chosen.len() as u32,
+        gas_used: gas,
+        base_fee: Amount(parent.child_fee()?),
+    };
+    header.verify_child(parent, g)?;
+    let proposal = Some(Approval::new(key, header.proposal_message()?));
+    let block = Block {
+        header,
+        transactions: chosen,
+        transfer_proof,
+        proposal,
+        certificate: Vec::new(),
+        final_round: None,
+    };
+    block.check_body()?;
+    Ok((block, receipts))
+}

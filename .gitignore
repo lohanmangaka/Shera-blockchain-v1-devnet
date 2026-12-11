@@ -1,0 +1,8 @@
+/target/
+/data/
+*.db
+*.db-shm
+*.db-wal
+*.db.keys*
+*.proof
+*.key

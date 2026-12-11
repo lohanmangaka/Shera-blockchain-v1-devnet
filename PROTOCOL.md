@@ -1,0 +1,52 @@
+# Shera devnet protocol
+
+The [February 2025 whitepaper](WHITEPAPER.md) records the original design. This document describes the implementation in this tree.
+
+## Authenticated state and replay
+
+A genesis file commits the chain ID, timestamp, block interval, validator public keys and weights, native allocations, maintenance address and faucet limit. Allocations must sum to 100 million SHERA. A header commits the genesis ID, parent ID, origin round, producer, time, state and template roots, ordered transaction list and any shared transfer proof. Hashes are domain-separated BLAKE3. Transaction intents, headers and other signed structs use their Rust-defined JSON field order and canonical 32-byte hexadecimal IDs. Amounts use canonical unsigned decimal strings. Tests cover the Rust wire implementation.
+
+Signed intents bind the full parent ID, target height, genesis, state root, registry root, account nonce, fee cap, priority fee, gas limit and action. A replay against another chain, block parent or nonce fails authorization. SQLite transactions atomically commit both Merkle roots, the finalized block and receipts. The immutable path-compressed binary trie supports historical inclusion and absence proofs.
+
+Both native and custom balances are checked `u128` integers. Field arithmetic is reserved for circuits. Every transfer proves debit and credit equations using four 32-bit limbs with boolean carry and borrow bits. Final carry and borrow must be zero. A proposer can prove many deferred transfers in one STARK. The verifier derives the transfer table from the signed actions, the prior balances and public outputs, then checks the proof before committing. Fees, nonces and Merkle writes remain explicit consensus checks.
+
+## Gas and wallets
+
+The gas target is 15 million within a 30 million block limit. Base fees adjust toward the target with a minimum of one gwei. Send operations use 21,000 base gas and 5,000 verification gas. Deployment costs 32,000 plus 200 per source byte. Circuit calls add call, verification, storage and expanded-step costs. The base fee burns, and the proposer receives the effective priority fee. Creating a custom token burns one SHERA. Registering a template charges one SHERA with 80 percent burned and the rest credited to the maintenance address. Custom token supply is fixed at registration.
+
+Ed25519 signs authorizations. The address is the domain-separated BLAKE3 digest of the public key. The small multiplicative group in the original Goldilocks signature proposal does not provide a suitable transaction-signature security margin. A registered wallet policy can require multiple keys and a proof of its circuit's spending rule.
+
+## ZK-ISA
+
+There are eight accumulators, named `r0` through `r7` or `acc0` through `acc7`. Instructions are case-insensitive. Lines starting with `#` or `;` are comments. Field inputs are elements strictly below `18446744069414584321`. User operands include `pub0` through `pub19`, `priv0` through `priv7`, registers and decimal constants. Ledger operands include `caller0` through `caller7` as little-endian 32-bit limbs of the authenticated caller address, plus `slot_lo`, `slot_hi`, `height_lo` and `height_hi`.
+
+| Instruction | Semantics |
+| --- | --- |
+| `LOAD d a` | Copy an operand into register d |
+| `ADD d a b`, `SUB d a b`, `MUL d a b` | Field arithmetic with operand a and register b |
+| `FOLD d a b` | Add a × b to d |
+| `ACCUMULATE d a` | Add a to d |
+| `READ d [i]`, `WRITE [i] a` | Read or write state cell i, numbered from 0 to 3. The default cell is 0 |
+| `ASSERT r a` | Require equality between the register and operand |
+| `RANGE_CHECK r bits` | Require an unsigned range of 1 to 63 bits |
+| `JUMP r label` | Forward branch on a boolean register |
+| `POSEIDON` | Apply the width-eight Poseidon2 permutation to all eight accumulators |
+| `TEMPLATE_CALL id` | Inline an existing template with shared registers, inputs and cells |
+| `CHUNK_START`, `CHUNK_END` | Mark and bound a region to 100 expanded steps |
+| `HALT` | End the template source |
+
+A template with multiple cells addresses consecutive slots starting at the caller-provided base slot. Calls are acyclic and expand at compile time. The compiler bounds source size, call depth and expanded steps. One STARK covers the expanded schedule. Prepared circuits reuse the public preprocessing commitment and the proposer-side data across proof jobs in the same process.
+
+Plonky3 supplies transparent FRI, BLAKE3 commitments and witness blinding. The field extension is cubic, with a factor-16 FRI domain expansion and 43 queries. These parameters are devnet parameters. Independent review and comparative device benchmarks are open milestones.
+
+## Consensus and light nodes
+
+Validators rotate by height and round. A proposed value first needs prevotes from more than two thirds of voting power. A validator records its lock before releasing a precommit. A later proposer can bring the highest known valid prevote certificate to re-propose its block. A conflicting block needs a newer prevote quorum to move a lock. Finality requires a precommit quorum for one block and one round. Votes and locks survive restart in SQLite. Run one durable voting database per validator key.
+
+Peers are configured IP addresses. The consensus driver uses synchronized clocks and timed proposer rounds. The network uses HTTP on a trusted devnet network, with signed proposals and certificates at the protocol layer. Multiple validators can verify and replicate the same chain independently. Validator membership and voting weights come from a shared genesis.
+
+Light clients pin genesis, follow the finality chain with header signatures and verify paths against the certified roots. Full observers fetch full blocks and also check their state transitions and proofs.
+
+## Age presentations
+
+An issuer signs a salted Poseidon2 commitment after verifying an enrollment proof and checking the disclosed birth date with its own records. The presentation proves that date is on or before the verifier's cutoff under the signed commitment. Dates use the proleptic Gregorian calendar. At the February 29 cutoff in a year without that day, the comparison uses February 28. A verifier supplies an independent age, as-of date, issuer key and challenge, and checks credential expiry. Commitment reuse makes presentations linkable. Revocation and issuer governance are open protocol work.

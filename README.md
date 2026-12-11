@@ -1,1 +1,38 @@
+# Shera Blockchain
 
+Shera is a Rust devnet for reusable, proof-verified contracts on edge hardware. A developer registers a circuit template once. A prover later executes it with public inputs and a private witness. Validators verify a Goldilocks STARK against the registered key and apply the proved state changes.
+
+## Run Shera
+
+```bash
+cargo install --locked --path .
+shera init
+shera wallet create --name alice
+shera faucet --address alice --amount 100
+shera send --to alice --amount 12.125
+shera wallet balance --wallet alice
+shera query status
+```
+
+A standalone instance finalizes blocks in its SQLite database. To try multiple validators, see the [CLI guide](CLI_GUIDE.md) or run the process-level smoke test after a release build.
+
+```bash
+cargo test --release --locked
+cargo build --release --locked
+python3 scripts/devnet_smoke.py target/release/shera
+shera bench --samples 7
+```
+
+## How it works
+
+- **Circuit registry.** Shera assembly compiles into a deterministic instruction schedule over Goldilocks. Each immutable, versioned template records its source, input layout and verification commitment in a Merkle trie. Template calls can compose registered code and update up to four adjacent state cells atomically.
+- **STARKs.** Plonky3 provides hiding FRI commitments over Goldilocks. Full validators verify template proofs using the authenticated key and public statement. They check transaction signatures, nonces, gas and state changes separately. A block can share one STARK across many public-balance transfers.
+- **Ledger.** SQLite WAL stores blocks, receipts and immutable, path-compressed Merkle tries. SHERA begins with 100 million coins and 18 decimal places. Checked integer balances support custom assets. Base fees burn SHERA, proposers receive tips and template registrations fund the maintenance account.
+- **Finality.** A configured, weighted validator set runs two voting phases. A precommit certificate requires more than two thirds of voting power. Validators persist votes and locks and can retry with a different proposer in a later round. Light clients follow signed headers and verify state and registry proofs from peers.
+- **Wallets and credentials.** Ed25519 keys authorize default wallets. A wallet can adopt a threshold key policy and a circuit-based spending rule. A holder can prove an issuer-attested age threshold while keeping the birth date and salt out of the presentation.
+
+## Development scope
+
+The executable targets a configured devnet. The remaining milestones from the [original whitepaper](WHITEPAPER.md) include recursive aggregation of arbitrary contract proofs, permissionless validator enrollment, and comparable throughput measurements on Raspberry Pi and phone deployments. The original performance figures are design targets. The benchmark command reports measured proof sizes and timings on the machine that runs it.
+
+See the [protocol notes](PROTOCOL.md) for the concrete wire, proof, consensus and fee rules. Shera is distributed under the [MIT license](LICENSE).

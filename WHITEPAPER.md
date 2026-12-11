@@ -1,6 +1,8 @@
 # Shera Blockchain: A Revolution in Zero-Knowledge Proof Systems
 ## Whitepaper v1.0 - February 2025
 
+> This is the original February 2025 design proposal. Its production status and performance figures describe the original targets. See the [current protocol](PROTOCOL.md) and [CLI guide](CLI_GUIDE.md) for the running devnet.
+
 **Abstract:** Shera (שרה, Hebrew for "truth") introduces a paradigm shift in blockchain architecture through the Circuit Registry Template (CRT) system and Zero-Knowledge Instruction Set Architecture (ZK-ISA). By replacing runtime execution with pre-verified circuit templates and leveraging STARK-based proofs over the Goldilocks field, Shera achieves 33x faster validation, constant-time verification, and edge-device compatibility while maintaining production-grade 128-bit cryptographic security. This whitepaper presents the technical innovations, performance characteristics, and real-world applications that make Shera not merely a blockchain for the future, but a production-ready system for today.
 
 ---

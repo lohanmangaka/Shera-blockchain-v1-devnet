@@ -18,6 +18,9 @@ jobs:
       - run: cargo test --release --locked
       - run: cargo build --release --locked
       - run: cargo build --release --locked --no-default-features --features light --bin shera-light
+      - name: Profile ARM64 node and light client
+        if: matrix.runner == 'ubuntu-24.04-arm'
+        run: python3 scripts/edge_profile.py target/release/shera target/release/shera-light
       - run: python3 scripts/devnet_smoke.py target/release/shera target/release/shera-light
   recursion:
     runs-on: ubuntu-latest

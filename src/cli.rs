@@ -374,6 +374,11 @@ enum LightCommand {
         #[arg(long)]
         checkpoint: PathBuf,
     },
+    /// Export a checkpoint from this full node's finalized chain.
+    Checkpoint {
+        #[arg(long)]
+        checkpoint: PathBuf,
+    },
     Sync {
         #[arg(long)]
         peer: String,
@@ -920,7 +925,7 @@ pub fn run() -> Result<()> {
         },
         Command::Devnet(args) => devnet(args),
         Command::Stake { command } => stake_command(&app, command),
-        Command::Light { command } => light(command),
+        Command::Light { command } => light(&app, command),
         Command::Proof { command } => detached(&app, command),
         Command::Identity { command } => identity_command(&app, command),
         Command::Bench {
@@ -1192,7 +1197,7 @@ fn devnet(args: DevnetArgs) -> Result<()> {
         "validators":nodes.iter().map(|(root,_,bind)|serde_json::json!({"config":root.join("config.toml"),"listen":bind})).collect::<Vec<_>>()}),
     )
 }
-fn light(command: LightCommand) -> Result<()> {
+fn light(app: &App, command: LightCommand) -> Result<()> {
     let client = network::agent();
     match command {
         LightCommand::Init {
@@ -1202,6 +1207,15 @@ fn light(command: LightCommand) -> Result<()> {
             let light = LightClient::new(read_json(&genesis, GENESIS_LIMIT)?)?;
             write_json(&checkpoint, &light)?;
             print_json(&light.header)
+        }
+        LightCommand::Checkpoint { checkpoint } => {
+            let light = app.ledger()?.light_checkpoint()?;
+            write_json(&checkpoint, &light)?;
+            print_json(&serde_json::json!({
+                "height": light.header.height,
+                "checkpoint_hash": light.header.id()?,
+                "genesis_hash": light.genesis_hash
+            }))
         }
         LightCommand::Sync { peer, checkpoint } => {
             let mut light: LightClient = read_json(&checkpoint, GENESIS_LIMIT)?;

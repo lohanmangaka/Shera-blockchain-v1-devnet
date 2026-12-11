@@ -26,6 +26,9 @@ struct Cli {
     /// Independently obtained genesis header hash.
     #[arg(long)]
     genesis_hash: Option<Id>,
+    /// Independently obtained hash of the header in this checkpoint.
+    #[arg(long)]
+    checkpoint_hash: Option<Id>,
     #[command(subcommand)]
     command: Command,
 }
@@ -64,6 +67,12 @@ fn main() -> Result<()> {
         ensure!(
             light.genesis_hash == expected,
             "checkpoint has another genesis hash"
+        );
+    }
+    if let Some(expected) = cli.checkpoint_hash {
+        ensure!(
+            light.header.id()? == expected,
+            "checkpoint contains another header"
         );
     }
     match cli.command {

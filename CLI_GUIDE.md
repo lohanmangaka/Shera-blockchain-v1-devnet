@@ -126,6 +126,8 @@ shera light balance --peer 127.0.0.1:30304 --checkpoint light.json "$alice"
 
 The observer verifies full blocks, including STARKs. The light client trusts its local genesis and verifies quorum certificates and Merkle paths from peers. The checkpoint file records its latest verified header. The separate `shera-light` executable accepts the same checkpoint and verifies the same signatures and paths with no ledger database or prover.
 
+For a staked chain older than its withdrawal delay, export a recent checkpoint from a trusted full node with `shera light checkpoint --checkpoint recent.json`. Send its printed `checkpoint_hash` through a trusted channel. Verify the file with `shera-light --checkpoint recent.json --checkpoint-hash "$CHECKPOINT_HASH" status`, then sync the checkpoint from peers.
+
 ```bash
 cargo build --release --locked --no-default-features --features light --bin shera-light
 target/release/shera-light --checkpoint light.json sync --peer 127.0.0.1:30304

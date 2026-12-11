@@ -17,16 +17,8 @@ pub struct LightClient {
 impl LightClient {
     #[cfg(feature = "node")]
     pub fn new(genesis: Genesis) -> Result<Self> {
-        let db =
-            crate::ledger::Ledger::initialize(std::path::Path::new(":memory:"), genesis.clone())?;
-        let header = db.head()?;
-        let committee = genesis.committee();
-        Ok(Self {
-            genesis,
-            genesis_hash: header.id()?,
-            header,
-            committee,
-        })
+        crate::ledger::Ledger::initialize(std::path::Path::new(":memory:"), genesis)?
+            .light_checkpoint()
     }
     pub fn update(&mut self, client: &Agent, peer: &str) -> Result<()> {
         self.update_bounded(client, peer, 512)

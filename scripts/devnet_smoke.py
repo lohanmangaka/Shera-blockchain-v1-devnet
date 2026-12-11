@@ -184,6 +184,18 @@ def stake_smoke(binary, directory, light_binary=None):
         assert head["height"] >= 3
         light_state = json.loads(checkpoint.read_text())
         assert any(v["key"] == candidate for v in light_state["committee"]["members"])
+        if light_binary is not None:
+            fresh = directory / "fresh-checkpoint.json"
+            saved = json.loads(client("light", "checkpoint", "--checkpoint", fresh))
+            pinned = [light_binary, "--checkpoint", fresh, "--checkpoint-hash"]
+            status = subprocess.check_output(
+                [*pinned, saved["checkpoint_hash"], "status"], cwd=directory, env=env, text=True, timeout=45,
+            )
+            assert json.loads(status)["height"] == saved["height"] >= 3
+            wrong = subprocess.run(
+                [*pinned, "00" * 32, "status"], cwd=directory, env=env, capture_output=True, timeout=45,
+            )
+            assert wrong.returncode != 0 and b"checkpoint contains another header" in wrong.stderr
         print("A new ML-DSA validator bonded funds, joined at the certified epoch and voted over HTTP.")
     except Exception:
         for path in directory.glob("stake-*.log"):

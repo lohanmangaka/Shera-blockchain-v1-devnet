@@ -491,6 +491,19 @@ impl Ledger {
     pub fn head(&self) -> Result<Header> {
         metadata(&self.db, "head")
     }
+    pub fn light_checkpoint(&self) -> Result<crate::light::LightClient> {
+        let snapshot = self.db.unchecked_transaction()?;
+        let initial: Block = load_row(&snapshot, "SELECT bytes FROM blocks WHERE height=?", 0)?
+            .context("missing genesis block")?;
+        let checkpoint = crate::light::LightClient {
+            genesis: self.genesis.clone(),
+            genesis_hash: initial.header.id()?,
+            header: metadata(&snapshot, "head")?,
+            committee: metadata(&snapshot, "committee")?,
+        };
+        checkpoint.check_checkpoint()?;
+        Ok(checkpoint)
+    }
     pub fn committee(&self) -> Result<ValidatorSet> {
         metadata(&self.db, "committee")
     }

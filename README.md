@@ -1,6 +1,6 @@
 # Shera Blockchain
 
-Shera is a Rust devnet for reusable, proof-verified contracts on edge hardware. A developer registers a circuit template once. A prover later executes it with public inputs and a private witness. Validators verify a Goldilocks STARK against the registered key and apply the proved state changes.
+Shera is a Rust devnet for reusable contracts on edge hardware. Developers register a circuit template once. Callers can prove a state change with a Goldilocks STARK, including calls with private inputs. Protocol 3 also lets validators execute small public templates directly and settle token swaps in shared pools. Each transaction carries its own ML-DSA authorization.
 
 ## Run Shera
 
@@ -29,9 +29,13 @@ The ARM64 job in [Shera checks](https://github.com/lohanmangaka/Shera-blockchain
 
 To measure a single validator and compare full block replay with light sync, run `python3 scripts/edge_profile.py target/release/shera target/release/shera-light` on Linux with GNU `time` installed.
 
+For a reproducible phone workload, see the [50-block DeFi measurements](EDGE_RESULTS.md). The benchmark separates public template computations from swaps that debit and credit token balances. It reports wallet preparation time, admission, finality, memory and storage.
+
 ## How it works
 
 - **Circuit registry.** Shera assembly compiles into a deterministic instruction schedule over Goldilocks. Each immutable, versioned template records its source, input layout and verification commitment in a Merkle trie. Template calls can compose registered code and update up to four adjacent state cells atomically.
+- **Public execution.** An ordered batch can update the same cells repeatedly. The wallet signs each result and validators check it against the preceding transaction's state. Private inputs and proof-based wallet policies retain their proof requirements.
+- **Token pools.** A single liquidity provider can deposit two assets into a constant product pool. Traders sign an input amount and a minimum output. Validators compute each fill in block order and update both wallet balances and the pool atomically.
 - **STARKs.** Plonky3 provides hiding FRI commitments over Goldilocks. Full validators verify template proofs using the authenticated key and public statement. They check transaction signatures, nonces, gas and state changes separately. A block can share one STARK across many public-balance transfers.
 - **Ledger.** SQLite WAL stores blocks, receipts and immutable, path-compressed Merkle tries. SHERA begins with 100 million coins and 18 decimal places. Checked integer balances support custom assets. Base fees burn SHERA, proposers receive tips and template registrations fund the maintenance account.
 - **Finality.** A weighted validator set runs two voting phases. In a staked devnet, any funded wallet can bond a validator key and enter the next epoch election. A precommit certificate requires more than two thirds of voting power. Validators persist votes and locks and can retry with a different proposer in a later round. Light clients follow signed headers and verify state and registry proofs from peers.
@@ -45,7 +49,9 @@ Create a local checkpoint with the full CLI and use the separate header and Merk
 cargo build --release --locked --no-default-features --features light --bin shera-light
 ```
 
-Protocol 2 uses fresh ML-DSA keys and a new genesis. The previous devnet remains readable using the protocol 1 commit `e3e53fc`. Use a new database and wallet directory for protocol 2.
+New networks use protocol 3. Use a fresh genesis and database for the new actions. Protocol 2 networks keep their original rules and 8 MiB cap. The experimental 16 MiB protocol 2 benchmark used a separate disposable network. Protocol 1 remains readable with commit `e3e53fc`.
+
+On a fresh node, `shera init --retain-blocks 128` keeps the latest 128 finalized bodies and receipts, plus genesis, all certified headers and historical Merkle nodes. Keep an archive peer available for nodes that need older blocks. This option limits the largest history tables. The whole database can still grow.
 
 ## Development scope
 

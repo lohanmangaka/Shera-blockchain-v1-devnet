@@ -4,6 +4,8 @@ The [February 2025 whitepaper](WHITEPAPER.md) records the original design. This 
 
 ## Authenticated state and replay
 
+Genesis selects the protocol. New devnets use version 3. Every child must carry its parent's version and match genesis. Version 2 keeps the 8 MiB main-branch body limit. Version 3 allows a certified block of up to 16 MiB including JSON overhead. Both versions cap blocks at 1,024 transactions and 30 million gas. Proposers reserve space for certificates and a possible transfer proof. The 16 MiB protocol 2 capacity experiment at `c8c9ce2` used a disposable fork. Its oversized blocks cannot sync to a standard protocol 2 node.
+
 A genesis file commits the chain ID, timestamp, block interval in milliseconds, validator public keys and weights, native allocations, maintenance address and faucet limit. Allocations must sum to 100 million SHERA. A header commits the genesis ID, parent ID, origin round, producer, time, state and template roots, ordered transaction list and any shared transfer proof. Hashes are domain-separated BLAKE3. Transaction intents, headers and other signed structs use their Rust-defined JSON field order and canonical 32-byte hexadecimal IDs. Amounts use canonical unsigned decimal strings. Tests cover the Rust wire implementation.
 
 Signed intents bind the full parent ID, target height, genesis, state root, registry root, account nonce, fee cap, priority fee, gas limit and action. A replay against another chain, block parent or nonce fails authorization. SQLite transactions atomically commit both Merkle roots, the finalized block and receipts. The immutable path-compressed binary trie supports historical inclusion and absence proofs. Nodes updated within a block are staged in memory. SQLite writes only the nodes reachable from the two final roots, while preexisting nodes remain available for historical proofs.
@@ -14,7 +16,7 @@ Both native and custom balances are checked `u128` integers. Field arithmetic is
 
 The gas target is 15 million within a 30 million block limit. Base fees adjust toward the target with a minimum of one gwei. Send operations use 21,000 base gas and 5,000 verification gas. Deployment costs 32,000 plus 200 per source byte. Circuit calls add call, verification, storage and expanded-step costs. The base fee burns, and the proposer receives the effective priority fee. Creating a custom token burns one SHERA. Registering a template charges one SHERA with 80 percent burned and the rest credited to the maintenance address. Custom token supply is fixed at registration.
 
-Protocol 2 uses [ML-DSA-44](https://csrc.nist.gov/pubs/fips/204/final) for transactions, proposals, votes and credentials. Wallet addresses and key fingerprints remain 32-byte domain-separated digests. Verifying keys and signatures use the standard 1,312-byte and 2,420-byte encodings, represented as unpadded base64 on the JSON wire. A wallet carries its public key on first use. Later blocks can resolve the key from the authenticated state anchored by the transaction. Validator approvals reference keys in the trusted set. A wallet policy can require multiple keys and a proof of its spending rule.
+Protocols 2 and 3 use [ML-DSA-44](https://csrc.nist.gov/pubs/fips/204/final) for transactions, proposals, votes and credentials. Wallet addresses and key fingerprints remain 32-byte domain-separated digests. Verifying keys and signatures use the standard 1,312-byte and 2,420-byte encodings, represented as unpadded base64 on the JSON wire. A wallet carries its public key on first use. Later blocks can resolve the key from the authenticated state anchored by the transaction. Validator approvals reference keys in the trusted set. A wallet policy can require multiple keys and a proof of its spending rule.
 
 These are post-quantum signatures. End-to-end quantum security also depends on the hash commitments and the proof system, including their assumptions about quantum adversaries. The protocol keeps 256-bit BLAKE3 identifiers, and the devnet parameters carry no quantified end-to-end quantum security claim.
 
@@ -41,6 +43,20 @@ A template with multiple cells addresses consecutive slots starting at the calle
 
 Plonky3 supplies transparent FRI, BLAKE3 commitments and witness blinding. The field extension is cubic, with a factor-16 FRI domain expansion and 43 queries. These parameters are devnet parameters. Independent review and comparative device benchmarks are open milestones.
 
+### Public template execution in protocol 3
+
+The signed `public_execution` witness selects deterministic execution of a registered call. The expanded program must declare zero private inputs. Each validator resolves the program against the parent registry and checks the input count, state width and expanded step count. It reads the current cells in transaction order, evaluates the same VM used by the prover and checks every signed output before writing. A mismatch invalidates the transaction. Validators cache one expanded template per execution and run only actual program steps outside proof generation. Gas charges are the same for proved and directly executed calls.
+
+The registry reuses a program and its verification key. Every fresh STARK still binds its inputs, prior cells and transaction context. Public execution removes the proof generation and transmission cost at the expense of validator execution. Wallet policy proofs are independent of the call witness. Template calls move only circuit cells. Token custody uses separate checked integer operations.
+
+### Single-provider pools in protocol 3
+
+`open_pool` debits two positive amounts of distinct registered assets from the provider. The opening intent ID identifies a unique pool. The state trie stores its provider, symbols and reserves. `close_pool` returns both current reserves to that provider and permanently zeros the pool. There are no transferable liquidity shares. Opening and closing each cost 90,000 gas.
+
+`swap` authorizes an exact input into a named pool and a positive minimum output. For input amount `d`, input reserve `x` and output reserve `y`, the output is `floor(997 × d × y / (1000 × x + 997 × d))`. Intermediates use wide integers. A trade fails on a closed pool, insufficient funds, an unknown input symbol, zero output, unmet minimum, depleted reserve or overflow. The full input enters the pool, retaining the 0.3% fee. The trader receives the actual output recorded in `swap_output`. Native input must leave enough SHERA for the fee cap. A swap costs 60,000 gas before any wallet policy proof. The 500-swap ceiling follows from the block gas limit.
+
+Wallet policy operation codes 9, 10 and 11 identify opening, swapping and closing. The policy amount is the native deposit on open, input units on swap and zero on close. The intent digest commits to every asset and minimum. Users should review policies before using new operation codes. Block ordering can affect execution price. This devnet does not protect against transaction reordering.
+
 ### Recursive contract proofs
 
 The optional recursion prover uses the same execution AIR and circuit preprocessing with a recursion-compatible Goldilocks configuration. Each leaf uses a quadratic extension, Poseidon2 commitments with independent input and FRI salts, fresh OS randomness, factor-16 expansion and 43 queries. A recursive STARK checks two child proofs. Its verifier binds the child preprocessing commitments and the ordered call statements. Further layers can combine two previous aggregates, with a bound of 16 calls. The outer trace uses the hiding leaf proofs as its witnesses.
@@ -59,11 +75,17 @@ The proposer sends the full proposal for the prevote. Peers cache the verified p
 
 The batch submission endpoint checks every signed envelope against a single finalized parent and admits the batch with one durable SQLite commit. Proposers also merge peer queues in batches. Single-validator staked devnets finalize empty blocks so epoch elections proceed when traffic is idle.
 
+Admission is atomic. Inclusion is per transaction. Invalid or over-budget candidates can be skipped. Every envelope in the old pending queue expires on finalization. A client must re-quote and sign again at the new parent for any missing receipts.
+
 Validators also retain the verified state changes and receipts for one proposal in memory. Finalization checks the certificate and the full body commitments before writing those changes atomically. A validator that missed the vote or restarted computes the transition from the finalized parent. Proposal execution stages stake and registry indexes with the authenticated nodes, so rejected proposals and skipped transactions leave the indexes intact.
+
+The proposing validator can reuse its own executed transition when the committed header and body match. Proposals containing deferred transfers receive a separate verification pass because assembly replaces the deferred witnesses and generates a new batch proof.
 
 Light clients pin genesis, follow the finality chain with header signatures and verify paths against the certified roots. Full observers fetch full blocks and also check their state transitions and proofs.
 
-Light sync requests up to four certified headers per round trip and verifies each in order, including any committee handoff. Nodes decode just the certificate fields from their stored blocks for these requests. Earlier protocol-2 peers remain compatible through individual header requests.
+Light sync requests up to four certified headers per round trip and verifies each in order, including any committee handoff. Archive nodes decode the certificate fields from stored blocks. Earlier protocol 2 peers remain compatible through individual header requests.
+
+At height zero an operator can configure a local body window. This stores compact certificates separately and expires one old block body and its indexed receipts in the same transaction as each new commit once the window fills. Genesis, votes, certified headers and Merkle nodes remain available. Old transaction lookups require an archive. Light sync and historical Merkle proofs remain available from the node. SQLite can reuse freed pages. Header and state history continue to grow.
 
 ## Age presentations
 

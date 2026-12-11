@@ -15,6 +15,8 @@ shera query status
 
 A recipient can be a local wallet name or a 32-byte hex address. The wallet directory defaults to the database filename plus `.keys`. `shera wallet public-key` prints the ML-DSA-44 verification key. `shera wallet key-id` prints its 32-byte fingerprint for policies and issuer trust, and `shera wallet address` prints the account address. Use `shera wallet export --name alice --out alice.key` and `shera wallet import --name alice --file alice.key` when moving keys. On Unix the CLI creates secret files with mode `0600`.
 
+For a smaller local history, pass `--retain-blocks 128` to `shera init` or `shera devnet` at genesis. The node still verifies every block. It retains the latest 128 bodies and receipts along with genesis, header certificates and historical Merkle nodes. Old bodies and receipts expire automatically. Keep at least one archival peer for full synchronization from earlier heights. Omitting the flag creates an archive.
+
 ```bash
 shera token create --name "Alice Token" --symbol ALC --decimals 6 --supply 1000 --from alice
 shera send --from alice --to default --amount 2.125 --token ALC
@@ -39,6 +41,41 @@ shera template info "$template"
 The final cell value is 12. Cells are scoped to the caller's account by default. A template registered with `--scope shared` can update shared cells and use the authenticated `caller0` through `caller7` inputs in its access rules. Pick a new `--version` and register new source to deploy a new template version.
 
 Use `--witness-file` with a JSON array of Goldilocks field values for private input. The file is read locally. It stays outside the transaction envelope. Distinct block parents and wallet nonces bind proofs to the context in which they were authorized.
+
+### Ordered public calls
+
+On a protocol 3 node, a public-only program can run directly on each validator. The following command signs two additional increments against the same slot. The wallet computes both results in order against its local database and signs a separate transaction for each.
+
+```bash
+printf '%s\n' '[{"public":[5]},{"public":[7]}]' > increments.json
+shera public-batch "$template" increments.json --from default --out signed-calls.json
+```
+
+On a live network, replace `--out signed-calls.json` with `--peer 127.0.0.1:30303` to submit immediately. Use the network's config and current local ledger. Each item accepts a `slot` and a zero-based `signer` index into the repeated `--from` arguments. Both default to zero. Batch signing uses one key per transaction and zero tip. Regular `shera call` retains the proof path and supports private witnesses.
+
+### Trade devnet tokens
+
+These standalone commands create a single-provider pool, trade against it and return the remaining liquidity to the provider. Use a fresh protocol 3 devnet with an initialized default wallet. The commands use whole units. JSON quotes and receipts use the smallest unit of each token.
+
+```bash
+shera faucet --amount 100
+shera token create --name Alpha --symbol DEXA --decimals 0 --supply 100000
+shera token create --name Beta --symbol DEXB --decimals 0 --supply 100000
+pool=$(shera pool open DEXA 30000 DEXB 40000 | jq -r .output)
+shera pool quote "$pool" DEXA 100
+shera pool swap "$pool" DEXA 100 --min-out 132
+shera pool info "$pool"
+shera pool close "$pool"
+```
+
+With the initial reserves above, 100 DEXA buys 132 DEXB. A swap below the signed minimum fails. The provider can close the pool at any time. To submit orders to a live node, use the open pool ID and a funded trader wallet with the input token.
+
+```bash
+printf '%s\n' '[{"signer":0,"input":{"symbol":"DEXA","amount":"100"},"min_out":"132"}]' > orders.json
+shera pool batch "$pool" orders.json --from trader --peer 127.0.0.1:30303
+```
+
+Batch files use decimal strings in the smallest token units. The wallet simulates each order before signing. The actual output depends on earlier trades in the block. Check each transaction's receipt for `swap_output`. The [phone benchmark](EDGE_RESULTS.md) exercises both transaction types from a fresh network.
 
 ### Standalone proof
 
@@ -98,7 +135,7 @@ shera --config localnet/config.toml wallet balance --wallet alice
 
 Use `--out signed.json` to prepare an envelope for later submission with `shera submit signed.json --peer 127.0.0.1:30304`. Transactions expire when their parent is finalized into a different tip. Build a fresh envelope against the new tip if the transaction misses its block.
 
-Clients that already have signed envelopes can post a JSON array to `/v1/submit-batch`. The node checks the entire batch against one finalized parent and admits it in a single SQLite transaction. The reply contains the transaction IDs in submission order. An invalid envelope rolls back the batch.
+Clients that already have signed envelopes can post a JSON array to `/v1/submit-batch`. The node checks the entire batch against one finalized parent and admits it in a single SQLite transaction. The reply contains the transaction IDs in submission order. An invalid envelope rolls back admission. Individual transactions can still miss the block during execution or when the gas or byte budget runs out. Once the tip advances, excluded envelopes expire and require fresh signatures.
 
 ### Enroll a validator
 

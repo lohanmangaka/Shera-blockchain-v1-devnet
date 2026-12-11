@@ -1434,10 +1434,14 @@ fn retain_history(db: &Connection, block: &Block, receipts: &[Receipt], window: 
             [expired],
             |r| r.get(0),
         )?;
-        ensure!(old.len().is_multiple_of(32), "malformed receipt index");
+        let (ids, remainder) = old.as_chunks::<32>();
+        ensure!(remainder.is_empty(), "malformed receipt index");
         let mut remove = db.prepare_cached("DELETE FROM receipts WHERE id=?")?;
-        for id in old.chunks_exact(32) {
-            ensure!(remove.execute([id])? == 1, "missing historical receipt");
+        for id in ids {
+            ensure!(
+                remove.execute([Id(*id)])? == 1,
+                "missing historical receipt"
+            );
         }
         db.execute(
             "UPDATE certificates SET receipt_ids=NULL WHERE height=?",

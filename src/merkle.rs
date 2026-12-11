@@ -1,4 +1,10 @@
 //! Immutable, path-compressed binary Merkle trie backed by SQLite.
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet, hash_map::Entry},
+    rc::Rc,
+};
+
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -82,69 +88,169 @@ fn get(db: &Connection, id: Id) -> Result<Node> {
         })
     })?)
 }
-fn store_leaf(db: &Connection, key: Id, value: &[u8]) -> Result<Id> {
-    let id = leaf(key, value);
-    db.execute(
-        "INSERT OR IGNORE INTO trie(id,representative,value) VALUES(?,?,?)",
-        params![id, key, value],
-    )?;
-    Ok(id)
+/// Block-local view. Only nodes reachable from the final roots need SQLite writes.
+pub(crate) struct Trie<'a> {
+    pub db: &'a Connection,
+    cache: RefCell<NodeCache>,
 }
-fn store_branch(db: &Connection, depth: u8, left: Id, right: Id, first: Id) -> Result<(Id, Id)> {
-    let id = branch(depth, left, right);
-    db.execute(
-        "INSERT OR IGNORE INTO trie(id,representative,depth,left_id,right_id) VALUES(?,?,?,?,?)",
-        params![id, first, depth, left, right],
-    )?;
-    Ok((id, first))
+#[derive(Default)]
+struct NodeCache {
+    nodes: HashMap<Id, CachedNode>,
+    new_ids: Vec<Id>,
 }
-fn put(db: &Connection, root: Id, key: Id, value: &[u8]) -> Result<(Id, Id)> {
-    if root == EMPTY {
-        return Ok((store_leaf(db, key, value)?, key));
-    }
-    let node = get(db, root)?;
-    let first = node.first();
-    let diff = first_difference(first, key);
-    if diff == 256 && node.depth() == 256 {
-        return Ok((store_leaf(db, key, value)?, key));
-    }
-    if diff < node.depth() {
-        let depth = diff as u8;
-        let leaf = store_leaf(db, key, value)?;
-        return if bit(key, depth) {
-            store_branch(db, depth, root, leaf, first)
-        } else {
-            store_branch(db, depth, leaf, root, key)
-        };
-    }
-    let Node::Branch {
-        depth, left, right, ..
-    } = node
-    else {
-        unreachable!("leaf handled above")
-    };
-    if bit(key, depth) {
-        let (right, _) = put(db, right, key, value)?;
-        store_branch(db, depth, left, right, first)
-    } else {
-        let (left, first) = put(db, left, key, value)?;
-        store_branch(db, depth, left, right, first)
-    }
+struct CachedNode {
+    node: Rc<Node>,
+    persisted: bool,
 }
-pub(crate) fn insert(db: &Connection, root: &mut Id, key: Id, value: &[u8]) -> Result<()> {
-    *root = put(db, *root, key, value)?.0;
-    Ok(())
-}
-pub(crate) fn lookup(db: &Connection, mut root: Id, key: Id) -> Result<Option<Vec<u8>>> {
-    while root != EMPTY {
-        match get(db, root)? {
-            Node::Leaf { key: found, value } => return Ok((found == key).then_some(value)),
-            Node::Branch {
-                depth, left, right, ..
-            } => root = if bit(key, depth) { right } else { left },
+impl<'a> Trie<'a> {
+    pub fn new(db: &'a Connection) -> Self {
+        Self {
+            db,
+            cache: RefCell::default(),
         }
     }
-    Ok(None)
+    fn node(&self, id: Id) -> Result<Rc<Node>> {
+        if let Some(cached) = self.cache.borrow().nodes.get(&id) {
+            return Ok(cached.node.clone());
+        }
+        let node = Rc::new(get(self.db, id)?);
+        self.cache.borrow_mut().nodes.insert(
+            id,
+            CachedNode {
+                node: node.clone(),
+                persisted: true,
+            },
+        );
+        Ok(node)
+    }
+    fn intern(&self, id: Id, node: Node) -> Id {
+        let mut cache = self.cache.borrow_mut();
+        if let Entry::Vacant(slot) = cache.nodes.entry(id) {
+            slot.insert(CachedNode {
+                node: Rc::new(node),
+                persisted: false,
+            });
+            cache.new_ids.push(id);
+        }
+        id
+    }
+    pub fn checkpoint(&self) -> usize {
+        self.cache.borrow().new_ids.len()
+    }
+    pub fn rollback(&self, to: usize) {
+        let mut cache = self.cache.borrow_mut();
+        let tail = cache.new_ids.split_off(to);
+        for id in tail {
+            cache.nodes.remove(&id);
+        }
+    }
+    fn make_leaf(&self, key: Id, value: &[u8]) -> Id {
+        self.intern(
+            leaf(key, value),
+            Node::Leaf {
+                key,
+                value: value.to_vec(),
+            },
+        )
+    }
+    fn make_branch(&self, depth: u8, left: Id, right: Id, first: Id) -> (Id, Id) {
+        let id = self.intern(
+            branch(depth, left, right),
+            Node::Branch {
+                first,
+                depth,
+                left,
+                right,
+            },
+        );
+        (id, first)
+    }
+    fn put(&self, root: Id, key: Id, value: &[u8]) -> Result<(Id, Id)> {
+        if root == EMPTY {
+            return Ok((self.make_leaf(key, value), key));
+        }
+        let node = self.node(root)?;
+        let first = node.first();
+        let diff = first_difference(first, key);
+        if diff == 256 && node.depth() == 256 {
+            return Ok((self.make_leaf(key, value), key));
+        }
+        if diff < node.depth() {
+            let depth = diff as u8;
+            let leaf = self.make_leaf(key, value);
+            return Ok(if bit(key, depth) {
+                self.make_branch(depth, root, leaf, first)
+            } else {
+                self.make_branch(depth, leaf, root, key)
+            });
+        }
+        let Node::Branch {
+            depth, left, right, ..
+        } = *node
+        else {
+            unreachable!("leaf handled above")
+        };
+        Ok(if bit(key, depth) {
+            let (right, _) = self.put(right, key, value)?;
+            self.make_branch(depth, left, right, first)
+        } else {
+            let (left, first) = self.put(left, key, value)?;
+            self.make_branch(depth, left, right, first)
+        })
+    }
+    pub fn insert(&self, root: &mut Id, key: Id, value: &[u8]) -> Result<()> {
+        *root = self.put(*root, key, value)?.0;
+        Ok(())
+    }
+    pub fn lookup(&self, mut root: Id, key: Id) -> Result<Option<Vec<u8>>> {
+        while root != EMPTY {
+            match &*self.node(root)? {
+                Node::Leaf { key: found, value } => {
+                    return Ok((*found == key).then(|| value.clone()));
+                }
+                Node::Branch {
+                    depth, left, right, ..
+                } => root = if bit(key, *depth) { *right } else { *left },
+            }
+        }
+        Ok(None)
+    }
+    pub fn flush(&self, roots: [Id; 2]) -> Result<()> {
+        let cache = self.cache.borrow();
+        let mut pending = Vec::from(roots);
+        let mut visited = HashSet::new();
+        let mut leaf = self
+            .db
+            .prepare_cached("INSERT OR IGNORE INTO trie(id,representative,value) VALUES(?,?,?)")?;
+        let mut branch = self.db.prepare_cached(
+            "
+            INSERT OR IGNORE INTO trie(id,representative,depth,left_id,right_id) VALUES(?,?,?,?,?)
+        ",
+        )?;
+        while let Some(id) = pending.pop() {
+            // An absent node is an unchanged child of a disk-backed branch.
+            if let Some(cached) = cache.nodes.get(&id)
+                && !cached.persisted
+                && visited.insert(id)
+            {
+                match &*cached.node {
+                    Node::Leaf { key, value } => {
+                        leaf.execute(params![id, key, value])?;
+                    }
+                    Node::Branch {
+                        first,
+                        depth,
+                        left,
+                        right,
+                    } => {
+                        branch.execute(params![id, first, depth, left, right])?;
+                        pending.extend([*left, *right]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,7 +338,49 @@ pub(crate) fn record<T: serde::Serialize>(
     value: &T,
 ) -> Result<()> {
     let bytes = serde_json::to_vec(value)?;
-    db.execute("INSERT INTO listing(kind,id,bytes) VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET bytes=excluded.bytes",
-        params![kind,id,bytes])?;
+    db.prepare_cached(
+        "INSERT INTO listing(kind,id,bytes) VALUES(?,?,?)
+        ON CONFLICT(kind,id) DO UPDATE SET bytes=excluded.bytes",
+    )?
+    .execute(params![kind, id, bytes])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flushing_keeps_certified_roots_and_discards_uncommitted_paths() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let tree = Trie::new(&db);
+        let key = Id([1; 32]);
+        let mut root = EMPTY;
+        tree.insert(&mut root, key, b"transient").unwrap();
+        tree.insert(&mut root, key, b"certified").unwrap();
+        let first = root;
+        let checkpoint = tree.checkpoint();
+        tree.insert(&mut root, Id([2; 32]), b"discarded").unwrap();
+        tree.rollback(checkpoint);
+        tree.flush([first, EMPTY]).unwrap();
+        let node_count = || {
+            db.query_row("SELECT count(*) FROM trie", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(node_count(), 1);
+        let mut second = first;
+        let next = Trie::new(&db);
+        next.insert(&mut second, key, b"updated").unwrap();
+        next.flush([second, EMPTY]).unwrap();
+        assert_eq!(node_count(), 2);
+        assert_eq!(
+            prove(&db, first, key).unwrap().verify(first).unwrap(),
+            Some(b"certified".as_slice())
+        );
+        assert_eq!(
+            prove(&db, second, key).unwrap().verify(second).unwrap(),
+            Some(b"updated".as_slice())
+        );
+    }
 }

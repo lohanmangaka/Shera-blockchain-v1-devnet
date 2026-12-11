@@ -6,7 +6,7 @@ The [February 2025 whitepaper](WHITEPAPER.md) records the original design. This 
 
 A genesis file commits the chain ID, timestamp, block interval, validator public keys and weights, native allocations, maintenance address and faucet limit. Allocations must sum to 100 million SHERA. A header commits the genesis ID, parent ID, origin round, producer, time, state and template roots, ordered transaction list and any shared transfer proof. Hashes are domain-separated BLAKE3. Transaction intents, headers and other signed structs use their Rust-defined JSON field order and canonical 32-byte hexadecimal IDs. Amounts use canonical unsigned decimal strings. Tests cover the Rust wire implementation.
 
-Signed intents bind the full parent ID, target height, genesis, state root, registry root, account nonce, fee cap, priority fee, gas limit and action. A replay against another chain, block parent or nonce fails authorization. SQLite transactions atomically commit both Merkle roots, the finalized block and receipts. The immutable path-compressed binary trie supports historical inclusion and absence proofs.
+Signed intents bind the full parent ID, target height, genesis, state root, registry root, account nonce, fee cap, priority fee, gas limit and action. A replay against another chain, block parent or nonce fails authorization. SQLite transactions atomically commit both Merkle roots, the finalized block and receipts. The immutable path-compressed binary trie supports historical inclusion and absence proofs. Nodes updated within a block are staged in memory. SQLite writes only the nodes reachable from the two final roots, while preexisting nodes remain available for historical proofs.
 
 Both native and custom balances are checked `u128` integers. Field arithmetic is reserved for circuits. Every transfer proves debit and credit equations using four 32-bit limbs with boolean carry and borrow bits. Final carry and borrow must be zero. A proposer can prove many deferred transfers in one STARK. The verifier derives the transfer table from the signed actions, the prior balances and public outputs, then checks the proof before committing. Fees, nonces and Merkle writes remain explicit consensus checks.
 
@@ -50,3 +50,16 @@ Light clients pin genesis, follow the finality chain with header signatures and 
 ## Age presentations
 
 An issuer signs a salted Poseidon2 commitment after verifying an enrollment proof and checking the disclosed birth date with its own records. The presentation proves that date is on or before the verifier's cutoff under the signed commitment. Dates use the proleptic Gregorian calendar. At the February 29 cutoff in a year without that day, the comparison uses February 28. A verifier supplies an independent age, as-of date, issuer key and challenge, and checks credential expiry. Commitment reuse makes presentations linkable. Revocation and issuer governance are open protocol work.
+
+
+## ARM64 benchmark
+
+Run `shera bench --samples 7 --batch-size 512` with a release binary. The December 2026 run on the development ARM64 host measured these medians over seven samples.
+
+| Workload | Prove or assemble | Verify or apply | Proof size |
+| --- | ---: | ---: | ---: |
+| Standalone transfer proof | 67 ms | 5.2 ms | 73 KiB |
+| Private range and addition with a prepared circuit | 389 ms | 15.0 ms | 227 KiB |
+| Block of 512 deferred transfers | 948 ms | 716 ms | 93 KiB |
+
+The block measurement includes signatures, state updates, a full observer check and a SQLite commit. The block-local trie cache reduced the median observer measurement from 2.30 seconds to 716 milliseconds on the same host and workload. Peak benchmark RSS was 31 MiB. These measurements describe one local process and database pair.

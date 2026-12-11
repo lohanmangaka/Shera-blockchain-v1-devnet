@@ -20,7 +20,7 @@ A standalone instance finalizes blocks in its SQLite database. To try multiple v
 cargo test --release --locked
 cargo build --release --locked
 python3 scripts/devnet_smoke.py target/release/shera
-shera bench --samples 7
+shera bench --samples 7 --batch-size 512
 ```
 
 ## How it works

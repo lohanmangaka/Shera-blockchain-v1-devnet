@@ -9,7 +9,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use crate::{
     chain::*,
     circuit::{self, Environment, Program, STATE_CELLS},
-    merkle::{self, Path as MerklePath},
+    merkle::{self, Path as MerklePath, Trie},
     proof::{self, Call, PreparedCircuit, Transfer},
     types::{Amount, GWEI, Id, NATIVE, address, hash, public},
 };
@@ -69,13 +69,13 @@ impl Roots {
         }
     }
 }
-fn get_value<T: DeserializeOwned>(db: &Connection, root: Id, key: Id) -> Result<Option<T>> {
-    merkle::lookup(db, root, key)?
+fn get_value<T: DeserializeOwned>(tree: &Trie<'_>, root: Id, key: Id) -> Result<Option<T>> {
+    tree.lookup(root, key)?
         .map(|b| Ok(serde_json::from_slice(&b)?))
         .transpose()
 }
-fn set_value<T: Serialize>(db: &Connection, root: &mut Id, key: Id, value: &T) -> Result<()> {
-    merkle::insert(db, root, key, &serde_json::to_vec(value)?)
+fn set_value<T: Serialize>(tree: &Trie<'_>, root: &mut Id, key: Id, value: &T) -> Result<()> {
+    tree.insert(root, key, &serde_json::to_vec(value)?)
 }
 
 pub fn account_key(a: Id) -> Id {
@@ -93,41 +93,41 @@ pub fn slot_key(template: Id, owner: Id, slot: u64) -> Id {
         &[&template.0, &owner.0, &slot.to_le_bytes()],
     )
 }
-fn balance(db: &Connection, root: Id, a: Id, symbol: &str) -> Result<u128> {
-    Ok(get_value::<Amount>(db, root, balance_key(a, symbol))?
+fn balance(tree: &Trie<'_>, root: Id, a: Id, symbol: &str) -> Result<u128> {
+    Ok(get_value::<Amount>(tree, root, balance_key(a, symbol))?
         .unwrap_or_default()
         .0)
 }
-fn set_balance(db: &Connection, root: &mut Id, a: Id, symbol: &str, n: u128) -> Result<()> {
-    set_value(db, root, balance_key(a, symbol), &Amount(n))
+fn set_balance(tree: &Trie<'_>, root: &mut Id, a: Id, symbol: &str, n: u128) -> Result<()> {
+    set_value(tree, root, balance_key(a, symbol), &Amount(n))
 }
-fn add_balance(db: &Connection, root: &mut Id, a: Id, symbol: &str, n: u128) -> Result<()> {
-    let value = balance(db, *root, a, symbol)?
+fn add_balance(tree: &Trie<'_>, root: &mut Id, a: Id, symbol: &str, n: u128) -> Result<()> {
+    let value = balance(tree, *root, a, symbol)?
         .checked_add(n)
         .context("balance overflow")?;
-    set_balance(db, root, a, symbol, value)
+    set_balance(tree, root, a, symbol, value)
 }
-fn sub_balance(db: &Connection, root: &mut Id, a: Id, symbol: &str, n: u128) -> Result<()> {
-    let value = balance(db, *root, a, symbol)?
+fn sub_balance(tree: &Trie<'_>, root: &mut Id, a: Id, symbol: &str, n: u128) -> Result<()> {
+    let value = balance(tree, *root, a, symbol)?
         .checked_sub(n)
         .context("insufficient balance")?;
-    set_balance(db, root, a, symbol, value)
+    set_balance(tree, root, a, symbol, value)
 }
-fn account(db: &Connection, root: Id, a: Id) -> Result<Account> {
-    Ok(get_value(db, root, account_key(a))?.unwrap_or_default())
+fn account(tree: &Trie<'_>, root: Id, a: Id) -> Result<Account> {
+    Ok(get_value(tree, root, account_key(a))?.unwrap_or_default())
 }
-fn token(db: &Connection, root: Id, symbol: &str) -> Result<Token> {
-    get_value(db, root, token_key(symbol))?.with_context(|| format!("unknown token {symbol}"))
+fn token(tree: &Trie<'_>, root: Id, symbol: &str) -> Result<Token> {
+    get_value(tree, root, token_key(symbol))?.with_context(|| format!("unknown token {symbol}"))
 }
-fn write_token(db: &Connection, root: &mut Id, t: &Token) -> Result<()> {
-    set_value(db, root, token_key(&t.symbol), t)?;
-    merkle::record(db, "token", &t.symbol, t)
+fn write_token(tree: &Trie<'_>, root: &mut Id, t: &Token) -> Result<()> {
+    set_value(tree, root, token_key(&t.symbol), t)?;
+    merkle::record(tree.db, "token", &t.symbol, t)
 }
-fn template(db: &Connection, root: Id, id: Id) -> Result<Template> {
-    get_value(db, root, id)?.with_context(|| format!("unknown template {id}"))
+fn template(tree: &Trie<'_>, root: Id, id: Id) -> Result<Template> {
+    get_value(tree, root, id)?.with_context(|| format!("unknown template {id}"))
 }
-fn slot(db: &Connection, root: Id, t: &Template, caller: Id, slot: u64) -> Result<u64> {
-    Ok(get_value(db, root, slot_key(t.id, t.owner(caller), slot))?.unwrap_or_default())
+fn slot(tree: &Trie<'_>, root: Id, t: &Template, caller: Id, slot: u64) -> Result<u64> {
+    Ok(get_value(tree, root, slot_key(t.id, t.owner(caller), slot))?.unwrap_or_default())
 }
 fn slot_span(base: u64, count: u8) -> Result<std::ops::RangeInclusive<u64>> {
     ensure!(
@@ -140,7 +140,7 @@ fn slot_span(base: u64, count: u8) -> Result<std::ops::RangeInclusive<u64>> {
     Ok(base..=last)
 }
 fn read_cells(
-    db: &Connection,
+    tree: &Trie<'_>,
     root: Id,
     t: &Template,
     caller: Id,
@@ -148,15 +148,15 @@ fn read_cells(
 ) -> Result<[u64; STATE_CELLS]> {
     let mut cells = [0; STATE_CELLS];
     for (dst, slot_id) in cells.iter_mut().zip(slot_span(base, t.cells)?) {
-        *dst = slot(db, root, t, caller, slot_id)?;
+        *dst = slot(tree, root, t, caller, slot_id)?;
     }
     Ok(cells)
 }
-fn resolve_program(db: &Connection, root: Id, source: &str) -> Result<Program> {
+fn resolve_program(tree: &Trie<'_>, root: Id, source: &str) -> Result<Program> {
     // A registered callee only points to templates that already existed on deployment.
     // Bound both recursion and total expansion when rebuilding reusable prover data.
     fn resolve(
-        db: &Connection,
+        tree: &Trie<'_>,
         root: Id,
         src: &str,
         depth: usize,
@@ -169,21 +169,21 @@ fn resolve_program(db: &Connection, root: Id, source: &str) -> Result<Program> {
             .context("expanded template source exceeds compiler budget")?;
         budget.set(left);
         circuit::compile(src, &|id| {
-            let callee = template(db, root, id)?;
-            resolve(db, root, &callee.source, depth + 1, budget)
+            let callee = template(tree, root, id)?;
+            resolve(tree, root, &callee.source, depth + 1, budget)
         })
     }
     resolve(
-        db,
+        tree,
         root,
         source,
         0,
         &std::cell::Cell::new(circuit::MAX_SOURCE * 16),
     )
 }
-fn save_template(db: &Connection, root: &mut Id, t: &Template) -> Result<()> {
-    set_value(db, root, t.id, t)?;
-    merkle::record(db, "template", &t.id.to_string(), t)
+fn save_template(tree: &Trie<'_>, root: &mut Id, t: &Template) -> Result<()> {
+    set_value(tree, root, t.id, t)?;
+    merkle::record(tree.db, "template", &t.id.to_string(), t)
 }
 fn synthesis(
     source: String,
@@ -259,13 +259,14 @@ impl Ledger {
                 "database already belongs to a different genesis"
             );
         } else {
+            let tree = Trie::new(&tx);
             let mut roots = Roots::empty();
-            write_token(&tx, &mut roots.state, &Token::native())?;
+            write_token(&tree, &mut roots.state, &Token::native())?;
             for (a, n) in &genesis.allocations {
-                set_balance(&tx, &mut roots.state, *a, NATIVE, n.0)?;
+                set_balance(&tree, &mut roots.state, *a, NATIVE, n.0)?;
             }
             for &(name, code) in BOOTSTRAP {
-                let program = resolve_program(&tx, roots.registry, code)?;
+                let program = resolve_program(&tree, roots.registry, code)?;
                 let t = synthesis(
                     code.to_owned(),
                     Scope::Account,
@@ -275,8 +276,9 @@ impl Ledger {
                     0,
                     &program,
                 )?;
-                save_template(&tx, &mut roots.registry, &t)?;
+                save_template(&tree, &mut roots.registry, &t)?;
             }
+            tree.flush([roots.state, roots.registry])?;
             let header = Header {
                 protocol: VERSION,
                 genesis: id,
@@ -354,13 +356,13 @@ impl Ledger {
         load_row(&self.db, "SELECT bytes FROM receipts WHERE id=?", id)
     }
     pub fn account(&self, a: Id) -> Result<Account> {
-        account(&self.db, self.head()?.state_root, a)
+        account(&Trie::new(&self.db), self.head()?.state_root, a)
     }
     pub fn balance(&self, a: Id, symbol: &str) -> Result<u128> {
-        balance(&self.db, self.head()?.state_root, a, symbol)
+        balance(&Trie::new(&self.db), self.head()?.state_root, a, symbol)
     }
     pub fn token(&self, symbol: &str) -> Result<Token> {
-        token(&self.db, self.head()?.state_root, symbol)
+        token(&Trie::new(&self.db), self.head()?.state_root, symbol)
     }
     pub fn tokens(&self) -> Result<Vec<Token>> {
         merkle::list(&self.db, "token")
@@ -369,17 +371,18 @@ impl Ledger {
         merkle::list(&self.db, "template")
     }
     pub fn template(&self, id: Id) -> Result<Template> {
-        template(&self.db, self.head()?.registry_root, id)
+        template(&Trie::new(&self.db), self.head()?.registry_root, id)
     }
     pub fn compile(&self, source: &str) -> Result<Program> {
-        resolve_program(&self.db, self.head()?.registry_root, source)
+        resolve_program(&Trie::new(&self.db), self.head()?.registry_root, source)
     }
     pub fn slot(&self, id: Id, caller: Id, key: u64) -> Result<u64> {
         let head = self.head()?;
+        let tree = Trie::new(&self.db);
         slot(
-            &self.db,
+            &tree,
             head.state_root,
-            &template(&self.db, head.registry_root, id)?,
+            &template(&tree, head.registry_root, id)?,
             caller,
             key,
         )
@@ -396,7 +399,7 @@ impl Ledger {
             key,
         )
     }
-    fn prepared(&self, db: &Connection, root: Id, t: &Template) -> Result<Rc<PreparedCircuit>> {
+    fn prepared(&self, tree: &Trie<'_>, root: Id, t: &Template) -> Result<Rc<PreparedCircuit>> {
         let mut cache = self.prepared.borrow_mut();
         if let Some(i) = cache.iter().position(|(id, _)| *id == t.id) {
             let entry = cache.remove(i).expect("cached position exists");
@@ -404,7 +407,7 @@ impl Ledger {
             cache.push_back(entry);
             return Ok(result);
         }
-        let program = resolve_program(db, root, &t.source)?;
+        let program = resolve_program(tree, root, &t.source)?;
         let height = program.height();
         // The expanded preprocessing matrices grow linearly with the trace height.
         while cache
@@ -444,6 +447,7 @@ impl Ledger {
         defer_transfer: bool,
     ) -> Result<SignedTx> {
         let db = self.db.unchecked_transaction()?;
+        let tree = Trie::new(&db);
         let head: Header = metadata(&db, "head")?;
         ensure!(
             intent.anchor == head.anchor()?,
@@ -460,9 +464,9 @@ impl Ledger {
             outputs,
         } = &mut intent.action
         {
-            let t = template(&db, head.registry_root, *id)?;
-            let p = self.prepared(&db, head.registry_root, &t)?;
-            let old = read_cells(&db, head.state_root, &t, caller, *s)?;
+            let t = template(&tree, head.registry_root, *id)?;
+            let p = self.prepared(&tree, head.registry_root, &t)?;
+            let old = read_cells(&tree, head.state_root, &t, caller, *s)?;
             let env = Environment {
                 caller,
                 slot: *s,
@@ -486,10 +490,10 @@ impl Ledger {
                 ActionProof::DeferredTransfer
             }
             Action::Send { to, symbol, amount } => {
-                ActionProof::Transfer(prove_send(&db, &head, &intent, *to, symbol, amount.0)?)
+                ActionProof::Transfer(prove_send(&tree, &head, &intent, *to, symbol, amount.0)?)
             }
             Action::Faucet { to, amount } => {
-                ActionProof::Transfer(prove_send(&db, &head, &intent, *to, NATIVE, amount.0)?)
+                ActionProof::Transfer(prove_send(&tree, &head, &intent, *to, NATIVE, amount.0)?)
             }
             Action::Call {
                 public, outputs, ..
@@ -514,10 +518,10 @@ impl Ledger {
             }
             _ => ActionProof::None,
         };
-        let a = account(&db, head.state_root, intent.sender)?;
+        let a = account(&tree, head.state_root, intent.sender)?;
         let policy_proof = if let Some(template_id) = a.policy.as_ref().and_then(|p| p.template) {
-            let t = template(&db, head.registry_root, template_id)?;
-            let p = self.prepared(&db, head.registry_root, &t)?;
+            let t = template(&tree, head.registry_root, template_id)?;
+            let p = self.prepared(&tree, head.registry_root, &t)?;
             let inputs = intent.action.policy_inputs(intent.id()?);
             let public = inputs
                 .get(..usize::from(t.public))
@@ -758,7 +762,7 @@ impl Ledger {
             return Ok(());
         }
         block.verify_certified(&parent, &self.genesis)?;
-        let receipts = validate_transition(&db, &self.genesis, &parent, block)?;
+        let receipts = validate_transition(&db, &self.genesis, &parent, block, true)?;
         commit_block(&db, block, &receipts)?;
         db.commit()?;
         Ok(())
@@ -782,7 +786,7 @@ impl Ledger {
             tx.intent.anchor == head.anchor()?,
             "stale transaction anchor"
         );
-        let acct = account(&db, head.state_root, tx.intent.sender)?;
+        let acct = account(&Trie::new(&db), head.state_root, tx.intent.sender)?;
         tx.verify_approvals(&acct)?;
         ensure!(
             tx.intent.nonce >= acct.nonce
@@ -855,7 +859,7 @@ fn remember_vote(db: &Connection, height: i64, round: u32, phase: Phase, hash: I
 }
 fn validate_for_vote(db: &Connection, g: &Genesis, parent: &Header, block: &Block) -> Result<()> {
     db.execute_batch("SAVEPOINT verify")?;
-    validate_transition(db, g, parent, block)?;
+    validate_transition(db, g, parent, block, false)?;
     db.execute_batch("ROLLBACK TO verify; RELEASE verify")?;
     Ok(())
 }
@@ -894,11 +898,11 @@ fn store_block(db: &Connection, block: &Block) -> Result<()> {
 }
 fn commit_block(db: &Connection, block: &Block, receipts: &[Receipt]) -> Result<()> {
     store_block(db, block)?;
-    for r in receipts {
-        db.execute(
-            "INSERT INTO receipts(id,bytes) VALUES(?,?)",
-            params![r.hash, serde_json::to_vec(r)?],
-        )?;
+    {
+        let mut stmt = db.prepare_cached("INSERT INTO receipts(id,bytes) VALUES(?,?)")?;
+        for r in receipts {
+            stmt.execute(params![r.hash, serde_json::to_vec(r)?])?;
+        }
     }
     db.execute("DELETE FROM pending", [])?;
     let height = i64::try_from(block.header.height)?;
@@ -907,7 +911,7 @@ fn commit_block(db: &Connection, block: &Block, receipts: &[Receipt]) -> Result<
     Ok(())
 }
 fn prove_send(
-    db: &Connection,
+    tree: &Trie<'_>,
     head: &Header,
     intent: &Intent,
     to: Id,
@@ -915,9 +919,9 @@ fn prove_send(
     n: u128,
 ) -> Result<SendProof> {
     ensure!(intent.sender != to, "cannot transfer to the sender");
-    token(db, head.state_root, symbol)?;
-    let from = balance(db, head.state_root, intent.sender, symbol)?;
-    let dest = balance(db, head.state_root, to, symbol)?;
+    token(tree, head.state_root, symbol)?;
+    let from = balance(tree, head.state_root, intent.sender, symbol)?;
+    let dest = balance(tree, head.state_root, to, symbol)?;
     let debit_after = from
         .checked_sub(n)
         .context("insufficient transfer balance")?;
@@ -946,24 +950,26 @@ fn next_time(g: &Genesis, parent: &Header) -> Result<u64> {
 }
 
 struct Execution<'a> {
-    db: &'a Connection,
+    tree: &'a Trie<'a>,
     genesis: &'a Genesis,
     parent: &'a Header,
     producer: Id,
+    anchor: Anchor,
     base_fee: u128,
 }
 impl Execution<'_> {
     fn new<'a>(
-        db: &'a Connection,
+        tree: &'a Trie<'a>,
         genesis: &'a Genesis,
         parent: &'a Header,
         producer: Id,
     ) -> Result<Execution<'a>> {
         Ok(Execution {
-            db,
+            tree,
             genesis,
             parent,
             producer,
+            anchor: parent.anchor()?,
             base_fee: parent.child_fee()?,
         })
     }
@@ -974,24 +980,25 @@ impl Execution<'_> {
         proposing: bool,
     ) -> Result<(Receipt, Option<Transfer>)> {
         let Self {
-            db,
+            tree,
             genesis,
             parent,
             producer,
+            ref anchor,
             base_fee,
         } = *self;
         let i = &tx.intent;
         ensure!(
-            i.anchor == parent.anchor()?,
+            &i.anchor == anchor,
             "transaction is bound to another parent"
         );
         i.action.validate_shape()?;
-        let mut a = account(db, roots.state, i.sender)?;
+        let mut a = account(tree, roots.state, i.sender)?;
         ensure!(a.nonce == i.nonce, "invalid wallet nonce");
         tx.verify_approvals(&a)?;
         match (a.policy.as_ref().and_then(|p| p.template), &tx.policy_proof) {
             (Some(id), Some(stark)) => {
-                let t = template(db, parent.registry_root, id)?;
+                let t = template(tree, parent.registry_root, id)?;
                 let inputs = i.action.policy_inputs(i.id()?);
                 let relevant = inputs
                     .get(..usize::from(t.public))
@@ -1014,7 +1021,7 @@ impl Execution<'_> {
             _ => bail!("wrong wallet policy proof"),
         }
         let call_template = if let Action::Call { template: id, .. } = &i.action {
-            Some(template(db, parent.registry_root, *id)?)
+            Some(template(tree, parent.registry_root, *id)?)
         } else {
             None
         };
@@ -1040,7 +1047,7 @@ impl Execution<'_> {
             .and_then(|v| v.checked_add(native_value))
             .context("fee reservation overflow")?;
         ensure!(
-            balance(db, roots.state, i.sender, NATIVE)? >= reserve,
+            balance(tree, roots.state, i.sender, NATIVE)? >= reserve,
             "insufficient SHERA for value and fee cap"
         );
         let tip = i.tip.0.min(i.fee_cap.0 - base_fee) * u128::from(gas);
@@ -1090,7 +1097,7 @@ impl Execution<'_> {
                 ActionProof::None,
             ) => {
                 ensure!(
-                    get_value::<Token>(db, roots.state, token_key(symbol))?.is_none(),
+                    get_value::<Token>(tree, roots.state, token_key(symbol))?.is_none(),
                     "token symbol already registered"
                 );
                 let id = hash(
@@ -1098,7 +1105,7 @@ impl Execution<'_> {
                     &[&parent.genesis.0, symbol.as_bytes()],
                 );
                 write_token(
-                    db,
+                    tree,
                     &mut roots.state,
                     &Token {
                         id,
@@ -1109,7 +1116,7 @@ impl Execution<'_> {
                         issuer: Some(i.sender),
                     },
                 )?;
-                set_balance(db, &mut roots.state, i.sender, symbol, supply.0)?;
+                set_balance(tree, &mut roots.state, i.sender, symbol, supply.0)?;
                 Some(id)
             }
             (
@@ -1123,7 +1130,7 @@ impl Execution<'_> {
             ) => {
                 let id = Template::address(*scope, source);
                 ensure!(
-                    get_value::<Template>(db, roots.registry, id)?.is_none(),
+                    get_value::<Template>(tree, roots.registry, id)?.is_none(),
                     "template already deployed"
                 );
                 let version_key = hash(
@@ -1131,10 +1138,10 @@ impl Execution<'_> {
                     &[&i.sender.0, name.as_bytes(), &version.to_le_bytes()],
                 );
                 ensure!(
-                    get_value::<Id>(db, roots.registry, version_key)?.is_none(),
+                    get_value::<Id>(tree, roots.registry, version_key)?.is_none(),
                     "template name and version already exist"
                 );
-                let p = resolve_program(db, parent.registry_root, source)?;
+                let p = resolve_program(tree, parent.registry_root, source)?;
                 let t = synthesis(
                     source.clone(),
                     *scope,
@@ -1144,8 +1151,8 @@ impl Execution<'_> {
                     i.anchor.height,
                     &p,
                 )?;
-                save_template(db, &mut roots.registry, &t)?;
-                set_value(db, &mut roots.registry, version_key, &id)?;
+                save_template(tree, &mut roots.registry, &t)?;
+                set_value(tree, &mut roots.registry, version_key, &id)?;
                 registration_burn = registration * 4 / 5;
                 Some(id)
             }
@@ -1167,7 +1174,7 @@ impl Execution<'_> {
                     outputs.len() == usize::from(t.cells),
                     "incorrect template output count"
                 );
-                let old = read_cells(db, roots.state, t, i.sender, *s)?;
+                let old = read_cells(tree, roots.state, t, i.sender, *s)?;
 
                 let env = Environment {
                     caller: i.sender,
@@ -1183,13 +1190,13 @@ impl Execution<'_> {
                 proof::verify_call_in(t.key, call, proof::state_cells(outputs)?, &stark.0)?;
                 let owner = t.owner(i.sender);
                 for (value, cell) in outputs.iter().zip(slot_span(*s, t.cells)?) {
-                    set_value(db, &mut roots.state, slot_key(*id, owner, cell), value)?;
+                    set_value(tree, &mut roots.state, slot_key(*id, owner, cell), value)?;
                 }
                 Some(*id)
             }
             (Action::SetPolicy { policy }, ActionProof::None) => {
                 if let Some(id) = policy.as_ref().and_then(|p| p.template) {
-                    let t = template(db, parent.registry_root, id)?;
+                    let t = template(tree, parent.registry_root, id)?;
                     ensure!(
                         t.public <= 13 && t.cells == 1,
                         "wallet policy needs at most 13 public inputs and one output cell"
@@ -1201,19 +1208,19 @@ impl Execution<'_> {
             _ => bail!("transaction proof does not match the action"),
         };
         sub_balance(
-            db,
+            tree,
             &mut roots.state,
             i.sender,
             NATIVE,
             base + tip + registration,
         )?;
         if tip > 0 {
-            add_balance(db, &mut roots.state, address(producer), NATIVE, tip)?;
+            add_balance(tree, &mut roots.state, address(producer), NATIVE, tip)?;
         }
         let maintenance = registration - registration_burn;
         if maintenance > 0 {
             add_balance(
-                db,
+                tree,
                 &mut roots.state,
                 genesis.maintenance,
                 NATIVE,
@@ -1222,7 +1229,7 @@ impl Execution<'_> {
         }
         let burned = base + registration_burn;
         a.nonce = a.nonce.checked_add(1).context("wallet nonce exhausted")?;
-        set_value(db, &mut roots.state, account_key(i.sender), &a)?;
+        set_value(tree, &mut roots.state, account_key(i.sender), &a)?;
         let receipt = Receipt {
             hash: i.id()?,
             height: i.anchor.height,
@@ -1244,10 +1251,10 @@ impl Execution<'_> {
     ) -> Result<Option<Transfer>> {
         let SendTerms { to, symbol, amount } = terms;
         ensure!(to != i.sender, "cannot transfer to the sender");
-        let db = self.db;
-        token(db, roots.state, symbol)?;
-        let debit_before = balance(db, roots.state, i.sender, symbol)?;
-        let credit_before = balance(db, roots.state, to, symbol)?;
+        let tree = self.tree;
+        token(tree, roots.state, symbol)?;
+        let debit_before = balance(tree, roots.state, i.sender, symbol)?;
+        let credit_before = balance(tree, roots.state, to, symbol)?;
         let (debit_after, credit_after) = match proof {
             ActionProof::Transfer(p) => (p.debit_after.0, p.credit_after.0),
             ActionProof::DeferredTransfer if proposing => (
@@ -1277,8 +1284,8 @@ impl Execution<'_> {
         } else {
             Some(t)
         };
-        set_balance(db, &mut roots.state, i.sender, symbol, debit_after)?;
-        set_balance(db, &mut roots.state, to, symbol, credit_after)?;
+        set_balance(tree, &mut roots.state, i.sender, symbol, debit_after)?;
+        set_balance(tree, &mut roots.state, to, symbol, credit_after)?;
         Ok(batch)
     }
 }
@@ -1288,19 +1295,19 @@ struct SendTerms<'a> {
     amount: u128,
 }
 
-fn record_burns(db: &Connection, roots: &mut Roots, receipts: &[Receipt]) -> Result<()> {
+fn record_burns(tree: &Trie<'_>, roots: &mut Roots, receipts: &[Receipt]) -> Result<()> {
     let burned = receipts
         .iter()
         .try_fold(0u128, |total, r| total.checked_add(r.burned.0))
         .context("block burn total overflow")?;
     if burned > 0 {
-        let mut native = token(db, roots.state, NATIVE)?;
+        let mut native = token(tree, roots.state, NATIVE)?;
         native.supply.0 = native
             .supply
             .0
             .checked_sub(burned)
             .context("native supply below fee burn")?;
-        write_token(db, &mut roots.state, &native)?;
+        write_token(tree, &mut roots.state, &native)?;
     }
     Ok(())
 }
@@ -1309,9 +1316,11 @@ fn validate_transition(
     g: &Genesis,
     parent: &Header,
     block: &Block,
+    persist: bool,
 ) -> Result<Vec<Receipt>> {
     let mut roots = Roots::from(parent);
-    let ex = Execution::new(db, g, parent, block.header.producer)?;
+    let tree = Trie::new(db);
+    let ex = Execution::new(&tree, g, parent, block.header.producer)?;
     let mut gas = 0;
     let mut receipts = Vec::new();
     let mut transfers = Vec::new();
@@ -1337,13 +1346,16 @@ fn validate_transition(
             &batch.0,
         )?;
     }
-    record_burns(db, &mut roots, &receipts)?;
+    record_burns(&tree, &mut roots, &receipts)?;
     ensure!(
         gas == block.header.gas_used
             && roots.state == block.header.state_root
             && roots.registry == block.header.registry_root,
         "computed transition does not match the block header"
     );
+    if persist {
+        tree.flush([roots.state, roots.registry])?;
+    }
     Ok(receipts)
 }
 
@@ -1365,7 +1377,8 @@ fn assemble(
         "too many transactions"
     );
     let mut roots = Roots::from(parent);
-    let ex = Execution::new(db, g, parent, public(key))?;
+    let tree = Trie::new(db);
+    let ex = Execution::new(&tree, g, parent, public(key))?;
     let mut chosen = Vec::new();
     let mut receipts = Vec::new();
     let mut transfers = Vec::new();
@@ -1381,6 +1394,7 @@ fn assemble(
             continue;
         }
         let mut post = roots;
+        let checkpoint = tree.checkpoint();
         db.execute_batch("SAVEPOINT candidate")?;
         let applied = ex.apply(&mut post, &tx, true).and_then(|(receipt, batch)| {
             ensure!(
@@ -1410,12 +1424,13 @@ fn assemble(
                 receipts.push(receipt);
             }
             Err(e) if skip_invalid && e.downcast_ref::<rusqlite::Error>().is_none() => {
-                db.execute_batch("ROLLBACK TO candidate; RELEASE candidate")?
+                db.execute_batch("ROLLBACK TO candidate; RELEASE candidate")?;
+                tree.rollback(checkpoint);
             }
             Err(e) => return Err(e),
         }
     }
-    record_burns(db, &mut roots, &receipts)?;
+    record_burns(&tree, &mut roots, &receipts)?;
     let tx_root = tx_root(&chosen)?;
     let parent_id = parent.id()?;
     let transfer_proof = if transfers.is_empty() {
@@ -1451,5 +1466,8 @@ fn assemble(
         final_round: None,
     };
     block.check_body()?;
+    if !skip_invalid {
+        tree.flush([roots.state, roots.registry])?;
+    }
     Ok((block, receipts))
 }

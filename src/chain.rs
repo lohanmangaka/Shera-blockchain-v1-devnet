@@ -415,7 +415,7 @@ impl Block {
             "batch proof commitment mismatch"
         );
         ensure!(
-            serde_json::to_vec(self)?.len() <= block_byte_limit(self.header.protocol),
+            encoded_len(self)? <= block_byte_limit(self.header.protocol),
             "block exceeds byte limit"
         );
         Ok(())
@@ -625,14 +625,35 @@ mod node {
         hash("Shera v2 batch proof statement", &[&parent.0, &tx_root.0])
     }
     pub fn tx_root(txs: &[SignedTx]) -> Result<Id> {
-        let leaves = txs
-            .iter()
-            .map(|tx| digest("Shera v2 block transaction", tx))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(hash(
-            "Shera v2 transaction list",
-            &leaves.iter().map(|x| x.0.as_slice()).collect::<Vec<_>>(),
-        ))
+        let mut scratch = Vec::new();
+        let mut list = blake3::Hasher::new_derive_key("Shera v2 transaction list");
+        for tx in txs {
+            scratch.clear();
+            serde_json::to_writer(&mut scratch, tx)?;
+            let leaf = hash("Shera v2 block transaction", &[&scratch]);
+            list.update(&(leaf.0.len() as u64).to_le_bytes());
+            list.update(&leaf.0);
+        }
+        Ok(Id(*list.finalize().as_bytes()))
+    }
+
+    // Keep the size check tied to the actual wire serializer, without
+    // allocating another full block during each voting phase.
+    pub(crate) fn encoded_len(value: &impl Serialize) -> Result<usize> {
+        #[derive(Default)]
+        struct Counter(usize);
+        impl std::io::Write for Counter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0 += buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut count = Counter::default();
+        serde_json::to_writer(&mut count, value)?;
+        Ok(count.0)
     }
 
     #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

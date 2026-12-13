@@ -145,6 +145,7 @@ fn route(
     ledger: &mut Ledger,
     key: Option<&SigningKey>,
     cache: &ProposalCache,
+    wake: Option<&thread::Thread>,
     r: &mut Request,
 ) -> Result<Vec<u8>> {
     let raw = r.url().to_owned();
@@ -176,11 +177,21 @@ fn route(
         (&Method::Get, ["", "v1", "pending"]) => to_json(ledger.pending()?),
         (&Method::Post, ["", "v1", "submit"]) => {
             let t: SignedTx = read_body(r.as_reader(), MAX_TX_BYTES)?;
-            to_json(ledger.enqueue(&t)?)
+            let id = ledger.enqueue(&t)?;
+            if let Some(leader) = wake {
+                leader.unpark();
+            }
+            to_json(id)
         }
         (&Method::Post, ["", "v1", "submit-batch"]) => {
             let txs: Vec<SignedTx> = read_body(r.as_reader(), MAX_BLOCK_BYTES)?;
-            to_json(ledger.enqueue_batch(&txs)?)
+            let ids = ledger.enqueue_batch(&txs)?;
+            if !ids.is_empty()
+                && let Some(leader) = wake
+            {
+                leader.unpark();
+            }
+            to_json(ids)
         }
         (&Method::Get, ["", "v1", "lock"]) => to_json(ledger.locked()?),
         (&Method::Post, ["", "v1", "prevote"]) => {
@@ -232,9 +243,16 @@ fn worker(
     mut ledger: Ledger,
     key: Option<Arc<SigningKey>>,
     cache: Arc<ProposalCache>,
+    wake: Option<thread::Thread>,
 ) {
     for mut request in server.incoming_requests() {
-        let (status, data) = match route(&mut ledger, key.as_deref(), &cache, &mut request) {
+        let (status, data) = match route(
+            &mut ledger,
+            key.as_deref(),
+            &cache,
+            wake.as_ref(),
+            &mut request,
+        ) {
             Ok(value) => (200, value),
             Err(e) => (
                 400,
@@ -273,9 +291,14 @@ pub fn serve(
     );
     let key = key.map(Arc::new);
     let cache = Arc::new(ProposalCache::default());
+    let isolated = key.is_some()
+        && peers.is_empty()
+        && ledger.genesis().staking.is_none()
+        && ledger.genesis().validators.len() == 1;
     for worker_db in workers {
+        let wake = isolated.then(thread::current);
         let (server, key, cache) = (server.clone(), key.clone(), cache.clone());
-        thread::spawn(move || worker(server, worker_db, key, cache));
+        thread::spawn(move || worker(server, worker_db, key, cache, wake));
     }
     let client = agent();
     let mut last_error = None;
@@ -290,7 +313,11 @@ pub fn serve(
             last_error = None;
         }
         let poll = Duration::from_millis((ledger.genesis().block_millis / 4).clamp(25, 250));
-        thread::sleep(poll);
+        if isolated {
+            thread::park_timeout(poll);
+        } else {
+            thread::sleep(poll);
+        }
     }
 }
 fn tick(
@@ -322,25 +349,48 @@ fn tick(
     if current.leader(head.anchor()?.height, round) != public(key) {
         return Ok(());
     }
-    for txs in ask_peers(peers, |peer| get::<Vec<SignedTx>>(client, peer, "pending")) {
-        ledger.import_pending(&txs)?;
+    // A response can be an entire block. Bound simultaneous large
+    // responses independently of committee size.
+    for pair in peers.chunks(2) {
+        for txs in ask_peers(pair, |peer| get::<Vec<SignedTx>>(client, peer, "pending")) {
+            ledger.import_pending(&txs)?;
+        }
     }
-    if current.members.len() == 1 && ledger.genesis().staking.is_none() && !ledger.has_pending()? {
-        return Ok(());
+    if current.members.len() == 1 && ledger.genesis().staking.is_none() {
+        if !ledger.has_pending()? {
+            return Ok(());
+        }
+        if peers.is_empty() && ledger.seal_pending(key, &head, round, time)? {
+            return Ok(());
+        }
     }
     // A later proposer carries the highest justified lock it can obtain from the quorum.
-    let mut locks = ask_peers(peers, |peer| {
-        get::<Option<LockedBlock>>(client, peer, "lock")
-    });
-    locks.push(ledger.locked()?);
-    let carry = locks
-        .into_iter()
-        .flatten()
-        .filter(|locked| {
-            locked.prevotes.round < round
-                && locked.verify(&head, ledger.genesis(), &current).is_ok()
-        })
-        .max_by_key(|locked| locked.prevotes.round);
+    let mut carry = None;
+    let mut consider = |locked: LockedBlock| {
+        if locked.prevotes.round < round
+            && carry
+                .as_ref()
+                .is_none_or(|best: &LockedBlock| best.prevotes.round < locked.prevotes.round)
+            && locked.verify(&head, ledger.genesis(), &current).is_ok()
+        {
+            carry = Some(locked);
+        }
+    };
+    if let Some(local) = ledger.locked()? {
+        consider(local);
+    }
+    if round > 0 {
+        for pair in peers.chunks(2) {
+            for locked in ask_peers(pair, |peer| {
+                get::<Option<LockedBlock>>(client, peer, "lock")
+            })
+            .into_iter()
+            .flatten()
+            {
+                consider(locked);
+            }
+        }
+    }
     if ledger.head()? != head || active_round(&head, ledger.genesis(), now()?) != Some(round) {
         return Ok(());
     }

@@ -233,6 +233,7 @@ struct Outcome<'a> {
     fee: u128,
     burned: u128,
     output: Option<Hash>,
+    #[serde(borrow)]
     swap: Option<(&'a str, u128)>,
 }
 

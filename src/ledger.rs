@@ -994,7 +994,7 @@ impl Ledger {
                 signature = signature.with_public_key(key);
             }
             tx.approvals.push(signature);
-            bytes += serde_json::to_vec(&tx)?.len() + 160;
+            bytes += encoded_len(&tx)? + 160;
             ensure!(
                 bytes <= body_budget(head.protocol),
                 "batch exceeds block byte budget"
@@ -1011,10 +1011,34 @@ impl Ledger {
         key: &SigningKey,
         transactions: Vec<SignedTx>,
     ) -> Result<(Block, Vec<Receipt>)> {
+        self.seal_one(key, transactions, None)?
+            .context("a network block is already reserved at this height")
+    }
+    /// A fixed validator with no peers has no intermediate messages to release.
+    /// Persist both vote records and the certified result in a single transaction.
+    /// Fall back to the full round protocol for any outstanding reservation.
+    pub(crate) fn seal_pending(
+        &mut self,
+        key: &SigningKey,
+        head: &Header,
+        round: u32,
+        time: u64,
+    ) -> Result<bool> {
         ensure!(
-            self.committee()?.members.len() == 1,
-            "use the network to form a multi-validator certificate"
+            self.genesis.staking.is_none(),
+            "staking requires network rounds"
         );
+        Ok(self
+            .seal_one(key, Vec::new(), Some((head, round, time)))?
+            .is_some())
+    }
+
+    fn seal_one(
+        &mut self,
+        key: &SigningKey,
+        transactions: Vec<SignedTx>,
+        slot: Option<(&Header, u32, u64)>,
+    ) -> Result<Option<(Block, Vec<Receipt>)>> {
         let db = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1022,15 +1046,27 @@ impl Ledger {
         let current: ValidatorSet = metadata(&db, "committee")?;
         ensure!(
             current.members.len() == 1,
-            "use the live committee to finalize a network block"
+            "use the network to form a multi-validator certificate"
         );
         let height = i64::try_from(parent.anchor()?.height)?;
-        let reserved:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM proposals WHERE height=?1) OR EXISTS(SELECT 1 FROM votes WHERE height=?1)",[height],|r|r.get(0))?;
-        ensure!(
-            !reserved,
-            "a network block is already reserved at this height"
-        );
-        let (mut block, transition) = assemble(
+        let reserved: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM proposals WHERE height=?1)
+                 OR EXISTS(SELECT 1 FROM votes WHERE height=?1)
+                 OR EXISTS(SELECT 1 FROM locks WHERE height=?1)",
+            [height],
+            |r| r.get(0),
+        )?;
+        if reserved {
+            return Ok(None);
+        }
+        let (transactions, round, now) = match slot {
+            Some((head, round, time)) => {
+                ensure!(head == &parent, "slot parent changed");
+                (pending(&db)?, round, time)
+            }
+            None => (transactions, 0, next_time(&self.genesis, &parent)?),
+        };
+        let (mut block, mut transition) = assemble(
             &db,
             &self.genesis,
             &parent,
@@ -1038,21 +1074,40 @@ impl Ledger {
             key,
             transactions,
             AssemblyOptions {
-                now: next_time(&self.genesis, &parent)?,
-                round: 0,
-                skip_invalid: false,
+                now,
+                round,
+                skip_invalid: slot.is_some(),
             },
         )?;
+        // Deferred sends change the envelope during assembly. Check the
+        // completed proof and all resulting debits before authorizing a vote.
+        if block.transfer_proof.is_some() {
+            transition = validate_transition(
+                &db,
+                &self.genesis,
+                &parent,
+                &current,
+                &block,
+                transition.header,
+            )?;
+        }
+        if slot.is_some() {
+            let prevote = Approval::new(key, block.header.vote_message(round, Phase::Prevote)?);
+            current.verify_votes(&block.header, round, Phase::Prevote, &[prevote])?;
+            remember_vote(&db, height, round, Phase::Prevote, transition.header)?;
+            remember_vote(&db, height, round, Phase::Precommit, transition.header)?;
+        }
         block.certificate = vec![Approval::new(
             key,
-            block.header.vote_message(0, Phase::Precommit)?,
+            block.header.vote_message(round, Phase::Precommit)?,
         )];
-        block.final_round = Some(0);
+        block.final_round = Some(round);
         block.verify_certified(&parent, &self.genesis, &current)?;
         transition.changes.apply(&db)?;
         commit_block(&db, &block, &transition.receipts)?;
         db.commit()?;
-        Ok((block, transition.receipts))
+        self.transitions.finalized(block.header.height);
+        Ok(Some((block, transition.receipts)))
     }
     pub fn locked(&self) -> Result<Option<LockedBlock>> {
         let height = i64::try_from(self.head()?.anchor()?.height)?;
@@ -1396,12 +1451,12 @@ fn pending(db: &Connection) -> Result<Vec<SignedTx>> {
     let mut txs = Vec::new();
     let mut bytes = 0;
     while let Some(row) = rows.next()? {
-        let raw: Vec<u8> = row.get(0)?;
+        let raw = row.get_ref(0)?.as_blob()?;
         bytes += raw.len();
         if bytes > MAX_BLOCK_BYTES {
             break;
         }
-        txs.push(serde_json::from_slice(&raw)?);
+        txs.push(serde_json::from_slice(raw)?);
     }
     Ok(txs)
 }
@@ -2275,7 +2330,7 @@ fn assemble(
     let mut gas = 0;
     let mut bytes = 0;
     for mut tx in candidates {
-        let size = serde_json::to_vec(&tx)?.len();
+        let size = encoded_len(&tx)?;
         if chosen.len() == MAX_BLOCK_TXS {
             break;
         }

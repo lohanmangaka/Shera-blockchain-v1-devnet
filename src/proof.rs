@@ -414,15 +414,16 @@ fn execute(
         call.public.len() == program.public && private.len() == program.private,
         "incorrect circuit input count"
     );
-    let public = call
-        .public
-        .iter()
-        .map(|&x| circuit::field(x))
-        .collect::<Result<Vec<_>>>()?;
-    let private = private
-        .iter()
-        .map(|&x| circuit::field(x))
-        .collect::<Result<Vec<_>>>()?;
+    let mut public_fields = [F::ZERO; MAX_PUBLIC];
+    let mut private_fields = [F::ZERO; MAX_PRIVATE];
+    for (dst, &x) in public_fields.iter_mut().zip(call.public) {
+        *dst = circuit::field(x)?;
+    }
+    for (dst, &x) in private_fields.iter_mut().zip(private) {
+        *dst = circuit::field(x)?;
+    }
+    let public = &public_fields[..call.public.len()];
+    let private = &private_fields[..private.len()];
     let mut machine = Machine::default();
     for (dst, src) in machine.regs[STATE..STATE + STATE_CELLS]
         .iter_mut()
@@ -442,14 +443,14 @@ fn execute(
         let step = program.steps.get(i);
         let bit = match step {
             Some(step) => machine
-                .step(step, &public, &private, &env)
+                .step(step, public, private, &env)
                 .with_context(|| format!("execution step {i}"))?,
             None => F::ZERO,
         };
         if let Some(rows) = trace.as_deref_mut() {
             let row = &mut rows[i * WIDTH..(i + 1) * WIDTH];
             row[..REGS].copy_from_slice(&regs);
-            row[PRIVATE..PRIVATE + private.len()].copy_from_slice(&private);
+            row[PRIVATE..PRIVATE + private.len()].copy_from_slice(private);
             row[SKIP] = F::from_usize(skip);
             if skip > 0 {
                 row[OFF] = F::ONE;

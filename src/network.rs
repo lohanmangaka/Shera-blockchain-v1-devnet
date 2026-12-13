@@ -165,6 +165,10 @@ fn route(
         (&Method::Get, ["", "v1", "headers", start, count]) => {
             to_json(ledger.certified_headers(start.parse()?, count.parse()?)?)
         }
+        (&Method::Post, ["", "v1", "receipts"]) => {
+            let ids: Vec<Id> = read_body(r.as_reader(), 80 * crate::chain::MAX_BLOCK_TXS)?;
+            to_json(ledger.receipts(&ids)?)
+        }
         (&Method::Get, ["", "v1", "receipt", hash]) => to_json(ledger.receipt(hash.parse()?)?),
         (&Method::Get, ["", "v1", kind @ ("state" | "registry"), h, key]) => {
             to_json(ledger.path(h.parse()?, key.parse()?, *kind == "registry")?)

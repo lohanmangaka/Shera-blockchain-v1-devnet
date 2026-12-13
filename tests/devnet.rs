@@ -130,6 +130,11 @@ fn public_calls_execute_in_order_and_replay_on_an_independent_validator() {
     assert!(l.seal(&v, vec![wrong]).is_err());
     let (block, receipts) = l.seal(&v, batch.clone()).unwrap();
     assert_eq!(receipts.len(), 2);
+    let stored = l.block(block.header.height).unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_vec(&stored).unwrap(),
+        serde_json::to_vec(&block).unwrap()
+    );
     observer.accept(&block).unwrap();
     assert_eq!(l.head().unwrap(), observer.head().unwrap());
     assert_eq!(observer.slot(id, wallet(alice), 2).unwrap(), 12);
@@ -254,7 +259,19 @@ fn token_pool_conserves_assets_enforces_limits_and_replays() {
     let batch = l
         .prepare_swaps(pool, std::slice::from_ref(&bob), orders)
         .unwrap();
-    let (_, receipts) = l.seal(&v, batch).unwrap();
+    let (swaps, receipts) = l.seal(&v, batch).unwrap();
+    let stored = l.block(swaps.header.height).unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_vec(&stored).unwrap(),
+        serde_json::to_vec(&swaps).unwrap()
+    );
+    for r in &receipts {
+        let saved = l.receipt(r.hash).unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_vec(&saved).unwrap(),
+            serde_json::to_vec(r).unwrap()
+        );
+    }
     assert_eq!(receipts[0].swap_output, Some(asset("BBB", 132)));
     assert_eq!(receipts[1].swap_output, Some(asset("AAA", 75)));
     let updated = l.pool(pool).unwrap();
@@ -568,5 +585,48 @@ fn validators_and_light_client_agree_on_finalized_roots() {
         assert_eq!(node.head().unwrap(), block.header);
         assert_eq!(node.balance(b, NATIVE).unwrap(), 7 * UNIT);
         assert_eq!(node.balance(c, NATIVE).unwrap(), 7 * UNIT);
+    }
+}
+
+#[test]
+fn compact_bodies_reject_corruption_and_legacy_databases_remain_writable() {
+    let tmp = tempdir().unwrap();
+    let validator = key(1);
+    let owner = key(2);
+    let genesis = genesis(std::slice::from_ref(&validator), &owner);
+    for schema in [4, 5] {
+        let path = tmp.path().join(format!("schema-{schema}.db"));
+        drop(Ledger::initialize(&path, genesis.clone()).unwrap());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        if schema == 4 {
+            // Schema 4 genesis is identical, but an archive has no certificates table.
+            db.execute_batch("DROP TABLE certificates; PRAGMA user_version=4;")
+                .unwrap();
+        }
+        let mut node = Ledger::initialize(&path, genesis.clone()).unwrap();
+        let tx = prepare(&node, &owner, send(wallet(&key(3)), UNIT, NATIVE));
+        let (block, receipts) = node.seal(&validator, vec![tx]).unwrap();
+        drop(node);
+        let node = Ledger::open(&path).unwrap();
+        let stored = node.block(1).unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_vec(&stored).unwrap(),
+            serde_json::to_vec(&block).unwrap()
+        );
+        assert!(node.receipt(receipts[0].hash).unwrap().is_some());
+        let version: i32 = db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, schema);
+        if schema == 5 {
+            db.execute(
+                "UPDATE blocks SET bytes=substr(bytes,1,length(bytes)-1) WHERE height=1",
+                [],
+            )
+            .unwrap();
+            assert!(node.block(1).is_err());
+            db.execute("UPDATE receipts SET bytes=x'00'", []).unwrap();
+            assert!(node.receipt(receipts[0].hash).is_err());
+        }
     }
 }

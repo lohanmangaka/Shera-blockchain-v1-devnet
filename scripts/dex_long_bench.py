@@ -132,8 +132,7 @@ def main():
         signer_args = [arg for name in traders for arg in ("--from", name)]
         inputs_file = directory / "calls.json"
         output_file = directory / "signed.json"
-        # Read the committed receipt set in one snapshot. Hundreds of separate
-        # HTTP round trips would measure our polling loop more than the node.
+        # New nodes expose a snapshot RPC. Keep the original reader for schema 4 baselines.
         sql = "SELECT bytes FROM receipts WHERE id IN (" + ",".join("?" * count) + ")"
         outcomes = []
         run_started = time.monotonic()
@@ -210,8 +209,14 @@ def main():
             reader = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
             try:
                 reader.execute("BEGIN")
-                keys = [bytes.fromhex(txid.removeprefix("0x")) for txid in ids]
-                receipts = [json.loads(row[0]) for row in reader.execute(sql, keys)]
+                version, = reader.execute("PRAGMA user_version").fetchone()
+                if version == 4:
+                    keys = [bytes.fromhex(txid.removeprefix("0x")) for txid in ids]
+                    receipts = [json.loads(row[0]) for row in reader.execute(sql, keys)]
+                else:
+                    receipts = request("receipts", json.dumps(ids).encode())
+                    if [r and r["hash"] for r in receipts] != ids:
+                        raise RuntimeError("missing or unordered batch receipt")
                 block_bytes, = reader.execute("SELECT length(bytes) FROM blocks WHERE height=?",
                                               (head["height"],)).fetchone()
             finally:

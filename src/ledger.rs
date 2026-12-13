@@ -20,6 +20,7 @@ use crate::{
     merkle::{self, Changes, Path as MerklePath, Trie},
     proof::{self, Call, PreparedCircuit, Transfer},
     staking::{self, Bond, Exit, StakeRules},
+    storage,
     types::{Amount, GWEI, Id, NATIVE, UNIT, address, hash, public},
 };
 
@@ -37,7 +38,16 @@ CREATE TABLE IF NOT EXISTS proposals (
 CREATE TABLE IF NOT EXISTS locks (height INTEGER PRIMARY KEY, bytes BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS pending (seq INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE, bytes BLOB NOT NULL);";
 
-const DB_VERSION: i64 = 4;
+const JSON_DB: i64 = 4;
+const DB_VERSION: i64 = 5;
+const CERTIFICATES: &str = "CREATE TABLE IF NOT EXISTS certificates (
+    height INTEGER PRIMARY KEY, bytes BLOB NOT NULL, receipt_ids BLOB
+)";
+
+fn packed(db: &Connection) -> Result<bool> {
+    Ok(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == DB_VERSION)
+}
+
 const KEY_CACHE: usize = 64;
 const PENDING_LIMIT: i64 = 2048;
 const PENDING_BYTES: i64 = 32 * 1024 * 1024;
@@ -325,7 +335,7 @@ fn stored_header(db: &Connection, height: u64) -> Result<Option<Header>> {
     struct Projection {
         header: Header,
     }
-    let sql = if height != 0 && body_window(db)?.is_some() {
+    let sql = if height != 0 && (packed(db)? || body_window(db)?.is_some()) {
         "SELECT bytes FROM certificates WHERE height=?"
     } else {
         "SELECT bytes FROM blocks WHERE height=?"
@@ -402,7 +412,7 @@ impl Ledger {
         setup(&db)?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(
-            version == 0 || version == DB_VERSION,
+            matches!(version, 0 | JSON_DB | DB_VERSION),
             "incompatible database version. Protocol 2 uses a fresh ML-DSA chain"
         );
         db.pragma_update(None, "journal_mode", "WAL")?;
@@ -500,7 +510,12 @@ impl Ledger {
             )?;
             set_metadata(&tx, "genesis", &genesis)?;
         }
-        tx.pragma_update(None, "user_version", DB_VERSION)?;
+        // A schema 4 node can continue using its original JSON database.
+        // Only newly created nodes opt in to compact records.
+        if version != JSON_DB {
+            tx.execute_batch(CERTIFICATES)?;
+            tx.pragma_update(None, "user_version", DB_VERSION)?;
+        }
         tx.commit()?;
         Ok(Self {
             db,
@@ -522,7 +537,7 @@ impl Ledger {
         setup(&db)?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(
-            version == DB_VERSION,
+            matches!(version, JSON_DB | DB_VERSION),
             "database is uninitialized or belongs to another protocol version"
         );
         let genesis: Genesis = metadata(&db, "genesis")?;
@@ -556,11 +571,7 @@ impl Ledger {
             head.height == 0,
             "configure body retention before the first block"
         );
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS certificates (
-            height INTEGER PRIMARY KEY, bytes BLOB NOT NULL, receipt_ids BLOB
-        )",
-        )?;
+        db.execute_batch(CERTIFICATES)?;
         set_metadata(&db, "body_window", &count)?;
         db.commit()?;
         Ok(())
@@ -588,6 +599,17 @@ impl Ledger {
         merkle::list(&self.db, "bond")
     }
     pub fn block(&self, height: u64) -> Result<Option<Block>> {
+        if height != 0 && packed(&self.db)? {
+            let mut query = self.db.prepare_cached(
+                "SELECT c.bytes, b.bytes FROM blocks b JOIN certificates c USING(height) WHERE b.height=?"
+            )?;
+            let mut rows = query.query([i64::try_from(height)?])?;
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            let cert = serde_json::from_slice(row.get_ref(0)?.as_blob()?)?;
+            return Ok(Some(storage::block(cert, row.get_ref(1)?.as_blob()?)?));
+        }
         load_row(
             &self.db,
             "SELECT bytes FROM blocks WHERE height=?",
@@ -608,7 +630,7 @@ impl Ledger {
             final_round: u32,
             next_committee: Option<ValidatorSet>,
         }
-        let sql = if body_window(&self.db)?.is_some() {
+        let sql = if packed(&self.db)? || body_window(&self.db)?.is_some() {
             "SELECT bytes FROM certificates WHERE height>=? ORDER BY height LIMIT ?"
         } else {
             "SELECT bytes FROM blocks WHERE height>=? ORDER BY height LIMIT ?"
@@ -629,7 +651,15 @@ impl Ledger {
         Ok(headers)
     }
     pub fn receipt(&self, id: Id) -> Result<Option<Receipt>> {
-        load_row(&self.db, "SELECT bytes FROM receipts WHERE id=?", id)
+        read_receipt(&self.db, id, packed(&self.db)?)
+    }
+    pub(crate) fn receipts(&self, ids: &[Id]) -> Result<Vec<Option<Receipt>>> {
+        ensure!(ids.len() <= MAX_BLOCK_TXS, "too many receipt lookups");
+        let db = self.db.unchecked_transaction()?;
+        let compact = packed(&db)?;
+        ids.iter()
+            .map(|&id| read_receipt(&db, id, compact))
+            .collect()
     }
     pub fn account(&self, a: Id) -> Result<Account> {
         account(&Trie::new(&self.db), self.head()?.state_root, a)
@@ -1383,19 +1413,39 @@ fn load_row<T: DeserializeOwned>(
     let bytes: Option<Vec<u8>> = db.query_row(sql, [id], |r| r.get(0)).optional()?;
     bytes.map(|v| Ok(serde_json::from_slice(&v)?)).transpose()
 }
+fn read_receipt(db: &Connection, id: Id, compact: bool) -> Result<Option<Receipt>> {
+    let mut stmt = db.prepare_cached("SELECT bytes FROM receipts WHERE id=?")?;
+    let mut rows = stmt.query([id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let bytes = row.get_ref(0)?.as_blob()?;
+    Ok(Some(if compact {
+        storage::receipt(id, bytes)?
+    } else {
+        serde_json::from_slice(bytes)?
+    }))
+}
+
 fn store_block(db: &Connection, block: &Block) -> Result<()> {
     db.execute(
         "INSERT INTO blocks(height,bytes) VALUES(?,?)",
         params![
             i64::try_from(block.header.height)?,
-            serde_json::to_vec(block)?
+            if block.header.height != 0 && packed(db)? {
+                storage::body(block)?
+            } else {
+                serde_json::to_vec(block)?
+            }
         ],
     )?;
     set_metadata(db, "head", &block.header)
 }
 fn commit_block(db: &Connection, block: &Block, receipts: &[Receipt]) -> Result<()> {
     store_block(db, block)?;
-    if let Some(window) = body_window(db)? {
+    let compact = packed(db)?;
+    let window = body_window(db)?;
+    if compact || window.is_some() {
         retain_history(db, block, receipts, window)?;
     }
     if let Some(next) = &block.next_committee {
@@ -1404,7 +1454,12 @@ fn commit_block(db: &Connection, block: &Block, receipts: &[Receipt]) -> Result<
     {
         let mut stmt = db.prepare_cached("INSERT INTO receipts(id,bytes) VALUES(?,?)")?;
         for r in receipts {
-            stmt.execute(params![r.hash, serde_json::to_vec(r)?])?;
+            let bytes = if compact {
+                storage::outcome(r)?
+            } else {
+                serde_json::to_vec(r)?
+            };
+            stmt.execute(params![r.hash, bytes])?;
         }
     }
     db.execute("DELETE FROM pending", [])?;
@@ -1416,10 +1471,15 @@ fn commit_block(db: &Connection, block: &Block, receipts: &[Receipt]) -> Result<
 
 // In the same SQLite transaction as finality, expire just one old body and
 // its receipts. The compact ID list avoids decoding a multi-MiB old block.
-fn retain_history(db: &Connection, block: &Block, receipts: &[Receipt], window: u64) -> Result<()> {
+fn retain_history(
+    db: &Connection,
+    block: &Block,
+    receipts: &[Receipt],
+    window: Option<u64>,
+) -> Result<()> {
     let height = block.header.height;
     let certificate = CertifiedHeader::try_from(block)?;
-    let ids: Vec<u8> = receipts.iter().flat_map(|r| r.hash.0).collect();
+    let ids: Option<Vec<u8>> = window.map(|_| receipts.iter().flat_map(|r| r.hash.0).collect());
     db.execute(
         "INSERT INTO certificates(height,bytes,receipt_ids) VALUES(?,?,?)",
         params![
@@ -1428,7 +1488,9 @@ fn retain_history(db: &Connection, block: &Block, receipts: &[Receipt], window: 
             ids
         ],
     )?;
-    if height > window {
+    if let Some(window) = window
+        && height > window
+    {
         let expired = i64::try_from(height - window)?;
         let old: Vec<u8> = db.query_row(
             "SELECT receipt_ids FROM certificates WHERE height=?",

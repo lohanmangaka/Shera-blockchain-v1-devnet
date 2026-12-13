@@ -21,6 +21,8 @@ pub mod light;
 pub mod network;
 pub mod staking;
 pub mod state_proof;
+#[cfg(feature = "node")]
+mod storage;
 #[cfg(feature = "light")]
 pub mod transport;
 #[cfg(feature = "node")]

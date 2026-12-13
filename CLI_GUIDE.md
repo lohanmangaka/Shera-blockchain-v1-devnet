@@ -4,6 +4,8 @@ Install with `cargo install --locked --path .` or use `target/release/shera` aft
 
 ## Standalone ledger
 
+The standalone defaults are built into the CLI. With no local configuration it uses `shera-dev`, `data/shera.db` and loopback port 30303. A local `config.toml` overrides these defaults. Generated multi-validator configurations are specific to their devnet.
+
 ```bash
 shera init --chain-id my-devnet --export-genesis genesis.json
 shera wallet create --name alice
@@ -16,6 +18,10 @@ shera query status
 A recipient can be a local wallet name or a 32-byte hex address. The wallet directory defaults to the database filename plus `.keys`. `shera wallet public-key` prints the ML-DSA-44 verification key. `shera wallet key-id` prints its 32-byte fingerprint for policies and issuer trust, and `shera wallet address` prints the account address. Use `shera wallet export --name alice --out alice.key` and `shera wallet import --name alice --file alice.key` when moving keys. On Unix the CLI creates secret files with mode `0600`.
 
 For a smaller local history, pass `--retain-blocks 128` to `shera init` or `shera devnet` at genesis. The node still verifies every block. It retains the latest 128 bodies and receipts along with genesis, header certificates and historical Merkle nodes. Old bodies and receipts expire automatically. Keep at least one archival peer for full synchronization from earlier heights. Omitting the flag creates an archive.
+
+New databases use schema 5. Existing schema 4 nodes continue to read and write JSON records. To obtain compact storage for an existing chain, initialize a separate observer with the same genesis and sync it from an archive. Verify the certified head and balances before retiring an old observer. Keep the original voting database with its validator key to preserve outstanding votes and locks. Older binaries cannot open a schema 5 database.
+
+For batch settlement, send a JSON array of up to 1,024 transaction IDs to `POST /v1/receipts`. The response is an array in request order from one SQLite snapshot. A missing or expired receipt gives `null` at its position. A receipt query is a convenience for a trusted node. Use certified state proofs to check balances independently.
 
 ```bash
 shera token create --name "Alice Token" --symbol ALC --decimals 6 --supply 1000 --from alice

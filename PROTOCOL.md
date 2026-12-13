@@ -73,7 +73,11 @@ An exit takes effect at an epoch boundary. The minimum withdrawal delay starts w
 
 The proposer sends the full proposal for the prevote. Peers cache the verified proposal for that height and round. Precommit and commit requests can then carry the proposal reference and certificates, with full payload fallback after a cache miss.
 
-The batch submission endpoint checks every signed envelope against a single finalized parent and admits the batch with one durable SQLite commit. Proposers also merge peer queues in batches. Single-validator staked devnets finalize empty blocks so epoch elections proceed when traffic is idle.
+The batch submission endpoint checks every signed envelope against a single finalized parent and admits the batch with one durable SQLite commit. Proposers merge pending queues from peers reporting the same parent, fetching at most two large replies at a time. Single-validator staked devnets finalize empty blocks so epoch elections proceed when traffic is idle.
+
+An isolated fixed validator can handle a scheduled round in one SQLite transaction when the height has no outstanding proposal, vote or lock. It checks a prevote quorum, verifies the certified block and commits the two vote records, state changes, block and receipts together. No intermediate signature leaves the process. A reservation, staking or configured peers select the ordinary network protocol.
+
+Wallet simulation runs in order and releases its snapshot before signing. Batches of at least 32 transactions can use a second CPU for signing. Compact single-signature batches with up to 64 distinct registered keys can also use two CPUs during validation. A bounded process-local cache remembers at most 4,096 successful wallet signature checks. The digest includes the ML-DSA context, full public key, message and signature. Admission and execution recheck wallet policy and key ownership. Voting and proof verification are independent of the cache.
 
 Admission is atomic. Inclusion is per transaction. Invalid or over-budget candidates can be skipped. Every envelope in the old pending queue expires on finalization. A client must re-quote and sign again at the new parent for any missing receipts.
 
@@ -83,7 +87,13 @@ The proposing validator can reuse its own executed transition when the committed
 
 Light clients pin genesis, follow the finality chain with header signatures and verify paths against the certified roots. Full observers fetch full blocks and also check their state transitions and proofs.
 
-Light sync requests up to four certified headers per round trip and verifies each in order, including any committee handoff. Archive nodes decode the certificate fields from stored blocks. Earlier protocol 2 peers remain compatible through individual header requests.
+Light sync requests up to four certified headers per round trip and verifies each in order, including any committee handoff. Earlier protocol 2 peers remain compatible through individual header requests.
+
+## Local storage
+
+Execution keeps the latest serialized value for each changed state key. A candidate can undo its own writes, including repeated writes to one key. Parent signer lookups and registry reads remain anchored to their original roots. After fees and any epoch transition the node inserts final values in key order into the authenticated trie. Wallet previews discard their changes.
+
+New databases use SQLite schema 5. After genesis, a separate table holds each certified header so light sync avoids reading transaction bodies. The body uses Postcard with shared anchor roots and raw signatures, wallet keys and proof bytes. Calls and swaps have compact binary fields. Less frequent actions retain their JSON representation. Receipt IDs are stored as index keys. Loading a block reconstructs the original envelope and checks the body commitments. The wire representation and protocol identifiers are unchanged. Existing schema 4 databases keep their original encoding and remain writable.
 
 At height zero an operator can configure a local body window. This stores compact certificates separately and expires one old block body and its indexed receipts in the same transaction as each new commit once the window fills. Genesis, votes, certified headers and Merkle nodes remain available. Old transaction lookups require an archive. Light sync and historical Merkle proofs remain available from the node. SQLite can reuse freed pages. Header and state history continue to grow.
 

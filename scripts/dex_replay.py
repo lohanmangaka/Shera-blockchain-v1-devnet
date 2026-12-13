@@ -6,12 +6,20 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import resource
 import socket
 import sqlite3
 import subprocess
 import time
 import urllib.error
 import urllib.request
+
+
+def child_cpu():
+    # During sync the serving peer is still running. Only the completed
+    # client contributes to this delta, including both verification threads.
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
 
 
 def database_size(path):
@@ -90,9 +98,11 @@ def main():
         "--retain-blocks", args.retain_blocks)
     run(binary, "light", "init", "--genesis", genesis, "--checkpoint", checkpoint)
     with observer(database) as (peer, archived):
+        cpu = child_cpu()
         start = time.monotonic()
         full = json.loads(run(binary, "--db-path", replica, "node", "sync", "--peer", peer))
         full_seconds = time.monotonic() - start
+        full_cpu = child_cpu() - cpu
         if full != archived:
             raise RuntimeError("full replay diverged from the archive")
 
@@ -102,10 +112,12 @@ def main():
         raise RuntimeError("retention window mismatch")
     # The light client sees only the restarted replica, including pruned heights.
     with observer(replica) as (peer, restarted):
+        cpu = child_cpu()
         start = time.monotonic()
         synced = json.loads(run(light, "--checkpoint", checkpoint, "sync", "--peer", peer,
                                 "--max-headers", 4096))
         light_seconds = time.monotonic() - start
+        light_cpu = child_cpu() - cpu
         if synced != archived or restarted != archived:
             raise RuntimeError("light or restarted full node disagrees with the archive")
         wallet = (binary, "--config", network / "config.toml", "wallet")
@@ -122,6 +134,7 @@ def main():
         "archive": stored, "replica": retained, "height": archived["height"],
         "swaps": source["transactions_finalized"], "state_root": archived["state_root"],
         "full_sync_seconds": round(full_seconds, 3), "light_sync_seconds": round(light_seconds, 3),
+        "full_sync_cpu_seconds": round(full_cpu, 3), "light_sync_cpu_seconds": round(light_cpu, 3),
         "verified_token_balances": 2 * source["traders"],
     }
     (work / "results.json").write_text(json.dumps(result, indent=2) + "\n")

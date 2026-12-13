@@ -1349,6 +1349,9 @@ impl Ledger {
             )?;
             let mut lookup = db.prepare_cached("SELECT bytes FROM pending WHERE id=?")?;
             let mut insert = db.prepare_cached("INSERT INTO pending(id,bytes) VALUES(?,?)")?;
+            if !skip_invalid && count == 0 {
+                ex.verify_batch_signatures(txs)?;
+            }
             for tx in txs {
                 let checked = (|| -> Result<_> {
                     ensure!(tx.intent.anchor == anchor, "stale transaction anchor");
@@ -1438,25 +1441,37 @@ fn sign_ordered_batch(
         Ok(bytes)
     }
     ensure!(batch.len() == signing.len(), "missing batch signing key");
-    let bytes = if batch.len() >= 32
-        && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
-    {
+    let bytes = if parallel_batch(batch.len()) {
         let half = batch.len() / 2;
         let (left, right) = batch.split_at_mut(half);
         let (first, last) = signing.split_at(half);
-        std::thread::scope(|scope| -> Result<usize> {
-            let worker = std::thread::Builder::new().spawn_scoped(scope, || sign(left, first))?;
+        let parallel = std::thread::scope(|scope| -> Result<Option<usize>> {
+            let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, || sign(left, first))
+            else {
+                return Ok(None);
+            };
             let local = sign(right, last);
-            Ok(worker
-                .join()
-                .map_err(|_| anyhow::anyhow!("signing worker failed"))??
-                + local?)
-        })?
+            Ok(Some(
+                worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("signing worker failed"))??
+                    + local?,
+            ))
+        })?;
+        match parallel {
+            Some(bytes) => bytes,
+            None => sign(batch, signing)?,
+        }
     } else {
         sign(batch, signing)?
     };
     ensure!(bytes <= budget, "batch exceeds block byte budget");
     Ok(())
+}
+
+fn parallel_batch(count: usize) -> bool {
+    (32..=MAX_BLOCK_TXS).contains(&count)
+        && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
 }
 
 fn vote_at(db: &Connection, height: i64, round: u32, phase: Phase) -> Result<Option<Id>> {
@@ -1745,6 +1760,59 @@ impl Execution<'_> {
             self.key_cache.borrow_mut().insert(id, k.clone());
         }
         Ok(key)
+    }
+    // A batch of compact wallet references can be checked before ordered
+    // execution. Only positive signature results are reused. Both admission
+    // and replay still check authorization against the relevant account.
+    fn verify_batch_signatures(&self, txs: &[SignedTx]) -> Result<()> {
+        if !parallel_batch(txs.len()) {
+            return Ok(());
+        }
+        let mut keys = HashMap::new();
+        for tx in txs {
+            let [approval] = tx.approvals.as_slice() else {
+                return Ok(());
+            };
+            if tx.intent.anchor != self.anchor
+                || approval.public_key.is_some()
+                || tx.policy_proof.is_some()
+                || !matches!(
+                    tx.action_proof,
+                    ActionProof::None | ActionProof::PublicExecution
+                )
+            {
+                return Ok(());
+            }
+            if keys.len() == KEY_CACHE && !keys.contains_key(&approval.key) {
+                return Ok(());
+            }
+            if let std::collections::hash_map::Entry::Vacant(entry) = keys.entry(approval.key) {
+                let Some(key) = self.parent_key(approval.key)? else {
+                    return Ok(());
+                };
+                entry.insert(key);
+            }
+        }
+        let verify = |chunk: &[SignedTx]| -> Result<()> {
+            for tx in chunk {
+                let approval = &tx.approvals[0];
+                keys[&approval.key].verify_wallet(tx.authorization()?, &approval.signature)?;
+            }
+            Ok(())
+        };
+        let (first, last) = txs.split_at(txs.len() / 2);
+        std::thread::scope(|scope| -> Result<()> {
+            let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, || verify(last))
+            else {
+                // The ordinary sequential checks remain authoritative.
+                return Ok(());
+            };
+            let local = verify(first);
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("verification worker failed"))??;
+            local
+        })
     }
     fn apply(
         &self,
@@ -2302,6 +2370,7 @@ fn validate_transition(
     let tree = Trie::new(db);
     tree.stage_state(&mut roots.state);
     let ex = Execution::new(&tree, g, parent, block.header.producer, block.header.time)?;
+    ex.verify_batch_signatures(&block.transactions)?;
     let mut gas = 0;
     let mut receipts = Vec::new();
     let mut transfers = Vec::new();

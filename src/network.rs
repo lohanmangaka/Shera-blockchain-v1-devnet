@@ -1,6 +1,6 @@
 //! Peer synchronization, certificate collection and versioned JSON RPC.
 pub use crate::light::LightClient;
-use crate::transport::{MAX_ROUND_BYTES, post_bytes, read_body, url};
+use crate::transport::{MAX_ROUND_BYTES, get_bounded, post_bytes, read_body, url};
 pub use crate::transport::{agent, get, post};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -30,6 +30,7 @@ use crate::{
 const MAX_PEERS: usize = 32;
 const CLOCK_SKEW: u64 = 3_000;
 const ROUND_MILLIS: u64 = 12_000;
+const HEAD_BYTES: usize = 4096;
 
 fn active_round(parent: &Header, g: &Genesis, time: u64) -> Option<u32> {
     let first = parent.time.checked_add(g.block_millis.max(50))?;
@@ -56,7 +57,7 @@ pub fn now() -> Result<u64> {
     )?)
 }
 pub fn synchronize(ledger: &mut Ledger, client: &Agent, peer: &str) -> Result<Header> {
-    let target: Header = get(client, peer, "head")?;
+    let target: Header = get_bounded(client, peer, "head", HEAD_BYTES)?;
     synchronize_to(ledger, client, peer, target)
 }
 fn synchronize_to(
@@ -329,12 +330,15 @@ fn tick(
     let me = key.map(public);
     let initial_peers = active_peers(peers, &ledger.committee()?, me);
     let mut offers = ask_peers(&initial_peers, |peer| {
-        Ok((peer.to_owned(), get::<Header>(client, peer, "head")?))
+        Ok((
+            peer.to_owned(),
+            get_bounded::<Header>(client, peer, "head", HEAD_BYTES)?,
+        ))
     });
     offers.sort_by_key(|(_, h)| std::cmp::Reverse(h.height));
-    for (peer, head) in offers {
+    for (peer, head) in &offers {
         if head.height > ledger.head()?.height {
-            let _ = synchronize_to(ledger, client, &peer, head);
+            let _ = synchronize_to(ledger, client, peer, head.clone());
         }
     }
     let Some(key) = key else { return Ok(()) };
@@ -350,8 +354,13 @@ fn tick(
         return Ok(());
     }
     // A response can be an entire block. Bound simultaneous large
-    // responses independently of committee size.
-    for pair in peers.chunks(2) {
+    // responses independently of committee size. Only a peer on our
+    // parent can have a usable pending transaction or lock for this round.
+    let ready: Vec<_> = offers
+        .into_iter()
+        .filter_map(|(peer, tip)| (tip == head && peers.contains(&peer)).then_some(peer))
+        .collect();
+    for pair in ready.chunks(2) {
         for txs in ask_peers(pair, |peer| get::<Vec<SignedTx>>(client, peer, "pending")) {
             ledger.import_pending(&txs)?;
         }
@@ -380,7 +389,7 @@ fn tick(
         consider(local);
     }
     if round > 0 {
-        for pair in peers.chunks(2) {
+        for pair in ready.chunks(2) {
             for locked in ask_peers(pair, |peer| {
                 get::<Option<LockedBlock>>(client, peer, "lock")
             })

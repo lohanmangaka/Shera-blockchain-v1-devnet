@@ -60,11 +60,18 @@ pub fn post_bytes<T: DeserializeOwned>(
     path: &str,
     data: &[u8],
 ) -> Result<T> {
+    // These responses contain one registered vote or one identifier. Do
+    // not allocate a block-sized buffer per peer during quorum collection.
+    let response_limit = match path {
+        "prevote" | "precommit" | "precommit-ref" => 8192,
+        "commit" | "commit-ref" => 128,
+        _ => MAX_ROUND_BYTES,
+    };
     let request = client
         .post(url(peer, path)?)
         .header("content-type", "application/json");
     match request.send(data) {
-        Ok(r) => read_body(r.into_body().into_reader(), MAX_ROUND_BYTES),
+        Ok(r) => read_body(r.into_body().into_reader(), response_limit),
         Err(e) => Err(e.into()),
     }
 }

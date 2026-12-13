@@ -139,6 +139,19 @@ fn public_calls_execute_in_order_and_replay_on_an_independent_validator() {
     assert_eq!(l.head().unwrap(), observer.head().unwrap());
     assert_eq!(observer.slot(id, wallet(alice), 2).unwrap(), 12);
     assert!(l.enqueue_batch(&batch).is_err());
+    let batch = l
+        .prepare_public_calls(id, &signers, (0..33).map(|_| increment(1)).collect())
+        .unwrap();
+    assert!(batch.iter().all(|t| t.approvals[0].public_key.is_none()));
+    let mut corrupt = batch.clone();
+    corrupt[32].approvals = corrupt[0].approvals.clone();
+    assert!(l.enqueue_batch(&corrupt).is_err());
+    assert!(l.pending().unwrap().is_empty());
+    assert_eq!(l.enqueue_batch(&batch).unwrap().len(), 33);
+    assert!(l.enqueue_batch(&corrupt).is_err());
+    let (block, _) = l.seal(&v, batch).unwrap();
+    observer.accept(&block).unwrap();
+    assert_eq!(observer.slot(id, wallet(alice), 2).unwrap(), 45);
     let mut keys = vec![public(alice), public(&key(5))];
     keys.sort();
     let policy = prepare(

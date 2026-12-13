@@ -22,7 +22,10 @@ impl FromStr for Id {
 }
 impl Serialize for Id {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_str(self)
+        let mut buf = [0u8; 66];
+        buf[..2].copy_from_slice(b"0x");
+        hex::encode_to_slice(self.0, &mut buf[2..]).expect("fixed identifier length");
+        s.serialize_str(std::str::from_utf8(&buf).expect("hexadecimal ASCII"))
     }
 }
 impl<'de> Deserialize<'de> for Id {

@@ -856,14 +856,17 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     atomic_json(path, value, false)
 }
 fn atomic_json(path: &Path, value: &impl Serialize, replace: bool) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(value)?;
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(&bytes)?;
-    file.write_all(b"\n")?;
+    {
+        let mut out = std::io::BufWriter::new(&mut file);
+        serde_json::to_writer(&mut out, value)?;
+        out.write_all(b"\n")?;
+        out.flush()?;
+    }
     file.as_file().sync_all()?;
     if replace {
         file.persist(path)?;

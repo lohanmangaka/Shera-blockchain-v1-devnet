@@ -139,6 +139,24 @@ fn public_calls_execute_in_order_and_replay_on_an_independent_validator() {
     assert_eq!(l.head().unwrap(), observer.head().unwrap());
     assert_eq!(observer.slot(id, wallet(alice), 2).unwrap(), 12);
     assert!(l.enqueue_batch(&batch).is_err());
+    let mut keys = vec![public(alice), public(&key(5))];
+    keys.sort();
+    let policy = prepare(
+        &l,
+        alice,
+        Action::SetPolicy {
+            policy: Some(Policy {
+                keys,
+                threshold: 2,
+                template: None,
+            }),
+        },
+    );
+    l.seal(&v, vec![policy]).unwrap();
+    assert!(
+        l.prepare_public_calls(id, &signers, vec![increment(1)])
+            .is_err()
+    );
 }
 
 #[test]

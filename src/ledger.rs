@@ -942,8 +942,8 @@ impl Ledger {
         let ex = Execution::new(&tree, &self.genesis, &head, Id::default(), head.time)?;
         let fee_cap = Amount(ex.base_fee.checked_mul(2).context("fee cap overflow")?);
         let mut batch = Vec::with_capacity(calls.len());
+        let mut signing = Vec::with_capacity(calls.len());
         let mut gas = 0;
-        let mut bytes = 0;
         for (signer, mut action) in calls {
             let key = keys.get(signer).context("unknown signer index")?;
             let sender = address(public(key));
@@ -975,11 +975,12 @@ impl Ledger {
             };
             gas += gas_limit;
             ensure!(gas <= BLOCK_GAS_LIMIT, "batch exceeds block gas limit");
-            let mut tx = SignedTx {
+            let sender_account = account(&tree, roots.state, sender)?;
+            let tx = SignedTx {
                 intent: Intent {
                     anchor: ex.anchor.clone(),
                     sender,
-                    nonce: account(&tree, roots.state, sender)?.nonce,
+                    nonce: sender_account.nonce,
                     gas_limit,
                     fee_cap,
                     tip: Amount(0),
@@ -989,19 +990,25 @@ impl Ledger {
                 approvals: Vec::new(),
                 policy_proof: None,
             };
-            let mut signature = Approval::new(key, tx.authorization()?);
-            if ex.parent_key(signature.key)?.is_none() {
-                signature = signature.with_public_key(key);
+            // The wallet's private scratch state is discarded. Only calls
+            // and swaps can enter here. Neither can replace the signer policy.
+            if let Some(policy) = &sender_account.policy {
+                ensure!(
+                    policy.threshold == 1 && policy.keys.binary_search(&public(key)).is_ok(),
+                    "batch signer cannot satisfy wallet policy"
+                );
             }
-            tx.approvals.push(signature);
-            bytes += encoded_len(&tx)? + 160;
-            ensure!(
-                bytes <= body_budget(head.protocol),
-                "batch exceeds block byte budget"
-            );
-            ex.apply(&mut roots, &tx, false)?;
+            tx.intent.action.validate_shape()?;
+            tx.intent.action.check_protocol(head.protocol)?;
+            ex.execute(&mut roots, &tx, sender_account, false)?;
+            signing.push((key, ex.parent_key(public(key))?.is_none()));
             batch.push(tx);
         }
+        // No SQLite snapshot or mutable VM state is needed for signing.
+        drop(ex);
+        drop(tree);
+        drop(db);
+        sign_ordered_batch(&mut batch, &signing, body_budget(head.protocol))?;
         Ok(batch)
     }
 
@@ -1409,6 +1416,49 @@ impl Ledger {
         Ok(ids)
     }
 }
+// Keep the caller as a worker and use at most one additional core. Each
+// chunk writes disjoint slots so completion order cannot change the batch.
+fn sign_ordered_batch(
+    batch: &mut [SignedTx],
+    signing: &[(&SigningKey, bool)],
+    budget: usize,
+) -> Result<()> {
+    fn sign(txs: &mut [SignedTx], keys: &[(&SigningKey, bool)]) -> Result<usize> {
+        let mut bytes = 0;
+        for (tx, &(key, include_key)) in txs.iter_mut().zip(keys) {
+            let message = tx.authorization()?;
+            let mut approval = Approval::new(key, message);
+            approval.verify_with_key(key.verifying_key(), message)?;
+            if include_key {
+                approval = approval.with_public_key(key);
+            }
+            tx.approvals.push(approval);
+            bytes += encoded_len(tx)? + 160;
+        }
+        Ok(bytes)
+    }
+    ensure!(batch.len() == signing.len(), "missing batch signing key");
+    let bytes = if batch.len() >= 32
+        && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+    {
+        let half = batch.len() / 2;
+        let (left, right) = batch.split_at_mut(half);
+        let (first, last) = signing.split_at(half);
+        std::thread::scope(|scope| -> Result<usize> {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, || sign(left, first))?;
+            let local = sign(right, last);
+            Ok(worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("signing worker failed"))??
+                + local?)
+        })?
+    } else {
+        sign(batch, signing)?
+    };
+    ensure!(bytes <= budget, "batch exceeds block byte budget");
+    Ok(())
+}
+
 fn vote_at(db: &Connection, height: i64, round: u32, phase: Phase) -> Result<Option<Id>> {
     Ok(db
         .query_row(
@@ -1702,26 +1752,38 @@ impl Execution<'_> {
         tx: &SignedTx,
         proposing: bool,
     ) -> Result<(Receipt, Option<Transfer>)> {
+        let i = &tx.intent;
+        ensure!(
+            i.anchor == self.anchor,
+            "transaction is bound to another parent"
+        );
+        i.action.check_protocol(self.genesis.protocol)?;
+        i.action.validate_shape()?;
+        let account = account(self.tree, roots.state, i.sender)?;
+        ensure!(account.nonce == i.nonce, "invalid wallet nonce");
+        tx.verify_approvals(&account, |id| self.parent_key(id))?;
+        self.execute(roots, tx, account, proposing)
+    }
+
+    // Consensus always enters through apply. Wallet previews use only their
+    // own read snapshot and sign the complete ordered result before returning.
+    fn execute(
+        &self,
+        roots: &mut Roots,
+        tx: &SignedTx,
+        mut a: Account,
+        proposing: bool,
+    ) -> Result<(Receipt, Option<Transfer>)> {
         let Self {
             tree,
             genesis,
             parent,
             producer,
             time,
-            ref anchor,
             base_fee,
             ..
         } = *self;
         let i = &tx.intent;
-        ensure!(
-            &i.anchor == anchor,
-            "transaction is bound to another parent"
-        );
-        i.action.check_protocol(genesis.protocol)?;
-        i.action.validate_shape()?;
-        let mut a = account(tree, roots.state, i.sender)?;
-        ensure!(a.nonce == i.nonce, "invalid wallet nonce");
-        tx.verify_approvals(&a, |id| self.parent_key(id))?;
         match (a.policy.as_ref().and_then(|p| p.template), &tx.policy_proof) {
             (Some(id), Some(stark)) => {
                 let t = template(tree, parent.registry_root, id)?;

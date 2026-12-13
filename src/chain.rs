@@ -1024,13 +1024,16 @@ mod node {
             let message = self.authorization()?;
             let approvals = checked_approvals(&self.approvals, 8)?;
             let mut verify = |approval: &Approval| -> Result<()> {
-                if let Some(key) = &approval.public_key {
-                    approval.verify_with_key(key, message)
+                let resolved;
+                let key = if let Some(key) = &approval.public_key {
+                    key
                 } else {
-                    let key = resolve(approval.key)?
+                    resolved = resolve(approval.key)?
                         .ok_or_else(|| anyhow::anyhow!("unregistered wallet key"))?;
-                    approval.verify_with_key(&key, message)
-                }
+                    &resolved
+                };
+                ensure!(approval.key == key.id(), "signer key fingerprint mismatch");
+                key.verify_wallet(message, &approval.signature)
             };
             match &account.policy {
                 Some(policy) => {

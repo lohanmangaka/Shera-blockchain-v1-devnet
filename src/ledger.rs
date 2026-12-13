@@ -907,6 +907,7 @@ impl Ledger {
         let tree = Trie::new(&db);
         let head: Header = metadata(&db, "head")?;
         let mut roots = Roots::from(&head);
+        tree.stage_state(&mut roots.state);
         // Public calls carry no priority fee and cannot read time or producer.
         let ex = Execution::new(&tree, &self.genesis, &head, Id::default(), head.time)?;
         let fee_cap = Amount(ex.base_fee.checked_mul(2).context("fee cap overflow")?);
@@ -2120,6 +2121,7 @@ fn validate_transition(
 ) -> Result<Transition> {
     let mut roots = Roots::from(parent);
     let tree = Trie::new(db);
+    tree.stage_state(&mut roots.state);
     let ex = Execution::new(&tree, g, parent, block.header.producer, block.header.time)?;
     let mut gas = 0;
     let mut receipts = Vec::new();
@@ -2155,6 +2157,7 @@ fn validate_transition(
         block.header.time,
         current,
     )?;
+    tree.finish_state(&mut roots.state)?;
     ensure!(
         next == block.next_committee,
         "committee announcement differs from bonded state"
@@ -2202,6 +2205,7 @@ fn assemble(
     );
     let mut roots = Roots::from(parent);
     let tree = Trie::new(db);
+    tree.stage_state(&mut roots.state);
     let ex = Execution::new(&tree, g, parent, public(key), now)?;
     let mut chosen = Vec::new();
     let mut receipts = Vec::new();
@@ -2269,6 +2273,7 @@ fn assemble(
         now,
         current,
     )?;
+    tree.finish_state(&mut roots.state)?;
     let validators = current.id()?;
     let next_validators = next_committee
         .as_ref()

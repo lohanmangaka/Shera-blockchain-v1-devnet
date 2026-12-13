@@ -88,6 +88,16 @@ pub(crate) struct Trie<'a> {
     db: &'a Connection,
     cache: RefCell<NodeCache>,
     listings: RefCell<Vec<Listing>>,
+    state: RefCell<Option<PendingState>>,
+}
+// One mutable view per execution. Parent-key lookups and the circuit registry
+// still use their real roots. No intermediate state root is ever certified.
+type UndoLog = Vec<(Id, Option<Vec<u8>>)>;
+struct PendingState {
+    parent: Id,
+    view: Id,
+    values: BTreeMap<Id, Vec<u8>>,
+    undo: Option<UndoLog>,
 }
 #[derive(Default)]
 struct NodeCache {
@@ -117,7 +127,27 @@ impl<'a> Trie<'a> {
             db,
             cache: RefCell::default(),
             listings: RefCell::default(),
+            state: RefCell::default(),
         }
+    }
+    pub fn stage_state(&self, root: &mut Id) {
+        let view = crate::types::hash("Shera local pending state", &[&root.0]);
+        self.state.replace(Some(PendingState {
+            parent: *root,
+            view,
+            values: BTreeMap::new(),
+            undo: None,
+        }));
+        *root = view;
+    }
+    pub fn finish_state(&self, root: &mut Id) -> Result<()> {
+        let state = self.state.take().expect("state was staged");
+        anyhow::ensure!(*root == state.view, "unexpected state view");
+        *root = state.parent;
+        for (key, bytes) in state.values {
+            *root = self.put(*root, key, &bytes)?.0;
+        }
+        Ok(())
     }
     fn node(&self, id: Id) -> Result<Rc<Node>> {
         if let Some(cached) = self.cache.borrow().nodes.get(&id) {
@@ -144,13 +174,29 @@ impl<'a> Trie<'a> {
         }
         id
     }
+    /// Only the current candidate can be rolled back. Starting the next
+    /// candidate commits the previous one to this in-memory view.
     pub fn checkpoint(&self) -> Checkpoint {
+        if let Some(state) = self.state.borrow_mut().as_mut() {
+            state.undo.get_or_insert_with(Vec::new).clear();
+        }
         Checkpoint {
             nodes: self.cache.borrow().new_ids.len(),
             listings: self.listings.borrow().len(),
         }
     }
     pub fn rollback(&self, to: Checkpoint) {
+        if let Some(state) = self.state.borrow_mut().as_mut()
+            && let Some(undo) = &mut state.undo
+        {
+            for (key, old) in undo.drain(..).rev() {
+                if let Some(bytes) = old {
+                    state.values.insert(key, bytes);
+                } else {
+                    state.values.remove(&key);
+                }
+            }
+        }
         let mut cache = self.cache.borrow_mut();
         let tail = cache.new_ids.split_off(to.nodes);
         for id in tail {
@@ -213,10 +259,23 @@ impl<'a> Trie<'a> {
         })
     }
     pub fn insert(&self, root: &mut Id, key: Id, value: &[u8]) -> Result<()> {
+        if let Some(state) = self.state.borrow_mut().as_mut().filter(|s| s.view == *root) {
+            let old = state.values.insert(key, value.to_vec());
+            if let Some(undo) = &mut state.undo {
+                undo.push((key, old));
+            }
+            return Ok(());
+        }
         *root = self.put(*root, key, value)?.0;
         Ok(())
     }
     pub fn lookup(&self, mut root: Id, key: Id) -> Result<Option<Vec<u8>>> {
+        if let Some(state) = self.state.borrow().as_ref().filter(|s| s.view == root) {
+            if let Some(bytes) = state.values.get(&key) {
+                return Ok(Some(bytes.clone()));
+            }
+            root = state.parent;
+        }
         while root != EMPTY {
             match &*self.node(root)? {
                 Node::Leaf { key: found, value } => {
@@ -387,6 +446,41 @@ pub(crate) fn list<T: serde::de::DeserializeOwned>(db: &Connection, kind: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_state_matches_eager_trie_and_preserves_parent_and_rollback() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let tree = Trie::new(&db);
+        let key = Id([0; 32]);
+        let mut parent = EMPTY;
+        tree.insert(&mut parent, key, b"original").unwrap();
+        let mut view = parent;
+        tree.stage_state(&mut view);
+        for n in 0u16..500 {
+            tree.insert(&mut view, Id([(n % 17) as u8; 32]), &n.to_le_bytes())
+                .unwrap();
+        }
+        assert_eq!(tree.cache.borrow().new_ids.len(), 1);
+        assert_eq!(tree.lookup(parent, key).unwrap().unwrap(), b"original");
+        let checkpoint = tree.checkpoint();
+        tree.insert(&mut view, key, b"first").unwrap();
+        tree.insert(&mut view, key, b"second").unwrap();
+        tree.insert(&mut view, Id([99; 32]), b"extra").unwrap();
+        tree.rollback(checkpoint);
+        assert_eq!(
+            tree.lookup(view, key).unwrap().unwrap(),
+            493u16.to_le_bytes()
+        );
+        assert!(tree.lookup(view, Id([99; 32])).unwrap().is_none());
+        tree.finish_state(&mut view).unwrap();
+        let mut eager = parent;
+        for n in 0u16..500 {
+            tree.insert(&mut eager, Id([(n % 17) as u8; 32]), &n.to_le_bytes())
+                .unwrap();
+        }
+        assert_eq!(view, eager);
+    }
 
     #[test]
     fn flushing_keeps_certified_roots_and_discards_uncommitted_paths() {

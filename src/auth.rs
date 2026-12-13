@@ -72,6 +72,30 @@ impl PublicKey {
     pub fn id(&self) -> Id {
         self.0.id
     }
+    // Admission and block execution often see the same wallet signature.
+    // Memoize only the cryptographic predicate, never wallet authority,
+    // membership, a nonce, or a state transition. Consensus votes stay separate.
+    #[cfg(feature = "node")]
+    pub(crate) fn verify_wallet(&self, msg: Id, signature: &Signature) -> Result<()> {
+        use std::{collections::HashSet, sync::Mutex};
+        static VERIFIED: OnceLock<Mutex<HashSet<Id>>> = OnceLock::new();
+        let cache = VERIFIED.get_or_init(Mutex::default);
+        let entry = hash(
+            "Shera local ML-DSA-44 wallet verification",
+            &[CONTEXT, &self.0.bytes, &msg.0, signature.0.as_slice()],
+        );
+        if cache.lock().is_ok_and(|set| set.contains(&entry)) {
+            return Ok(());
+        }
+        self.verify(msg, signature)?;
+        if let Ok(mut set) = cache.lock() {
+            if set.len() >= 4096 {
+                set.clear();
+            }
+            set.insert(entry);
+        }
+        Ok(())
+    }
     pub fn verify(&self, msg: Id, signature: &Signature) -> Result<()> {
         let encoded = EncodedSignature::<MlDsa44>::from(*signature.0);
         let signature = ml_dsa::Signature::<MlDsa44>::decode(&encoded)
@@ -148,6 +172,25 @@ fn read_bytes<'de, D: Deserializer<'de>, const N: usize>(d: D) -> Result<[u8; N]
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "node")]
+    #[test]
+    fn cached_wallet_verification_requires_all_three_inputs() {
+        let key = SigningKey::from_seed(&[1; 32]);
+        let other = SigningKey::from_seed(&[2; 32]);
+        let msg = Id([7; 32]);
+        let signature = key.sign(msg);
+        let pk = key.verifying_key();
+        pk.verify_wallet(msg, &signature).unwrap();
+        pk.verify_wallet(msg, &signature).unwrap();
+        assert!(pk.verify_wallet(Id::default(), &signature).is_err());
+        assert!(
+            other
+                .verifying_key()
+                .verify_wallet(msg, &signature)
+                .is_err()
+        );
+        assert!(pk.verify_wallet(msg, &other.sign(msg)).is_err());
+    }
     #[test]
     fn ml_dsa_signatures_are_bound_to_the_message_and_key() {
         let key = SigningKey::from_seed(&[9; 32]);

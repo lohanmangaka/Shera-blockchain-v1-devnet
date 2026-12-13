@@ -65,10 +65,7 @@ impl Pool {
             .context("pool reserve overflow")?;
         // Inputs are u128. The largest intermediate has at most 266 bits.
         // Round down once and leave the entire 30 bp fee in the reserves.
-        let net = BigUint::from(input.amount.0) * 997u32;
-        let denominator = BigUint::from(x) * 1000u32 + &net;
-        let result = net * BigUint::from(y) / denominator;
-        let amount = u128::try_from(result).ok().context("quote overflow")?;
+        let amount = quote_atoms(input.amount.0, x, y)?;
         ensure!(amount > 0 && amount < y, "swap output outside reserves");
         Ok(Asset {
             symbol: output.symbol.clone(),
@@ -91,5 +88,31 @@ impl Pool {
         credit.amount.0 += input.amount.0;
         debit.amount.0 -= output.amount.0;
         Ok(output)
+    }
+}
+
+fn quote_atoms(input: u128, x: u128, y: u128) -> Result<u128> {
+    if let Some(net) = input.checked_mul(997)
+        && let Some(numerator) = net.checked_mul(y)
+        && let Some(denominator) = x.checked_mul(1000).and_then(|v| v.checked_add(net))
+    {
+        return Ok(numerator / denominator);
+    }
+    let net = BigUint::from(input) * 997u32;
+    let denominator = BigUint::from(x) * 1000u32 + &net;
+    let result = net * BigUint::from(y) / denominator;
+    u128::try_from(result).ok().context("quote overflow")
+}
+
+#[test]
+fn quotes_match_wide_arithmetic_across_intermediate_overflow_boundaries() {
+    for input in [1, 1000, u128::MAX / 997, u128::MAX / 997 + 1] {
+        for x in [1, 1000, u128::MAX / 1000, u128::MAX / 2] {
+            for y in [1, 1_000_000, u128::MAX] {
+                let net = BigUint::from(input) * 997u32;
+                let exact = &net * BigUint::from(y) / (BigUint::from(x) * 1000u32 + &net);
+                assert_eq!(BigUint::from(quote_atoms(input, x, y).unwrap()), exact);
+            }
+        }
     }
 }

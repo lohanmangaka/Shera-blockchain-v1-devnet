@@ -405,6 +405,10 @@ enum TemplateCommand {
         #[arg(long, default_value_t = 0)]
         slot: u64,
     },
+    /// Show a contract's token account and balances.
+    Account {
+        contract: Id,
+    },
     /// Read a contract storage key, global unless an account is given.
     Storage {
         contract: Id,
@@ -1101,6 +1105,18 @@ pub fn run() -> Result<()> {
             TemplateCommand::Info { id } => print_json(&app.ledger()?.template(id)?),
             TemplateCommand::State { id, wallet, slot } => {
                 print_json(&app.ledger()?.slot(id, app.keys.resolve(&wallet)?, slot)?)
+            }
+            TemplateCommand::Account { contract } => {
+                let l = app.ledger()?;
+                let holder = crt_zkvm::state_proof::contract_account(contract);
+                let mut balances = BTreeMap::new();
+                for t in l.tokens()? {
+                    balances.insert(
+                        t.symbol.clone(),
+                        format_units(l.balance(holder, &t.symbol)?, t.decimals),
+                    );
+                }
+                print_json(&serde_json::json!({"address":holder,"balances":balances}))
             }
             TemplateCommand::Storage {
                 contract,

@@ -931,10 +931,12 @@ impl Ledger {
                     "batch signer cannot satisfy wallet policy"
                 );
             }
-            if !nonces.contains_key(&sender) {
-                nonces.insert(sender, self.next_nonce(sender)?);
-            }
-            let nonce = nonces.get_mut(&sender).expect("nonce was inserted");
+            let nonce = match nonces.entry(sender) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(self.next_nonce(sender)?)
+                }
+            };
             let action = Action::Invoke {
                 contract,
                 args: call.args,

@@ -64,14 +64,6 @@ struct VerificationData {
 #[derive(Clone)]
 pub struct PublicKey(Arc<VerificationData>);
 impl PublicKey {
-    #[cfg(feature = "node")]
-    pub(crate) fn bytes(&self) -> &[u8] {
-        &self.0.bytes
-    }
-    #[cfg(feature = "node")]
-    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        Ok(Self::from_parts(bytes.try_into()?, None))
-    }
     fn from_parts(bytes: [u8; PUBLIC_KEY_BYTES], decoded: Option<VerifyingKey<MlDsa44>>) -> Self {
         let id = hash("Shera v2 ML-DSA-44 public key", &[&bytes]);
         let decoded = decoded.map_or_else(OnceLock::new, OnceLock::from);
@@ -151,15 +143,6 @@ impl<'de> Deserialize<'de> for PublicKey {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Signature(Arc<[u8; SIGNATURE_BYTES]>);
-#[cfg(feature = "node")]
-impl Signature {
-    pub(crate) fn bytes(&self) -> &[u8] {
-        self.0.as_slice()
-    }
-    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        Ok(Self(Arc::new(bytes.try_into()?)))
-    }
-}
 impl fmt::Debug for Signature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Signature(ML-DSA-44)")

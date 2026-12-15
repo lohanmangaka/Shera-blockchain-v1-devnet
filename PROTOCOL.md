@@ -13,7 +13,7 @@ Protocol 4 targets phones and single-board computers as full validators. Validat
 | Calls between contracts | Implemented |
 | Header skipping for light clients, adaptive rounds, canonical wire | Implemented |
 | Certificate and trie pruning, snapshot sync, relays for validators behind NAT | Implemented |
-| Gas calibrated on an ARM64 phone | See the contract pool benchmark |
+| Gas measured on an ARM64 phone | Initial weights kept, see EDGE_RESULTS.md |
 | Smaller private-call proofs, slashing, rewards | Open |
 
 ## Encoding and identifiers
@@ -83,7 +83,7 @@ The block limit is 30 million gas with a 15 million target. The base fee moves t
 | Contract call | 21,000 plus metered execution |
 | Wallet policy proof | 5,000 extra |
 
-Contract execution is metered per instruction and storage operation (see below). The initial values will be recalibrated from ARM64 phone measurements so that gas tracks validator time.
+Contract execution is metered per instruction and storage operation (see below). On an ARM64 phone a contract swap costs 1.5 to 1.8 times the validator time of a transfer, and the schedule charges 1.53 times as much.
 
 ## Assets
 

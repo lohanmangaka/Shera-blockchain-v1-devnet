@@ -14,7 +14,8 @@ Protocol 4 targets phones and single-board computers as full validators. Validat
 | Header skipping for light clients, adaptive rounds, canonical wire | Implemented |
 | Certificate and trie pruning, snapshot sync, relays for validators behind NAT | Implemented |
 | Gas measured on an ARM64 phone | Initial weights kept, see EDGE_RESULTS.md |
-| Smaller private-call proofs, slashing, rewards | Open |
+| Smaller private-call proofs | Implemented |
+| Slashing, rewards | Open |
 
 ## Encoding and identifiers
 
@@ -121,7 +122,11 @@ There are eight accumulators, `r0` through `r7`. Field values are below `1844674
 | `TEMPLATE_CALL id` | Inline an existing private template with shared registers, inputs and cells |
 | `HALT` | End the template source |
 
-Calls expand at compile time and are acyclic. An expanded program has at most 2,047 steps. Plonky3 supplies a hiding FRI commitment with BLAKE3, a cubic extension, a factor-16 domain expansion, folding by eight to a four-coefficient final polynomial, 39 queries and 16 bits of query grinding. That is about 172 bits of conjectured security and about 94 bits provable. These are devnet parameters.
+Calls expand at compile time and are acyclic. An expanded program has at most 2,047 steps. Deployment compiles a template once and stores the result. Each call reuses it with no per-call setup.
+
+One set of constraints describes the register machine for every template. The program enters as public periodic columns: opcode and operand selectors, immediates, jump spans and Poseidon2 round constants, one row per expanded step. The verifier rebuilds them from the registered source, so a proof carries no program data. A column that is zero on every row is a constant, so a template that never hashes or multiplies has lower-degree constraints and a smaller, faster proof. Plonky3 binds only the number of periodic columns into its transcript, so each call's transcript starts from a BLAKE3 digest of the full program table. That digest is the template's verification key. A proof made for one program fails against another, even when both produce the same outputs.
+
+Plonky3 supplies a hiding FRI commitment with BLAKE3, a cubic extension, a factor-16 domain expansion, folding by eight to a four-coefficient final polynomial, 39 queries and 16 bits of query grinding. That is about 172 bits of conjectured security and about 94 bits provable. These are devnet parameters.
 
 ### Contract VM
 

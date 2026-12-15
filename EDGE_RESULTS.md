@@ -21,6 +21,10 @@ On the same phone, `shera bench --samples 3 --batch-size 500` sealed a block of 
 
 The same run proved the private range-and-add template in 531 ms and verified it in 14 ms. Its proof was 206,835 bytes, about 11 percent smaller than under the protocol 3 parameters.
 
+### Private proofs without program columns
+
+Build `d1a7685` moves the program out of the proof into verifier-built periodic columns and leaves all-zero columns out. On the same phone, `shera bench` proved the same template in 202 ms and verified it in 6.1 ms. Its proof was 85,479 bytes, 59 percent smaller than before. The template never hashes or multiplies, so its constraints dropped to degree 4. Templates that use Poseidon2 keep degree 9 and save less.
+
 ## December 13, 2026 · compact storage and execution
 
 The ARM64 phone finalized **25,000 individually signed token swaps per run** in 62.39 seconds and 81.80 seconds using build [`1aa3473`](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/actions/runs/49114616612). The wallet, benchmark harness and one fixed validator shared the device. Four traders used a single pool. The script checked every fill, the closing reserves, all five wallets including the provider and both token supplies. Each 500-swap batch filled 30 million gas. The minimum slot was 250 ms. Both builds enforced the same gas cap and signature and proof rules.

@@ -455,6 +455,34 @@ impl TryFrom<&Block> for CertifiedHeader {
     }
 }
 impl CertifiedHeader {
+    /// Verify a header from its committee's own certificate, without its
+    /// parent. A committee changes only at an epoch boundary that it
+    /// certifies itself, so a client that applies every handoff in order can
+    /// skip the headers between them. A missing handoff makes the committee
+    /// check fail, so a peer can stall a client but not mislead it.
+    pub fn verify_skip(
+        &self,
+        last: &Header,
+        genesis: &Genesis,
+        current: &ValidatorSet,
+    ) -> Result<ValidatorSet> {
+        let h = &self.header;
+        ensure!(
+            h.protocol == genesis.protocol && h.genesis == last.genesis && h.height > last.height,
+            "header does not extend the checkpoint"
+        );
+        ensure!(
+            h.validators == current.id()?,
+            "header was certified by another committee"
+        );
+        ensure!(
+            self.proposal.key == h.producer && h.producer == current.leader(h.height, h.round),
+            "unexpected proposer key"
+        );
+        current.verify_validator(&self.proposal, h.proposal_message()?)?;
+        current.verify_votes(h, self.final_round, Phase::Precommit, &self.certificate)?;
+        h.next_committee(genesis, current, self.next_committee.as_ref())
+    }
     pub fn verify(
         &self,
         parent: &Header,

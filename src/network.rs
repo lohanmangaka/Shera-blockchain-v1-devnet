@@ -1,7 +1,11 @@
-//! Peer synchronization, certificate collection and versioned JSON RPC.
+//! Peer synchronization, certificate collection and versioned RPC. Nodes
+//! exchange canonical postcard bodies, and every route also speaks JSON.
 pub use crate::light::LightClient;
-use crate::transport::{MAX_ROUND_BYTES, get_bounded, json_limit, post_bytes, read_body, url};
-pub use crate::transport::{agent, get, post};
+use crate::transport::{
+    CANONICAL, HANDOFFS_PER_PAGE, MAX_ROUND_BYTES, fetch, json_limit, read_body, read_canonical,
+    send_bytes, url,
+};
+pub use crate::transport::{agent, get, post, send};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
@@ -12,32 +16,46 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tiny_http::{Method, Request, Response, Server};
 use ureq::Agent;
 
 use crate::{
     auth::SigningKey,
     chain::{
-        Approval, Block, Genesis, Header, LockedBlock, MAX_BLOCK_BYTES, MAX_CERT_BYTES,
-        MAX_TX_BYTES, Phase, PrecommitRequest, PrevoteCertificate, RoundProposal, SignedTx,
-        ValidatorSet,
+        Approval, Block, Genesis, Header, LockedBlock, MAX_BLOCK_BYTES, MAX_BLOCK_TXS,
+        MAX_CERT_BYTES, MAX_TX_BYTES, Phase, PrecommitRequest, PrevoteCertificate, RoundProposal,
+        SignedTx, ValidatorSet,
     },
     ledger::Ledger,
-    types::{Id, public},
+    types::{Id, encode, public},
 };
 
 const MAX_PEERS: usize = 32;
 /// A proposer with nothing to include waits this long before finalizing an empty block.
 pub const DEFAULT_IDLE_MILLIS: u64 = 60_000;
 const CLOCK_SKEW: u64 = 3_000;
-const ROUND_MILLIS: u64 = 12_000;
 const HEAD_BYTES: usize = 4096;
 
+/// Round zero lasts eight block intervals, between 2 and 12 seconds. Each
+/// later round doubles until it is sixteen times as long. An offline leader
+/// on a fast network therefore costs about two seconds, while slow links and
+/// large proposals still get longer rounds.
+fn round_base(g: &Genesis) -> u64 {
+    g.block_millis.saturating_mul(8).clamp(2_000, 12_000)
+}
 fn active_round(parent: &Header, g: &Genesis, time: u64) -> Option<u32> {
     let first = parent.time.checked_add(g.block_millis.max(50))?;
     let elapsed = time.checked_sub(first)?;
-    u32::try_from(elapsed / ROUND_MILLIS).ok()
+    let base = round_base(g);
+    // Rounds 0 through 4 end at 1, 3, 7, 15 and 31 multiples of the base.
+    for round in 0..5u32 {
+        if elapsed < base * ((2u64 << round) - 1) {
+            return Some(round);
+        }
+    }
+    let later = (elapsed - 31 * base) / (16 * base);
+    u32::try_from(later).ok()?.checked_add(5)
 }
 fn check_clock(ledger: &Ledger, proposal: &RoundProposal) -> Result<()> {
     let time = now()?;
@@ -59,7 +77,7 @@ pub fn now() -> Result<u64> {
     )?)
 }
 pub fn synchronize(ledger: &mut Ledger, client: &Agent, peer: &str) -> Result<Header> {
-    let target: Header = get_bounded(client, peer, "head", HEAD_BYTES)?;
+    let target: Header = fetch(client, peer, "head", HEAD_BYTES)?;
     synchronize_to(ledger, client, peer, target)
 }
 fn synchronize_to(
@@ -75,7 +93,7 @@ fn synchronize_to(
     let mut local = ledger.head()?;
     while local.height < target.height {
         let next = local.next_height()?;
-        let block: Block = get(client, peer, &format!("block/{next}"))?;
+        let block: Block = fetch(client, peer, &format!("block/{next}"), MAX_ROUND_BYTES)?;
         ensure!(
             block.header.height == next,
             "peer returned a different block height"
@@ -141,8 +159,33 @@ impl ProposalCache {
             .context("proposal unavailable")
     }
 }
-fn to_json(value: impl Serialize) -> Result<Vec<u8>> {
-    Ok(serde_json::to_vec(&value)?)
+
+fn header_has(r: &Request, name: &str, value: &str) -> bool {
+    r.headers()
+        .iter()
+        .any(|h| h.field.equiv(name) && h.value.as_str().contains(value))
+}
+/// The reply encoding the client asked for.
+#[derive(Clone, Copy)]
+struct Reply {
+    canonical: bool,
+}
+impl Reply {
+    fn body(self, value: impl Serialize) -> Result<Vec<u8>> {
+        if self.canonical {
+            encode(&value)
+        } else {
+            Ok(serde_json::to_vec(&value)?)
+        }
+    }
+}
+/// Read a request body in the encoding it declares, bounded in canonical bytes.
+fn read_request<T: DeserializeOwned>(r: &mut Request, canonical_limit: usize) -> Result<T> {
+    if header_has(r, "content-type", CANONICAL) {
+        read_canonical(r.as_reader(), canonical_limit)
+    } else {
+        read_body(r.as_reader(), json_limit(canonical_limit))
+    }
 }
 fn route(
     ledger: &mut Ledger,
@@ -150,93 +193,97 @@ fn route(
     cache: &ProposalCache,
     wake: Option<&thread::Thread>,
     r: &mut Request,
+    out: Reply,
 ) -> Result<Vec<u8>> {
     let raw = r.url().to_owned();
     let path = raw.split('/').collect::<Vec<_>>();
     match (r.method(), path.as_slice()) {
-        (&Method::Get, ["", "v1", "head"]) => to_json(ledger.head()?),
-        (&Method::Get, ["", "v1", "genesis"]) => to_json(ledger.genesis()),
+        (&Method::Get, ["", "v1", "head"]) => out.body(ledger.head()?),
+        (&Method::Get, ["", "v1", "genesis"]) => out.body(ledger.genesis()),
         (&Method::Get, ["", "v1", "block", h]) => {
-            to_json(ledger.block(h.parse()?)?.context("unknown block")?)
+            out.body(ledger.block(h.parse()?)?.context("unknown block")?)
         }
         (&Method::Get, ["", "v1", "header", h]) => {
             let header = ledger
                 .certified_headers(h.parse()?, 1)?
                 .pop()
                 .context("unknown block")?;
-            to_json(header)
+            out.body(header)
         }
         (&Method::Get, ["", "v1", "headers", start, count]) => {
-            to_json(ledger.certified_headers(start.parse()?, count.parse()?)?)
+            out.body(ledger.certified_headers(start.parse()?, count.parse()?)?)
+        }
+        (&Method::Get, ["", "v1", "handoffs", after, count]) => {
+            out.body(ledger.handoffs(after.parse()?, count.parse()?)?)
         }
         (&Method::Post, ["", "v1", "receipts"]) => {
-            let ids: Vec<Id> = read_body(r.as_reader(), 80 * crate::chain::MAX_BLOCK_TXS)?;
-            to_json(ledger.receipts(&ids)?)
+            let ids: Vec<Id> = read_request(r, 40 * MAX_BLOCK_TXS)?;
+            out.body(ledger.receipts(&ids)?)
         }
-        (&Method::Get, ["", "v1", "receipt", hash]) => to_json(ledger.receipt(hash.parse()?)?),
+        (&Method::Get, ["", "v1", "receipt", hash]) => out.body(ledger.receipt(hash.parse()?)?),
         (&Method::Get, ["", "v1", kind @ ("state" | "registry"), h, key]) => {
-            to_json(ledger.path(h.parse()?, key.parse()?, *kind == "registry")?)
+            out.body(ledger.path(h.parse()?, key.parse()?, *kind == "registry")?)
         }
-        (&Method::Get, ["", "v1", "pending"]) => to_json(ledger.pending()?),
+        (&Method::Get, ["", "v1", "pending"]) => out.body(ledger.pending()?),
         (&Method::Post, ["", "v1", "submit"]) => {
-            let t: SignedTx = read_body(r.as_reader(), json_limit(MAX_TX_BYTES))?;
+            let t: SignedTx = read_request(r, MAX_TX_BYTES)?;
             let id = ledger.enqueue(&t)?;
             if let Some(leader) = wake {
                 leader.unpark();
             }
-            to_json(id)
+            out.body(id)
         }
         (&Method::Post, ["", "v1", "submit-batch"]) => {
-            let txs: Vec<SignedTx> = read_body(r.as_reader(), json_limit(MAX_BLOCK_BYTES))?;
+            let txs: Vec<SignedTx> = read_request(r, MAX_BLOCK_BYTES)?;
             let ids = ledger.enqueue_batch(&txs)?;
             if !ids.is_empty()
                 && let Some(leader) = wake
             {
                 leader.unpark();
             }
-            to_json(ids)
+            out.body(ids)
         }
-        (&Method::Get, ["", "v1", "lock"]) => to_json(ledger.locked()?),
+        (&Method::Get, ["", "v1", "lock"]) => out.body(ledger.locked()?),
         (&Method::Post, ["", "v1", "prevote"]) => {
             let k = key.context("node has no validator key")?;
-            let proposal: RoundProposal = read_body(r.as_reader(), MAX_ROUND_BYTES)?;
+            let proposal: RoundProposal = read_request(r, MAX_ROUND_BYTES)?;
             check_clock(ledger, &proposal)?;
             let vote = ledger.prevote(k, &proposal)?;
             cache.remember(proposal)?;
-            to_json(vote)
+            out.body(vote)
         }
         (&Method::Post, ["", "v1", "precommit-ref"]) => {
             let k = key.context("node has no validator key")?;
-            let m: CertificateMessage = read_body(r.as_reader(), json_limit(MAX_CERT_BYTES))?;
+            let m: CertificateMessage = read_request(r, MAX_CERT_BYTES)?;
             let proposal = cache.find(m.proposal)?;
             check_clock(ledger, &proposal)?;
             let prevotes = PrevoteCertificate {
                 round: m.proposal.round,
                 votes: m.votes,
             };
-            to_json(ledger.precommit_proposal(k, &proposal, &prevotes)?)
+            out.body(ledger.precommit_proposal(k, &proposal, &prevotes)?)
         }
         (&Method::Post, ["", "v1", "precommit"]) => {
             let k = key.context("node has no validator key")?;
-            let vote: PrecommitRequest = read_body(r.as_reader(), MAX_ROUND_BYTES)?;
+            let vote: PrecommitRequest = read_request(r, MAX_ROUND_BYTES)?;
             check_clock(ledger, &vote.proposal)?;
             let approval = ledger.precommit(k, &vote)?;
             cache.remember(vote.proposal)?;
-            to_json(approval)
+            out.body(approval)
         }
         (&Method::Post, ["", "v1", "commit-ref"]) => {
-            let m: CertificateMessage = read_body(r.as_reader(), json_limit(MAX_CERT_BYTES))?;
+            let m: CertificateMessage = read_request(r, MAX_CERT_BYTES)?;
             let proposal = cache.find(m.proposal)?;
             let mut b = proposal.block.clone();
             b.final_round = Some(m.proposal.round);
             b.certificate = m.votes;
             ledger.accept(&b)?;
-            to_json(b.header.id()?)
+            out.body(b.header.id()?)
         }
         (&Method::Post, ["", "v1", "commit"]) => {
-            let b: Block = read_body(r.as_reader(), MAX_ROUND_BYTES)?;
+            let b: Block = read_request(r, MAX_ROUND_BYTES)?;
             ledger.accept(&b)?;
-            to_json(b.header.id()?)
+            out.body(b.header.id()?)
         }
         _ => bail!("unknown RPC route"),
     }
@@ -249,23 +296,28 @@ fn worker(
     wake: Option<thread::Thread>,
 ) {
     for mut request in server.incoming_requests() {
-        let (status, data) = match route(
+        let out = Reply {
+            canonical: header_has(&request, "accept", CANONICAL),
+        };
+        let (status, data, kind) = match route(
             &mut ledger,
             key.as_deref(),
             &cache,
             wake.as_ref(),
             &mut request,
+            out,
         ) {
-            Ok(value) => (200, value),
+            Ok(value) if out.canonical => (200, value, CANONICAL),
+            Ok(value) => (200, value, "application/json"),
             Err(e) => (
                 400,
                 serde_json::json!({"error":format!("{e:#}")})
                     .to_string()
                     .into_bytes(),
+                "application/json",
             ),
         };
-        let header = tiny_http::Header::from_bytes("content-type", "application/json")
-            .expect("static header");
+        let header = tiny_http::Header::from_bytes("content-type", kind).expect("static header");
         let response = Response::from_data(data)
             .with_status_code(status)
             .with_header(header);
@@ -316,6 +368,9 @@ pub fn serve(
         } else {
             last_error = None;
         }
+        if let Err(e) = ledger.maintain() {
+            eprintln!("state pruning: {e:#}");
+        }
         let poll = Duration::from_millis((ledger.genesis().block_millis / 4).clamp(25, 250));
         if isolated {
             thread::park_timeout(poll);
@@ -336,7 +391,7 @@ fn tick(
     let mut offers = ask_peers(&initial_peers, |peer| {
         Ok((
             peer.to_owned(),
-            get_bounded::<Header>(client, peer, "head", HEAD_BYTES)?,
+            fetch::<Header>(client, peer, "head", HEAD_BYTES)?,
         ))
     });
     offers.sort_by_key(|(_, h)| std::cmp::Reverse(h.height));
@@ -365,7 +420,9 @@ fn tick(
         .filter_map(|(peer, tip)| (tip == head && peers.contains(&peer)).then_some(peer))
         .collect();
     for pair in ready.chunks(2) {
-        for txs in ask_peers(pair, |peer| get::<Vec<SignedTx>>(client, peer, "pending")) {
+        for txs in ask_peers(pair, |peer| {
+            fetch::<Vec<SignedTx>>(client, peer, "pending", MAX_ROUND_BYTES)
+        }) {
             ledger.import_pending(&txs)?;
         }
     }
@@ -395,7 +452,7 @@ fn tick(
     if round > 0 {
         for pair in ready.chunks(2) {
             for locked in ask_peers(pair, |peer| {
-                get::<Option<LockedBlock>>(client, peer, "lock")
+                fetch::<Option<LockedBlock>>(client, peer, "lock", MAX_ROUND_BYTES)
             })
             .into_iter()
             .flatten()
@@ -421,7 +478,7 @@ fn tick(
     let payload = if peers.is_empty() {
         Vec::new()
     } else {
-        serde_json::to_vec(&proposal)?
+        encode(&proposal)?
     };
     let mine = ledger.prevote(key, &proposal)?;
     let prevotes = collect_votes(
@@ -430,13 +487,13 @@ fn tick(
         round,
         Phase::Prevote,
         mine,
-        ask_peers(peers, |peer| post_bytes(client, peer, "prevote", &payload)),
+        ask_peers(peers, |peer| send_bytes(client, peer, "prevote", &payload)),
     )?;
     let compact = CertificateMessage {
         proposal: reference,
         votes: prevotes.clone(),
     };
-    let payload = serde_json::to_vec(&compact)?;
+    let payload = encode(&compact)?;
     let request = PrecommitRequest {
         proposal,
         prevotes: PrevoteCertificate {
@@ -447,13 +504,12 @@ fn tick(
     let mine = ledger.precommit(key, &request)?;
     let fallback = OnceLock::new();
     let votes = ask_peers(peers, |peer| {
-        match post_bytes(client, peer, "precommit-ref", &payload) {
+        match send_bytes(client, peer, "precommit-ref", &payload) {
             Ok(vote) => Ok(vote),
             Err(_) => {
-                let bytes = fallback.get_or_init(|| {
-                    serde_json::to_vec(&request).expect("serializing a bounded proposal")
-                });
-                post_bytes(client, peer, "precommit", bytes)
+                let bytes =
+                    fallback.get_or_init(|| encode(&request).expect("encoding a bounded proposal"));
+                send_bytes(client, peer, "precommit", bytes)
             }
         }
     });
@@ -476,17 +532,16 @@ fn tick(
         proposal: reference,
         votes: block.certificate.clone(),
     };
-    let payload = serde_json::to_vec(&seal)?;
+    let payload = encode(&seal)?;
     let fallback = OnceLock::new();
     ask_peers(
         &recipients.into_iter().collect::<Vec<_>>(),
-        |peer| match post_bytes::<Id>(client, peer, "commit-ref", &payload) {
+        |peer| match send_bytes::<Id>(client, peer, "commit-ref", &payload) {
             Ok(id) => Ok(id),
             Err(_) => {
-                let bytes = fallback.get_or_init(|| {
-                    serde_json::to_vec(&block).expect("serializing a bounded block")
-                });
-                post_bytes::<Id>(client, peer, "commit", bytes)
+                let bytes =
+                    fallback.get_or_init(|| encode(&block).expect("encoding a bounded block"));
+                send_bytes::<Id>(client, peer, "commit", bytes)
             }
         },
     );
@@ -530,4 +585,39 @@ fn collect_votes(
     let votes: Vec<_> = votes.into_values().collect();
     g.verify_votes(h, round, phase, &votes)?;
     Ok(votes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounds_double_from_a_short_base_and_then_stay_level() {
+        let mut g: Genesis = serde_json::from_value(serde_json::json!({
+            "protocol": 4, "chain_id": "rounds", "timestamp": 0, "block_millis": 250,
+            "validators": [], "allocations": {}, "maintenance": format!("0x{}", "00".repeat(32)),
+            "faucet": null, "faucet_limit": "0"
+        }))
+        .unwrap();
+        let parent: Header = serde_json::from_value(serde_json::json!({
+            "protocol": 4, "genesis": format!("0x{}", "00".repeat(32)), "height": 1, "round": 0,
+            "parent": format!("0x{}", "00".repeat(32)), "time": 1_000,
+            "producer": format!("0x{}", "00".repeat(32)), "validators": format!("0x{}", "00".repeat(32)),
+            "next_validators": format!("0x{}", "00".repeat(32)), "state_root": format!("0x{}", "00".repeat(32)),
+            "registry_root": format!("0x{}", "00".repeat(32)), "tx_root": format!("0x{}", "00".repeat(32)),
+            "receipt_root": format!("0x{}", "00".repeat(32)), "tx_count": 0, "gas_used": 0, "base_fee": "1"
+        }))
+        .unwrap();
+        let start = 1_250;
+        assert_eq!(active_round(&parent, &g, start - 1), None);
+        assert_eq!(active_round(&parent, &g, start), Some(0));
+        assert_eq!(active_round(&parent, &g, start + 1_999), Some(0));
+        assert_eq!(active_round(&parent, &g, start + 2_000), Some(1));
+        assert_eq!(active_round(&parent, &g, start + 6_000), Some(2));
+        assert_eq!(active_round(&parent, &g, start + 61_999), Some(4));
+        assert_eq!(active_round(&parent, &g, start + 62_000), Some(5));
+        assert_eq!(active_round(&parent, &g, start + 62_000 + 32_000), Some(6));
+        g.block_millis = 2_000;
+        assert_eq!(round_base(&g), 12_000);
+    }
 }

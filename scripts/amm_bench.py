@@ -261,9 +261,12 @@ def main():
             if args.retain_blocks is not None:
                 if stored != min(head["height"], args.retain_blocks):
                     raise RuntimeError("incorrect number of retained bodies")
-                old = request("header/1")
-                if old["header"]["height"] != 1 or not old["certificate"]:
-                    raise RuntimeError("missing historical certificate")
+                certificates, = reader.execute("SELECT count(*) FROM certificates").fetchone()
+                if certificates != min(head["height"], args.retain_blocks):
+                    raise RuntimeError("a fixed committee keeps only the window's certificates")
+                latest = request(f"header/{head['height']}")
+                if latest["header"] != head or not latest["certificate"]:
+                    raise RuntimeError("missing latest certificate")
                 if args.blocks >= args.retain_blocks:
                     stored_receipts, = reader.execute("SELECT count(*) FROM receipts").fetchone()
                     if stored_receipts != count * args.retain_blocks:

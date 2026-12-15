@@ -25,10 +25,14 @@ use crate::{
     types::{Amount, GWEI, Id, NATIVE, UNIT, address, decode, encode, hash, public},
 };
 
-const SCHEMA:&str="
+const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS blocks (height INTEGER PRIMARY KEY, bytes BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS certificates (height INTEGER PRIMARY KEY, bytes BLOB NOT NULL, receipt_ids BLOB);
+CREATE TABLE IF NOT EXISTS certificates (
+    height INTEGER PRIMARY KEY, bytes BLOB NOT NULL, receipt_ids BLOB,
+    handoff INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS certificates_handoff ON certificates(handoff, height);
 CREATE TABLE IF NOT EXISTS receipts (id BLOB PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS votes (
     height INTEGER NOT NULL, round INTEGER NOT NULL, phase INTEGER NOT NULL, hash BLOB NOT NULL,
@@ -49,6 +53,8 @@ CREATE INDEX IF NOT EXISTS pending_expiry ON pending(expires);";
 const DB_VERSION: i64 = 6;
 
 const KEY_CACHE: usize = 64;
+/// Nodes with a body window sweep unreachable trie nodes this often.
+const PRUNE_INTERVAL: u64 = 1024;
 const PENDING_LIMIT: i64 = 2048;
 const PENDING_BYTES: i64 = 32 * 1024 * 1024;
 
@@ -368,6 +374,8 @@ pub struct Ledger {
     id: Id,
     prepared: RefCell<VecDeque<(Id, Arc<PreparedCircuit>)>>,
     transitions: Arc<TransitionCache>,
+    /// The last pruning interval this process completed.
+    pruned: u64,
 }
 
 // One validated block per node, shared by its independent SQLite connections.
@@ -536,6 +544,7 @@ impl Ledger {
             id,
             prepared: RefCell::default(),
             transitions: Arc::default(),
+            pruned: 0,
         })
     }
     pub fn open(path: &Path) -> Result<Self> {
@@ -562,6 +571,7 @@ impl Ledger {
             id,
             prepared: RefCell::default(),
             transitions,
+            pruned: 0,
         })
     }
     pub fn genesis(&self) -> &Genesis {
@@ -638,6 +648,70 @@ impl Ledger {
             headers.push(decode(row.get_ref(0)?.as_blob()?)?);
         }
         Ok(headers)
+    }
+    /// Certified headers that hand off the committee, after a height.
+    pub(crate) fn handoffs(&self, after: u64, count: u64) -> Result<Vec<CertifiedHeader>> {
+        ensure!(
+            (1..=crate::transport::HANDOFFS_PER_PAGE).contains(&count),
+            "invalid handoff range"
+        );
+        let mut statement = self.db.prepare_cached(
+            "SELECT bytes FROM certificates WHERE handoff=1 AND height>? ORDER BY height LIMIT ?",
+        )?;
+        let mut rows = statement.query(params![i64::try_from(after)?, i64::try_from(count)?])?;
+        let mut headers = Vec::with_capacity(count as usize);
+        while let Some(row) = rows.next()? {
+            headers.push(decode(row.get_ref(0)?.as_blob()?)?);
+        }
+        Ok(headers)
+    }
+    /// Local upkeep for a node with a body window. Every 1,024 heights it
+    /// deletes trie nodes that no retained header can reach.
+    pub fn maintain(&mut self) -> Result<Option<usize>> {
+        let Some(window) = body_window(&self.db)? else {
+            return Ok(None);
+        };
+        let interval = self.head()?.height / PRUNE_INTERVAL;
+        if interval <= self.pruned {
+            return Ok(None);
+        }
+        let removed = self.prune_state(window)?;
+        self.pruned = interval;
+        Ok(Some(removed))
+    }
+    /// Keep the trie nodes reachable from genesis and the retained window of
+    /// headers, and delete the rest. Historical paths outside the window stop.
+    pub fn prune_state(&mut self, window: u64) -> Result<usize> {
+        ensure!(window > 0, "keep at least one state root");
+        let db = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let head: Header = metadata(&db, "head")?;
+        let first = head.height.saturating_sub(window - 1).max(1);
+        let mut roots = Vec::new();
+        for height in std::iter::once(0).chain(first..=head.height) {
+            if let Some(h) = stored_header(&db, height)? {
+                roots.extend([h.state_root, h.registry_root]);
+            }
+        }
+        let keep = merkle::reachable(&db, &roots)?;
+        db.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS keep_nodes(id BLOB PRIMARY KEY) WITHOUT ROWID;
+             DELETE FROM keep_nodes;",
+        )?;
+        {
+            let mut insert = db.prepare_cached("INSERT INTO keep_nodes(id) VALUES(?)")?;
+            for id in &keep {
+                insert.execute([id])?;
+            }
+        }
+        let removed = db.execute(
+            "DELETE FROM trie WHERE id NOT IN (SELECT id FROM keep_nodes)",
+            [],
+        )?;
+        db.execute("DELETE FROM keep_nodes", [])?;
+        db.commit()?;
+        Ok(removed)
     }
     pub fn receipt(&self, id: Id) -> Result<Option<Receipt>> {
         read_receipt(&self.db, id)
@@ -1230,10 +1304,13 @@ impl Ledger {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let parent: Header = metadata(&db, "head")?;
         if block.header.height <= parent.height {
-            ensure!(
-                stored_header(&db, block.header.height)?.as_ref() == Some(&block.header),
-                "block conflicts with finalized history"
-            );
+            // A pruned header leaves nothing to compare. The block is final either way.
+            if let Some(stored) = stored_header(&db, block.header.height)? {
+                ensure!(
+                    stored == block.header,
+                    "block conflicts with finalized history"
+                );
+            }
             return Ok(());
         }
         let current: ValidatorSet = metadata(&db, "committee")?;
@@ -1542,8 +1619,13 @@ fn retain_history(
     let certificate = CertifiedHeader::try_from(block)?;
     let ids: Option<Vec<u8>> = window.map(|_| receipts.iter().flat_map(|r| r.hash.0).collect());
     db.execute(
-        "INSERT INTO certificates(height,bytes,receipt_ids) VALUES(?,?,?)",
-        params![i64::try_from(height)?, encode(&certificate)?, ids],
+        "INSERT INTO certificates(height,bytes,receipt_ids,handoff) VALUES(?,?,?,?)",
+        params![
+            i64::try_from(height)?,
+            encode(&certificate)?,
+            ids,
+            block.next_committee.is_some()
+        ],
     )?;
     if let Some(window) = window
         && height > window
@@ -1563,8 +1645,14 @@ fn retain_history(
                 "missing historical receipt"
             );
         }
+        // Light clients skip to committee handoffs, so a node with a window
+        // keeps only those older certificates.
         db.execute(
             "UPDATE certificates SET receipt_ids=NULL WHERE height=?",
+            [expired],
+        )?;
+        db.execute(
+            "DELETE FROM certificates WHERE height=? AND handoff=0",
             [expired],
         )?;
         ensure!(

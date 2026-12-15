@@ -1,7 +1,7 @@
 //! Immutable, path-compressed binary Merkle trie backed by SQLite.
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, hash_map::Entry},
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     rc::Rc,
 };
 
@@ -429,6 +429,25 @@ pub(crate) fn prove(db: &Connection, mut root: Id, key: Id) -> Result<Path> {
         terminal: None,
         siblings,
     })
+}
+
+/// Every node reachable from the given roots. Shared subtrees are walked once.
+pub(crate) fn reachable(db: &Connection, roots: &[Id]) -> Result<HashSet<Id>> {
+    let mut seen = HashSet::new();
+    let mut stack: Vec<Id> = roots.iter().copied().filter(|r| *r != EMPTY).collect();
+    let mut children = db.prepare_cached("SELECT left_id, right_id FROM trie WHERE id=?")?;
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let (left, right): (Option<Id>, Option<Id>) =
+            children.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        if let (Some(left), Some(right)) = (left, right) {
+            stack.push(left);
+            stack.push(right);
+        }
+    }
+    Ok(seen)
 }
 
 pub(crate) fn list<T: serde::de::DeserializeOwned>(db: &Connection, kind: &str) -> Result<Vec<T>> {

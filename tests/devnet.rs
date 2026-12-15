@@ -333,14 +333,26 @@ fn retained_history_keeps_certified_headers_and_merkle_paths() {
             .unwrap()
             .is_some()
     );
+    // A window also drops certificates that do not hand off the committee.
     observer.accept(&first).unwrap();
-    let path = observer.path(1, ledger::token_key("AAA"), false).unwrap();
-    assert!(path.verify(first.header.state_root).unwrap().is_some());
-    assert_eq!(
-        observer.light_checkpoint().unwrap().header,
-        l.head().unwrap()
-    );
-    assert_eq!(observer.head().unwrap(), l.head().unwrap());
+    assert!(observer.path(1, ledger::token_key("AAA"), false).is_err());
+    let head = l.head().unwrap();
+    let path = observer
+        .path(head.height, ledger::token_key("AAA"), false)
+        .unwrap();
+    assert!(path.verify(head.state_root).unwrap().is_some());
+    // Sweeping unreachable trie nodes keeps every path the window can serve.
+    assert!(observer.prune_state(2).unwrap() > 0);
+    for height in [head.height - 1, head.height] {
+        let root = l.block(height).unwrap().unwrap().header.state_root;
+        let path = observer
+            .path(height, ledger::balance_key(wallet(&bob), "AAA"), false)
+            .unwrap();
+        assert!(path.verify(root).unwrap().is_some());
+    }
+    assert_eq!(observer.prune_state(2).unwrap(), 0);
+    assert_eq!(observer.light_checkpoint().unwrap().header, head);
+    assert_eq!(observer.head().unwrap(), head);
 }
 
 #[test]

@@ -285,7 +285,7 @@ impl BatchArgs {
         } else {
             let peer = self.peer.context("missing submission peer")?;
             let accepted =
-                network::post::<Vec<Id>>(&network::agent(), &peer, "submit-batch", &batch)?;
+                network::send::<Vec<Id>>(&network::agent(), &peer, "submit-batch", &batch)?;
             ensure!(accepted == ids, "peer returned different transaction IDs");
         }
         print_json(&ids)
@@ -836,7 +836,7 @@ impl App {
             let client = network::agent();
             let mut accepted = false;
             for peer in peers {
-                match network::post::<Id>(&client, peer, "submit", &tx) {
+                match network::send::<Id>(&client, peer, "submit", &tx) {
                     Ok(id) => {
                         ensure!(
                             id == tx.intent.id()?,

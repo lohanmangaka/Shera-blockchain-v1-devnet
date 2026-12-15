@@ -35,11 +35,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Status,
+    /// Apply each committee handoff, then the peer's latest header.
     Sync {
         #[arg(long)]
         peer: String,
-        #[arg(long, default_value_t = 512)]
-        max_headers: u64,
+        #[arg(long, default_value_t = 4096, alias = "max-headers")]
+        max_handoffs: u64,
     },
     Balance {
         address: Id,
@@ -111,8 +112,8 @@ fn main() -> Result<()> {
     }
     match cli.command {
         Command::Status => println!("{}", serde_json::to_string_pretty(&light.header)?),
-        Command::Sync { peer, max_headers } => {
-            light.update_bounded(&agent(), &peer, max_headers)?;
+        Command::Sync { peer, max_handoffs } => {
+            light.update_bounded(&agent(), &peer, max_handoffs)?;
             replace_checkpoint(&cli.checkpoint, &light)?;
             println!("{}", serde_json::to_string_pretty(&light.header)?);
         }

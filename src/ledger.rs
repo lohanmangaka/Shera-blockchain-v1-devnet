@@ -1787,12 +1787,56 @@ struct Effects {
 
 /// Contract storage and token access backed by the staged state trie.
 struct LedgerHost<'a> {
+    ex: &'a Execution<'a>,
     tree: &'a Trie<'a>,
     state: &'a mut Id,
     contract: Id,
     holder: Id,
     accounts: &'a [Id],
     payouts: Vec<Payout>,
+    /// Contracts on the active call path, outermost first.
+    stack: Vec<Id>,
+}
+impl LedgerHost<'_> {
+    /// Load a callee and move the caller's deposit into its account.
+    fn prepare_call(
+        &mut self,
+        callee: Id,
+        deposit: Option<(u128, u128)>,
+    ) -> Result<(Rc<Contract>, Vec<(u64, u128)>)> {
+        ensure!(
+            self.stack.len() < contract::MAX_CALL_DEPTH,
+            "contract calls nest more than {} deep",
+            contract::MAX_CALL_DEPTH
+        );
+        ensure!(
+            !self.stack.contains(&callee),
+            "a contract cannot call itself again while it runs"
+        );
+        let entry = self.ex.load_template(callee)?;
+        ensure!(
+            entry.template.kind == Kind::Contract,
+            "call target is not a contract"
+        );
+        let code = self.ex.contract(&entry.template)?;
+        let mut credited = Vec::new();
+        if let Some((asset, amount)) = deposit {
+            let number = u64::try_from(asset).context("unknown asset number")?;
+            let symbol: String = get_value(self.tree, *self.state, token_number_key(number))?
+                .with_context(|| format!("unknown asset number {number}"))?;
+            sub_balance(self.tree, self.state, self.holder, &symbol, amount)
+                .context("contract balance is too low for the call deposit")?;
+            add_balance(
+                self.tree,
+                self.state,
+                contract_account(callee),
+                &symbol,
+                amount,
+            )?;
+            credited.push((number, amount));
+        }
+        Ok((code, credited))
+    }
 }
 impl contract::Host for LedgerHost<'_> {
     fn load(&mut self, account: Option<usize>, key: u128) -> Result<u128> {
@@ -1827,6 +1871,58 @@ impl contract::Host for LedgerHost<'_> {
             to,
         });
         Ok(())
+    }
+    fn call(
+        &mut self,
+        callee: Id,
+        args: [u128; contract::CALL_WORDS],
+        deposit: Option<(u128, u128)>,
+        gas: u64,
+    ) -> contract::Execution {
+        let (code, credited) = match self.prepare_call(callee, deposit) {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                return contract::Execution {
+                    gas_used: 0,
+                    result: Err(e),
+                };
+            }
+        };
+        // The callee sees the calling contract as account 0 and the
+        // caller's own accounts after it, so the original sender is account 1.
+        let mut accounts = Vec::with_capacity(contract::MAX_ACCOUNTS);
+        accounts.push(self.holder);
+        accounts.extend(
+            self.accounts
+                .iter()
+                .take(contract::MAX_ACCOUNTS - 1)
+                .copied(),
+        );
+        let mut stack = self.stack.clone();
+        stack.push(callee);
+        let env = contract::Env {
+            args: &args,
+            deposits: &credited,
+            accounts: &accounts,
+            height: self.ex.height,
+            time: self.ex.time,
+        };
+        let mut nested = LedgerHost {
+            ex: self.ex,
+            tree: self.tree,
+            state: &mut *self.state,
+            contract: callee,
+            holder: contract_account(callee),
+            accounts: &accounts,
+            payouts: Vec::new(),
+            stack,
+        };
+        let run = contract::run(&code, &env, &mut nested, gas);
+        let payouts = nested.payouts;
+        if run.result.is_ok() {
+            self.payouts.extend(payouts);
+        }
+        run
     }
 }
 
@@ -2432,12 +2528,14 @@ impl Execution<'_> {
             time: self.time,
         };
         let mut host = LedgerHost {
+            ex: self,
             tree,
             state: &mut roots.state,
             contract: call.contract,
             holder,
             accounts: &members,
             payouts: Vec::new(),
+            stack: vec![call.contract],
         };
         let run = contract::run(&code, &env, &mut host, budget);
         fx.gas = run.gas_used;

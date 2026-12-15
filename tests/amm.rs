@@ -189,3 +189,128 @@ fn pool_contract_trades_adds_and_removes_liquidity_and_conserves_tokens() {
         assert_eq!(total, 1_000_000, "{symbol} supply");
     }
 }
+
+#[test]
+fn router_contract_composes_the_pool_and_a_contract_cannot_reenter_itself() {
+    let tmp = tempdir().unwrap();
+    let (alice, bob) = (key(2), key(3));
+    let validator = key(1);
+    let genesis = Genesis {
+        protocol: crt_zkvm::chain::VERSION,
+        chain_id: "router-test".into(),
+        timestamp: 1_700_000_000,
+        block_millis: 0,
+        staking: None,
+        validators: vec![Validator::new(validator.verifying_key().clone(), 1)],
+        allocations: BTreeMap::from([(wallet(&alice), Amount(SUPPLY))]),
+        maintenance: wallet(&key(9)),
+        faucet: None,
+        faucet_limit: Amount(0),
+    };
+    let mut chain = Chain {
+        ledger: Ledger::initialize(&tmp.path().join("router.db"), genesis).unwrap(),
+        validator,
+    };
+    for symbol in ["AAA", "BBB"] {
+        let r = chain.run(
+            &alice,
+            Action::CreateToken {
+                name: symbol.into(),
+                symbol: symbol.into(),
+                decimals: 0,
+                supply: Amount(1_000_000),
+            },
+        );
+        assert!(r.succeeded());
+    }
+    let deploy = |chain: &mut Chain, name: &str, source: &str| {
+        let r = chain.run(
+            &alice,
+            Action::Deploy {
+                name: name.into(),
+                version: 1,
+                kind: Kind::Contract,
+                source: source.into(),
+            },
+        );
+        r.output.unwrap()
+    };
+    let amm = deploy(&mut chain, "amm", AMM);
+    let router = deploy(
+        &mut chain,
+        "router",
+        include_str!("../examples/router.shera"),
+    );
+    let selfish = deploy(&mut chain, "selfish", "CALL arg0 arg1 0 0\nHALT\n");
+    let halves = |id: Id| {
+        [
+            u128::from_be_bytes(id.0[..16].try_into().unwrap()),
+            u128::from_be_bytes(id.0[16..].try_into().unwrap()),
+        ]
+    };
+    let invoke = |contract: Id, args: &[u128], deposits: Vec<Deposit>| Action::Invoke {
+        contract,
+        args: args.iter().copied().map(Amount).collect(),
+        accounts: vec![],
+        deposits,
+    };
+    let r = chain.run(
+        &alice,
+        invoke(
+            amm,
+            &[0, 0],
+            vec![deposit("AAA", 30_000), deposit("BBB", 40_000)],
+        ),
+    );
+    assert!(r.succeeded(), "{:?}", r.status);
+    let send = |symbol: &str, amount: u128| Action::Send {
+        to: wallet(&bob),
+        symbol: symbol.into(),
+        amount: Amount(amount),
+    };
+    assert!(chain.run(&alice, send(NATIVE, UNIT)).succeeded());
+    assert!(chain.run(&alice, send("AAA", 1_000)).succeeded());
+
+    let [high, low] = halves(amm);
+    let r = chain.run(
+        &bob,
+        invoke(router, &[high, low, 2, 132], vec![deposit("AAA", 100)]),
+    );
+    assert!(r.succeeded(), "{:?}", r.status);
+    assert_eq!(r.events, vec![Amount(132)]);
+    let holder = contract_account(router);
+    assert_eq!(
+        r.payouts,
+        vec![
+            Payout {
+                symbol: "BBB".into(),
+                amount: Amount(132),
+                to: holder
+            },
+            Payout {
+                symbol: "BBB".into(),
+                amount: Amount(132),
+                to: wallet(&bob)
+            },
+        ]
+    );
+    assert_eq!(chain.ledger.balance(wallet(&bob), "BBB").unwrap(), 132);
+    assert_eq!(chain.ledger.balance(holder, "AAA").unwrap(), 0);
+    assert_eq!(chain.ledger.balance(holder, "BBB").unwrap(), 0);
+
+    // A minimum the pool cannot meet fails the router call and undoes everything.
+    let r = chain.run(
+        &bob,
+        invoke(router, &[high, low, 2, 1_000], vec![deposit("AAA", 100)]),
+    );
+    assert!(matches!(r.status, Status::Failed(_)));
+    assert_eq!(chain.ledger.balance(wallet(&bob), "AAA").unwrap(), 900);
+
+    let [high, low] = halves(selfish);
+    let r = chain.run(&bob, invoke(selfish, &[high, low], vec![]));
+    assert!(
+        matches!(&r.status, Status::Failed(reason) if reason.contains("cannot call itself")),
+        "{:?}",
+        r.status
+    );
+}

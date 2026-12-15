@@ -12,7 +12,7 @@ Protocol 4 targets phones and single-board computers as full validators. Validat
 | Failed calls included and charged | Specified here |
 | Gas calibrated on an ARM64 phone | Planned with the contract benchmark |
 | Header skipping for light clients, pruning, snapshot sync, binary wire, relays | Planned |
-| Calls between contracts | Planned |
+| Calls between contracts | Implemented |
 
 ## Encoding and identifiers
 
@@ -152,7 +152,8 @@ There are sixteen registers, `r0` through `r15`, starting at zero. Operands are 
 | `SLOAD d k`, `SSTORE k a` | Read or write the contract's key k. Missing keys read as 0 |
 | `ALOAD d i k`, `ASTORE i k a` | Read or write key k of call account i, numbered 0 to 3 |
 | `PAY asset amount i` | Move tokens from the contract account to call account i |
-| `EMIT a` | Append a value to the receipt events |
+| `EMIT a` | Append a value to the receipt events, or return it to a calling contract |
+| `CALL hi lo asset amount` | Run the contract whose identifier halves are hi and lo, after moving amount of asset from this contract to it. Registers r0 to r7 become its arguments and then hold its first eight emitted values |
 | `STOP` | End the call successfully |
 | `HALT` | End the source |
 
@@ -175,7 +176,9 @@ The ledger moves each deposit from the sender to the contract account before exe
 | `PAY` | 2,500 |
 | `EMIT` | 100 |
 
-A call that runs out of gas fails and pays its full gas limit.
+A call that runs out of gas fails and pays its full gas limit. `CALL` costs 2,500 gas plus the callee's own metered gas.
+
+Calls nest at most four deep, and a contract cannot be called again while it is running, so reentrancy cannot occur. A callee sees the calling contract as account 0 and the caller's accounts after it, so the original sender is account 1. Its payouts to account 0 go to the calling contract. A callee that fails fails the whole transaction. `examples/router.shera` swaps through the pool contract this way.
 
 A constant-product pool in this VM stores reserves under the pool's key, takes the input token as a deposit, computes `MULDIV(997 × input, reserve_out, 1000 × reserve_in + 997 × input)`, checks the caller's minimum with `LE` and `REQUIRE`, updates the reserves and pays the output. Liquidity shares are per-account storage entries. See `examples/amm.shera`.
 

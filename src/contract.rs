@@ -24,6 +24,11 @@ pub const LOAD_GAS: u64 = 400;
 pub const STORE_GAS: u64 = 2_500;
 pub const PAY_GAS: u64 = 2_500;
 pub const EMIT_GAS: u64 = 100;
+pub const CALL_GAS: u64 = 2_500;
+/// The outermost call and up to three nested ones.
+pub const MAX_CALL_DEPTH: usize = 4;
+/// Registers passed to a callee as its arguments and filled with its results.
+pub const CALL_WORDS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Operand {
@@ -79,6 +84,8 @@ pub(crate) enum Instruction {
     Store128(Option<u8>, Operand, Operand),
     Pay(Operand, Operand, u8),
     Emit(Operand),
+    /// Run another contract: its identifier halves, then a deposit asset and amount.
+    Call(Operand, Operand, Operand, Operand),
     Stop,
 }
 
@@ -256,6 +263,12 @@ pub fn compile(src: &str) -> Result<Contract> {
                     Instruction::Pay(operand(asset)?, operand(amount)?, account_index(i)?)
                 }
                 ("EMIT", [a]) => Instruction::Emit(operand(a)?),
+                ("CALL", [high, low, asset, amount]) => Instruction::Call(
+                    operand(high)?,
+                    operand(low)?,
+                    operand(asset)?,
+                    operand(amount)?,
+                ),
                 ("STOP", []) => Instruction::Stop,
                 _ => bail!("unknown instruction or invalid operands"),
             };
@@ -298,6 +311,21 @@ pub trait Host {
     fn load(&mut self, account: Option<usize>, key: u128) -> Result<u128>;
     fn store(&mut self, account: Option<usize>, key: u128, value: u128) -> Result<()>;
     fn pay(&mut self, asset: u128, amount: u128, account: usize) -> Result<()>;
+    /// Run another contract with at most `gas`, after moving the deposit to it.
+    fn call(
+        &mut self,
+        contract: Id,
+        args: [u128; CALL_WORDS],
+        deposit: Option<(u128, u128)>,
+        gas: u64,
+    ) -> Execution;
+}
+/// The 32-byte identifier whose big-endian halves are `high` and `low`.
+pub fn id_from_words(high: u128, low: u128) -> Id {
+    let mut bytes = [0u8; 32];
+    bytes[..16].copy_from_slice(&high.to_be_bytes());
+    bytes[16..].copy_from_slice(&low.to_be_bytes());
+    Id(bytes)
 }
 
 /// The gas a call consumed and its result. A failed call keeps its gas.
@@ -370,6 +398,7 @@ fn execute(
             Instruction::Store128(..) => STORE_GAS,
             Instruction::Pay(..) => PAY_GAS,
             Instruction::Emit(..) => EMIT_GAS,
+            Instruction::Call(..) => CALL_GAS,
             _ => STEP_GAS,
         };
         *gas = gas.saturating_add(cost);
@@ -443,6 +472,25 @@ fn execute(
             Instruction::Emit(a) => {
                 ensure!(events.len() < MAX_EVENTS, fail("too many events"));
                 events.push(read(&regs, a)?);
+            }
+            Instruction::Call(high, low, asset, amount) => {
+                let callee = id_from_words(read(&regs, high)?, read(&regs, low)?);
+                let amount = read(&regs, amount)?;
+                let deposit = (amount > 0)
+                    .then(|| read(&regs, asset).map(|asset| (asset, amount)))
+                    .transpose()?;
+                let mut args = [0u128; CALL_WORDS];
+                args.copy_from_slice(&regs[..CALL_WORDS]);
+                let nested = host.call(callee, args, deposit, gas_limit - *gas);
+                *gas = gas.saturating_add(nested.gas_used);
+                ensure!(*gas <= gas_limit, "out of gas");
+                // A failed callee fails the whole call.
+                let results = nested
+                    .result
+                    .map_err(|e| e.context(format!("contract call at instruction {pc}")))?;
+                for (i, register) in regs[..CALL_WORDS].iter_mut().enumerate() {
+                    *register = results.get(i).copied().unwrap_or(0);
+                }
             }
             Instruction::Stop => break,
         }
@@ -524,6 +572,19 @@ mod tests {
         fn pay(&mut self, asset: u128, amount: u128, account: usize) -> Result<()> {
             self.paid.push((asset, amount, account));
             Ok(())
+        }
+        fn call(
+            &mut self,
+            _: Id,
+            args: [u128; CALL_WORDS],
+            _: Option<(u128, u128)>,
+            _: u64,
+        ) -> Execution {
+            // A stand-in callee that doubles its first argument.
+            Execution {
+                gas_used: 10,
+                result: Ok(vec![args[0] * 2]),
+            }
         }
     }
     fn memory() -> Memory {
@@ -650,6 +711,18 @@ mod tests {
         assert!(compile("ADD r0 1\nHALT\n").is_err());
         assert!(compile("LOAD r0 340282366920938463463374607431768211456\nHALT\n").is_err());
         assert!(compile("JUMP 1 end\nend:\nHALT\n").is_ok());
+    }
+
+    #[test]
+    fn calls_pass_registers_and_return_results() {
+        let c = compile("LOAD r0 21\nCALL 0 1 0 0\nEMIT r0\nEMIT r1\nHALT\n").unwrap();
+        let accounts = [Id([3; 32])];
+        let mut host = memory();
+        let out = run(&c, &env(&[], &[], &accounts), &mut host, 10_000);
+        assert_eq!(out.result.unwrap(), vec![42, 0]);
+        assert_eq!(out.gas_used, STEP_GAS + CALL_GAS + 10 + 2 * EMIT_GAS);
+        assert_eq!(id_from_words(1, 2).0[15], 1);
+        assert_eq!(id_from_words(1, 2).0[31], 2);
     }
 
     #[test]

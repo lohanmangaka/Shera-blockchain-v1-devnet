@@ -1785,6 +1785,9 @@ struct Effects {
     registration: u128,
 }
 
+/// A callee's code and the deposits credited to it, as asset number and amount.
+type PreparedCall = (Rc<Contract>, Vec<(u64, u128)>);
+
 /// Contract storage and token access backed by the staged state trie.
 struct LedgerHost<'a> {
     ex: &'a Execution<'a>,
@@ -1799,11 +1802,7 @@ struct LedgerHost<'a> {
 }
 impl LedgerHost<'_> {
     /// Load a callee and move the caller's deposit into its account.
-    fn prepare_call(
-        &mut self,
-        callee: Id,
-        deposit: Option<(u128, u128)>,
-    ) -> Result<(Rc<Contract>, Vec<(u64, u128)>)> {
+    fn prepare_call(&mut self, callee: Id, deposit: Option<(u128, u128)>) -> Result<PreparedCall> {
         ensure!(
             self.stack.len() < contract::MAX_CALL_DEPTH,
             "contract calls nest more than {} deep",

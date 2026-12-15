@@ -304,6 +304,7 @@ impl<'a> Trie<'a> {
         });
         Ok(())
     }
+    #[cfg(test)]
     pub fn remove(&self, kind: &'static str, id: String) {
         self.listings.borrow_mut().push(Listing {
             kind,
@@ -311,6 +312,7 @@ impl<'a> Trie<'a> {
             bytes: None,
         });
     }
+    #[cfg(test)]
     pub fn list<T: serde::de::DeserializeOwned>(&self, kind: &str) -> Result<Vec<T>> {
         let mut statement = self
             .db

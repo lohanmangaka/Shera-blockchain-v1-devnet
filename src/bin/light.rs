@@ -10,9 +10,9 @@ use crt_zkvm::{
     light::LightClient,
     state_proof::{balance_key, token_key},
     transport::agent,
-    types::{Amount, Id, NATIVE, format_units, read_json},
+    types::{Amount, Id, NATIVE, decode, format_units, read_json},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Parser)]
 #[command(
@@ -54,10 +54,44 @@ enum Command {
         peer: String,
     },
 }
+/// Canonical field order of a ledger token record. Light builds omit the node types.
 #[derive(Deserialize)]
 struct TokenMetadata {
+    _id: Id,
+    _number: u64,
     symbol: String,
+    _name: String,
     decimals: u8,
+    _supply: Amount,
+    _issuer: Option<Id>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TemplateKind {
+    Account,
+    Shared,
+    Contract,
+}
+#[derive(Deserialize, Serialize)]
+struct VerificationKey {
+    commitment: Id,
+    log_height: u8,
+}
+/// Canonical field order of a registry template record.
+#[derive(Deserialize, Serialize)]
+struct TemplateRecord {
+    id: Id,
+    name: String,
+    version: u32,
+    creator: Option<Id>,
+    height: u64,
+    source: String,
+    kind: TemplateKind,
+    key: Option<VerificationKey>,
+    steps: u16,
+    public: u8,
+    private: u8,
+    cells: u8,
 }
 fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -91,14 +125,14 @@ fn main() -> Result<()> {
             let raw = light
                 .value(&client, &peer, token_key(&token), false)?
                 .context("unknown token")?;
-            let asset: TokenMetadata = serde_json::from_slice(&raw)?;
+            let asset: TokenMetadata = decode(&raw)?;
             ensure!(
                 asset.symbol == token && asset.decimals <= 18,
                 "invalid token metadata"
             );
             let bytes = light.value(&client, &peer, balance_key(address, &token), false)?;
             let amount = bytes
-                .map(|v| serde_json::from_slice::<Amount>(&v))
+                .map(|v| decode::<Amount>(&v))
                 .transpose()?
                 .unwrap_or_default();
             println!(
@@ -112,7 +146,7 @@ fn main() -> Result<()> {
             let raw = light
                 .value(&agent(), &peer, id, true)?
                 .context("unknown registry key")?;
-            let template: serde_json::Value = serde_json::from_slice(&raw)?;
+            let template: TemplateRecord = decode(&raw)?;
             println!("{}", serde_json::to_string_pretty(&template)?);
         }
     }

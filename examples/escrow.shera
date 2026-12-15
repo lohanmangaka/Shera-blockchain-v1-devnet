@@ -1,0 +1,22 @@
+# arg0 0 credits the deposit to the sender. arg0 1 withdraws arg2 units of asset arg1.
+LOAD r0 arg0
+JUMP r0 withdraw
+REQUIRE dep_amount0
+ALOAD r1 0 dep_asset0
+ADD r1 r1 dep_amount0
+ASTORE 0 dep_asset0 r1
+SLOAD r2 dep_asset0
+ADD r2 r2 dep_amount0
+SSTORE dep_asset0 r2
+EMIT r1
+STOP
+withdraw:
+ALOAD r1 0 arg1
+SUB r1 r1 arg2
+ASTORE 0 arg1 r1
+SLOAD r2 arg1
+SUB r2 r2 arg2
+SSTORE arg1 r2
+PAY arg1 arg2 0
+EMIT r1
+HALT

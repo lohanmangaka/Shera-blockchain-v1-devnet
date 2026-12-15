@@ -13,18 +13,19 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use crt_zkvm::{
     auth::SigningKey,
     chain::{
-        Action, Approval, Genesis, Intent, MAX_TX_BYTES, Policy, Receipt, RoundProposal, Scope,
-        SignedTx, Validator,
+        Action, Approval, BLOCK_GAS_LIMIT, Deposit, Genesis, Intent, Kind, MAX_LIFETIME,
+        MAX_TX_BYTES, PROOF_GAS, Policy, Receipt, RoundProposal, SignedTx, Status, Validator,
     },
     circuit::{self, MAX_SOURCE},
+    contract,
     identity::{Credential, Enrollment, HolderSecret, Presentation, Request},
-    ledger::{self, Ledger},
+    ledger::{self, ContractCall, Ledger},
     network::{self, LightClient},
     proof::{self, MAX_PROOF, VerificationKey},
     staking::{self, DEFAULT_WITHDRAWAL_MS, StakeRules},
     types::{
-        Amount, Id, NATIVE, SUPPLY, UNIT, address, format_units, parse_units, public, read_json,
-        read_limited, valid_name,
+        Amount, Id, NATIVE, SUPPLY, UNIT, address, decode, format_units, parse_units, public,
+        read_json, read_limited, valid_name,
     },
     wallet::{self, DEFAULT, FAUCET, Keys, TREASURY, VALIDATOR},
 };
@@ -94,7 +95,7 @@ enum Command {
         #[command(subcommand)]
         command: TokenCommand,
     },
-    /// Compile and register a circuit template.
+    /// Compile and register a private template or a contract.
     Deploy {
         #[arg(long)]
         code: PathBuf,
@@ -102,12 +103,12 @@ enum Command {
         name: Option<String>,
         #[arg(long, default_value_t = 1)]
         version: u32,
-        #[arg(long, value_enum, default_value = "account")]
-        scope: StateScope,
+        #[arg(long, value_enum, default_value = "account", alias = "scope")]
+        kind: TemplateKind,
         #[command(flatten)]
         tx: TxArgs,
     },
-    /// Prove a registered template call and submit its public state update.
+    /// Prove a private template call and submit its state update.
     Call {
         template: Id,
         #[arg(long, default_value_t = 0)]
@@ -119,9 +120,32 @@ enum Command {
         #[command(flatten)]
         tx: TxArgs,
     },
-    /// Sign ordered, public-only calls and submit or export the batch.
-    PublicBatch {
-        template: Id,
+    /// Call a contract. Every validator computes the result.
+    Invoke {
+        contract: Id,
+        /// Unsigned 128-bit arguments, comma separated or repeated.
+        #[arg(long, value_delimiter = ',')]
+        arg: Vec<u128>,
+        /// Extra call accounts, by wallet name or address. The sender is account 0.
+        #[arg(long)]
+        with_account: Vec<String>,
+        /// A deposit as SYMBOL:AMOUNT in whole token units.
+        #[arg(long)]
+        deposit: Vec<String>,
+        /// Print the simulated receipt without signing.
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        tx: TxArgs,
+    },
+    /// Sign many contract calls from several wallets and submit or export them.
+    InvokeBatch {
+        contract: Id,
+        #[arg(long, default_value_t = 200_000)]
+        gas_limit: u64,
+        /// Heights until the signed calls expire.
+        #[arg(long, default_value_t = 128)]
+        expires_in: u64,
         #[command(flatten)]
         batch: BatchArgs,
     },
@@ -234,7 +258,7 @@ enum StakeCommand {
 
 #[derive(Args)]
 struct BatchArgs {
-    /// JSON array of public calls. Signer indexes the --from list.
+    /// JSON array of contract calls. Signer indexes the --from list.
     file: PathBuf,
     #[arg(long)]
     from: Vec<String>,
@@ -287,6 +311,9 @@ struct TxArgs {
     /// Priority fee in gwei.
     #[arg(long, default_value = "0")]
     priority_fee: String,
+    /// Heights until the transaction expires.
+    #[arg(long, default_value_t = 128)]
+    expires_in: u64,
     /// Write the signed envelope to a new file.
     #[arg(long, conflicts_with = "peer")]
     out: Option<PathBuf>,
@@ -377,6 +404,13 @@ enum TemplateCommand {
         wallet: String,
         #[arg(long, default_value_t = 0)]
         slot: u64,
+    },
+    /// Read a contract storage key, global unless an account is given.
+    Storage {
+        contract: Id,
+        key: u128,
+        #[arg(long)]
+        account: Option<String>,
     },
 }
 #[derive(Subcommand)]
@@ -538,15 +572,17 @@ impl From<AgeRequest> for Request {
     }
 }
 #[derive(Clone, Copy, ValueEnum)]
-enum StateScope {
+enum TemplateKind {
     Account,
     Shared,
+    Contract,
 }
-impl From<StateScope> for Scope {
-    fn from(s: StateScope) -> Self {
-        match s {
-            StateScope::Account => Self::Account,
-            StateScope::Shared => Self::Shared,
+impl From<TemplateKind> for Kind {
+    fn from(k: TemplateKind) -> Self {
+        match k {
+            TemplateKind::Account => Self::Account,
+            TemplateKind::Shared => Self::Shared,
+            TemplateKind::Contract => Self::Contract,
         }
     }
 }
@@ -714,6 +750,52 @@ impl App {
         }
         print_json(&ledger.head()?)
     }
+    /// An unsigned intent for the sender with fees from the current head.
+    fn draft(&self, ledger: &Ledger, action: Action, tx: &TxArgs, sender: Id) -> Result<Intent> {
+        let head = ledger.head()?;
+        let tip = parse_units(&tx.priority_fee, 9)?;
+        let fee_cap = if let Some(price) = &tx.gas_price {
+            parse_units(price, 9)?
+        } else {
+            head.child_fee()?
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(tip))
+                .context("fee cap overflow")?
+        };
+        Ok(Intent {
+            chain: ledger.id(),
+            sender,
+            nonce: ledger.next_nonce(sender)?,
+            expires: head
+                .height
+                .checked_add(tx.expires_in.clamp(1, MAX_LIFETIME))
+                .context("expiry overflow")?,
+            gas_limit: 0,
+            fee_cap: Amount(fee_cap),
+            tip: Amount(tip),
+            action,
+        })
+    }
+    fn sender(&self, tx: &TxArgs, default_wallet: &str) -> Result<Id> {
+        match tx.account {
+            Some(account) => Ok(account),
+            None => Ok(address(public(
+                &self
+                    .keys
+                    .load(tx.from.as_deref().unwrap_or(default_wallet))?,
+            ))),
+        }
+    }
+    /// Print the receipt an action would produce now, without signing it.
+    fn preview(&self, action: Action, tx: &TxArgs) -> Result<()> {
+        let ledger = self.ledger()?;
+        let mut intent = self.draft(&ledger, action, tx, self.sender(tx, DEFAULT)?)?;
+        intent.gas_limit = match tx.gas_limit {
+            Some(limit) => limit,
+            None => affordable_gas(&ledger, &intent)?,
+        };
+        print_json(&ledger.simulate(intent)?)
+    }
     fn transact(
         &self,
         action: Action,
@@ -729,34 +811,12 @@ impl App {
             .collect::<Result<Vec<_>>>()?;
         let sender = tx.account.unwrap_or_else(|| address(public(&keys[0])));
         let info = ledger.account(sender)?;
-        let head = ledger.head()?;
         let policy_witness = read_witness(tx.policy_witness_file.as_deref())?;
-        let tip = parse_units(&tx.priority_fee, 9)?;
-        let fee_cap = if let Some(price) = tx.gas_price {
-            parse_units(&price, 9)?
-        } else {
-            head.child_fee()?
-                .checked_mul(2)
-                .and_then(|n| n.checked_add(tip))
-                .context("fee cap overflow")?
-        };
-        let t = if let Action::Call { template, .. } = &action {
-            Some(ledger.template(*template)?)
-        } else {
-            None
-        };
-        let gas_used = action.gas(
-            t.as_ref(),
-            info.policy.as_ref().is_some_and(|p| p.template.is_some()),
-        )?;
-        let intent = Intent {
-            anchor: head.anchor()?,
-            sender,
-            nonce: info.nonce,
-            gas_limit: tx.gas_limit.unwrap_or(gas_used),
-            fee_cap: Amount(fee_cap),
-            tip: Amount(tip),
-            action,
+        let mut intent = self.draft(&ledger, action, &tx, sender)?;
+        let policy = info.policy.as_ref().is_some_and(|p| p.template.is_some());
+        intent.gas_limit = match tx.gas_limit {
+            Some(limit) => limit,
+            None => estimate_gas(&ledger, &intent, policy)?,
         };
         let signers: Vec<_> = keys.iter().collect();
         let envelope = ledger.prove_transaction(intent, &signers, &witness, &policy_witness)?;
@@ -796,6 +856,43 @@ impl App {
         println!("{}", ledger.enqueue(&tx)?);
         Ok(())
     }
+}
+/// The largest gas limit the sender's SHERA covers, capped at the block limit.
+fn affordable_gas(ledger: &Ledger, intent: &Intent) -> Result<u64> {
+    let spendable = ledger
+        .balance(intent.sender, NATIVE)?
+        .saturating_sub(intent.action.native_value());
+    let limit = (spendable / intent.fee_cap.0.max(1)).min(u128::from(BLOCK_GAS_LIMIT));
+    Ok(limit as u64)
+}
+/// Intrinsic gas, or a simulated contract call plus a quarter for state changes
+/// before inclusion. A call that would fail is refused unless a limit is given.
+fn estimate_gas(ledger: &Ledger, intent: &Intent, policy_proof: bool) -> Result<u64> {
+    let t = if let Action::Call { template, .. } = &intent.action {
+        Some(ledger.template(*template)?)
+    } else {
+        None
+    };
+    let intrinsic = intent.action.gas(t.as_ref(), policy_proof)?;
+    if !matches!(intent.action, Action::Invoke { .. }) {
+        return Ok(intrinsic);
+    }
+    let mut probe = intent.clone();
+    probe.gas_limit = affordable_gas(ledger, intent)?;
+    let receipt = ledger.simulate(probe)?;
+    if let Status::Failed(reason) = &receipt.status {
+        bail!("the contract call would fail: {reason}. Pass --gas-limit to submit it anyway");
+    }
+    let extra = if policy_proof { PROOF_GAS } else { 0 };
+    Ok((receipt.gas_used + receipt.gas_used / 4 + extra).clamp(intrinsic, BLOCK_GAS_LIMIT))
+}
+fn parse_deposit(ledger: &Ledger, text: &str) -> Result<Deposit> {
+    let (symbol, amount) = text.split_once(':').context("a deposit is SYMBOL:AMOUNT")?;
+    let token = ledger.token(symbol)?;
+    Ok(Deposit {
+        symbol: token.symbol,
+        amount: Amount(parse_units(amount, token.decimals)?),
+    })
 }
 fn read_code(path: &Path) -> Result<String> {
     Ok(String::from_utf8(read_limited(path, MAX_SOURCE)?)?)
@@ -913,18 +1010,23 @@ pub fn run() -> Result<()> {
             code,
             name,
             version,
-            scope,
+            kind,
             tx,
         } => {
             let name = name
                 .or_else(|| code.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
                 .context("missing template name")?;
+            let source = read_code(&code)?;
+            let kind = Kind::from(kind);
+            if kind == Kind::Contract {
+                contract::compile(&source)?;
+            }
             app.transact(
                 Action::Deploy {
                     name,
                     version,
-                    scope: scope.into(),
-                    source: read_code(&code)?,
+                    kind,
+                    source,
                 },
                 tx,
                 Vec::new(),
@@ -948,11 +1050,50 @@ pub fn run() -> Result<()> {
             read_witness(witness_file.as_deref())?,
             DEFAULT,
         ),
-        Command::PublicBatch { template, batch } => {
-            let calls = read_json(&batch.file, GENESIS_LIMIT)?;
-            let txs = app
-                .ledger()?
-                .prepare_public_calls(template, &batch.keys(&app)?, calls)?;
+        Command::Invoke {
+            contract,
+            arg,
+            with_account,
+            deposit,
+            dry_run,
+            tx,
+        } => {
+            let ledger = app.ledger()?;
+            let accounts = with_account
+                .iter()
+                .map(|a| app.keys.resolve(a))
+                .collect::<Result<Vec<_>>>()?;
+            let deposits = deposit
+                .iter()
+                .map(|d| parse_deposit(&ledger, d))
+                .collect::<Result<Vec<_>>>()?;
+            drop(ledger);
+            let action = Action::Invoke {
+                contract,
+                args: arg.into_iter().map(Amount).collect(),
+                accounts,
+                deposits,
+            };
+            if dry_run {
+                app.preview(action, &tx)
+            } else {
+                app.transact(action, tx, Vec::new(), DEFAULT)
+            }
+        }
+        Command::InvokeBatch {
+            contract,
+            gas_limit,
+            expires_in,
+            batch,
+        } => {
+            let calls: Vec<ContractCall> = read_json(&batch.file, GENESIS_LIMIT)?;
+            let txs = app.ledger()?.sign_contract_calls(
+                contract,
+                &batch.keys(&app)?,
+                calls,
+                gas_limit,
+                expires_in,
+            )?;
             batch.deliver(txs)
         }
         Command::Template { command } => match command {
@@ -961,9 +1102,18 @@ pub fn run() -> Result<()> {
             TemplateCommand::State { id, wallet, slot } => {
                 print_json(&app.ledger()?.slot(id, app.keys.resolve(&wallet)?, slot)?)
             }
+            TemplateCommand::Storage {
+                contract,
+                key,
+                account,
+            } => {
+                let owner = account.map(|a| app.keys.resolve(&a)).transpose()?;
+                let value = app.ledger()?.contract_value(contract, owner, key)?;
+                print_json(&Amount(value))
+            }
         },
         Command::Query { command } => query(&app, command),
-        Command::Submit { file, peer } => app.submit(read_json(&file, MAX_TX_BYTES)?, &peer),
+        Command::Submit { file, peer } => app.submit(read_json(&file, 3 * MAX_TX_BYTES)?, &peer),
         Command::Node { command } => match command {
             NodeCommand::Serve {
                 listen,
@@ -1309,10 +1459,10 @@ fn light(app: &App, command: LightCommand) -> Result<()> {
             let data = light
                 .value(&client, &peer, ledger::token_key(&token), false)?
                 .context("unknown token")?;
-            let asset: crt_zkvm::chain::Token = serde_json::from_slice(&data)?;
+            let asset: crt_zkvm::chain::Token = decode(&data)?;
             let data = light.value(&client, &peer, ledger::balance_key(address, &token), false)?;
             let amount = data
-                .map(|d| serde_json::from_slice::<Amount>(&d))
+                .map(|d| decode::<Amount>(&d))
                 .transpose()?
                 .unwrap_or_default();
             print_json(
@@ -1328,9 +1478,7 @@ fn light(app: &App, command: LightCommand) -> Result<()> {
             let bytes = light
                 .value(&client, &peer, id, true)?
                 .context("unknown template")?;
-            print_json(&serde_json::from_slice::<crt_zkvm::chain::Template>(
-                &bytes,
-            )?)
+            print_json(&decode::<crt_zkvm::chain::Template>(&bytes)?)
         }
     }
 }
@@ -1508,7 +1656,7 @@ fn bench(samples: usize, batch_size: usize) -> Result<()> {
             proof.len(),
         ));
 
-        let anchor = sequencer.head()?.anchor()?;
+        let expires = sequencer.head()?.height + 64;
         let nonce = sequencer.account(sender_addr)?.nonce;
         let fee_cap = Amount(sequencer.head()?.child_fee()?);
         let transactions = (0..batch_size)
@@ -1518,9 +1666,10 @@ fn bench(samples: usize, batch_size: usize) -> Result<()> {
                     &[&(i as u64).to_le_bytes()],
                 );
                 let intent = Intent {
-                    anchor: anchor.clone(),
+                    chain: sequencer.id(),
                     sender: sender_addr,
                     nonce: nonce + i as u64,
+                    expires,
                     gas_limit: 21_000,
                     fee_cap,
                     tip: Amount(0),

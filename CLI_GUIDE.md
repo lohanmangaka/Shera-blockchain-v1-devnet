@@ -31,9 +31,9 @@ shera wallet balance --token ALC
 shera query block 1
 ```
 
-Amount flags are whole units with an optional fractional part. JSON protocol amounts are strings in the asset's smallest unit. Transaction flags include `--gas-limit` in gas units, `--gas-price` for the fee cap in gwei, and `--priority-fee` for the proposer tip in gwei. The CLI estimates gas from the action and current wallet policy. The faucet has a fixed starting balance and a per-request limit in genesis.
+Amount flags are whole units with an optional fractional part. JSON protocol amounts are strings in the asset's smallest unit. Transaction flags include `--gas-limit` in gas units, `--gas-price` for the fee cap in gwei, `--priority-fee` for the proposer tip in gwei and `--expires-in` for the number of heights the transaction stays valid, 128 by default. The CLI estimates gas from the action and current wallet policy, and simulates contract calls. The faucet has a fixed starting balance and a per-request limit in genesis.
 
-## Register and call a template
+## Private templates
 
 ```bash
 shera deploy --code examples/counter.shera --name counter | tee deployment.json
@@ -44,20 +44,33 @@ shera template state "$template"
 shera template info "$template"
 ```
 
-The final cell value is 12. Cells are scoped to the caller's account by default. A template registered with `--scope shared` can update shared cells and use the authenticated `caller0` through `caller7` inputs in its access rules. Pick a new `--version` and register new source to deploy a new template version.
+The final cell value is 12. Each call carries a STARK proof of its state transition. Cells are scoped to the caller's account by default. A template registered with `--kind shared` can update shared cells and use the authenticated `caller0` through `caller7` inputs in its access rules. Pick a new `--version` and register new source to deploy a new template version.
 
-Use `--witness-file` with a JSON array of Goldilocks field values for private input. The file is read locally. It stays outside the transaction envelope. Distinct block parents and wallet nonces bind proofs to the context in which they were authorized.
+Use `--witness-file` with a JSON array of Goldilocks field values for private input. The file is read locally. It stays outside the transaction envelope. The proof binds the signed intent, and validators check it against the cells at execution. If another transaction changes those cells first, the call fails and its gas is charged.
 
-### Ordered public calls
+## Contracts
 
-A public-only program can run directly on each validator. The following command signs two additional increments against the same slot. The wallet computes both results in order against its local database and signs a separate transaction for each.
+A contract runs on every validator. It can hold tokens, keep global and per-account storage and pay tokens out. The escrow example credits deposits to the sender and lets the sender withdraw them.
 
 ```bash
-printf '%s\n' '[{"public":[5]},{"public":[7]}]' > increments.json
-shera public-batch "$template" increments.json --from default --out signed-calls.json
+shera token create --name Gold --symbol GOLD --decimals 0 --supply 1000
+escrow=$(shera deploy --code examples/escrow.shera --kind contract | jq -r .output)
+shera invoke "$escrow" --arg 0 --deposit GOLD:300
+shera template storage "$escrow" 1 --account default
+shera invoke "$escrow" --arg 1,1,120 --dry-run
+shera invoke "$escrow" --arg 1,1,120
 ```
 
-On a live network, replace `--out signed-calls.json` with `--peer 127.0.0.1:30303` to submit immediately. Use the network's config and current local ledger. Each item accepts a `slot` and a zero-based `signer` index into the repeated `--from` arguments. Both default to zero. Batch signing uses one key per transaction and zero tip. Regular `shera call` retains the proof path and supports private witnesses.
+Arguments are unsigned 128-bit integers. `--deposit SYMBOL:AMOUNT` moves whole token units into the contract before it runs. `--with-account` names up to three more accounts the contract can address. GOLD is asset number 1 because SHERA is 0. `--dry-run` prints the receipt the call would produce now, including events and payouts, without signing. A call that would fail is refused unless `--gas-limit` is given. A failed call in a block is undone and charged, and its receipt says why it failed.
+
+To sign many calls from several wallets, list them in a JSON file. Each item accepts `signer`, an index into the repeated `--from` arguments, plus `args`, `accounts` and `deposits`:
+
+```bash
+printf '%s\n' '[{"signer":0,"args":["0"],"deposits":[{"symbol":"GOLD","amount":"5"}]}]' > calls.json
+shera invoke-batch "$escrow" calls.json --from default --out signed-calls.json
+```
+
+Replace `--out signed-calls.json` with `--peer 127.0.0.1:30303` to submit immediately. Arguments and amounts are decimal strings in JSON.
 
 ### Standalone proof
 
@@ -115,9 +128,9 @@ shera --config localnet/config.toml faucet --address alice --amount 100 --peer 1
 shera --config localnet/config.toml wallet balance --wallet alice
 ```
 
-Use `--out signed.json` to prepare an envelope for later submission with `shera submit signed.json --peer 127.0.0.1:30304`. Transactions expire when their parent is finalized into a different tip. Build a fresh envelope against the new tip if the transaction misses its block.
+Use `--out signed.json` to prepare an envelope for later submission with `shera submit signed.json --peer 127.0.0.1:30304`. An envelope stays valid until its expiry height or until its nonce is used, so it can wait for a busy block or a later submission.
 
-Clients that already have signed envelopes can post a JSON array to `/v1/submit-batch`. The node checks the entire batch against one finalized parent and admits it in a single SQLite transaction. The reply contains the transaction IDs in submission order. An invalid envelope rolls back admission. Individual transactions can still miss the block during execution or when the gas or byte budget runs out. Once the tip advances, excluded envelopes expire and require fresh signatures.
+Clients that already have signed envelopes can post a JSON array to `/v1/submit-batch`. The node admits the batch in a single SQLite transaction and replies with the transaction IDs in submission order. An invalid envelope rolls back admission. A transaction that misses one block because of its nonce order or the gas and byte budget stays pending for later blocks until it expires.
 
 ### Enroll a validator
 

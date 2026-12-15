@@ -97,7 +97,8 @@ struct PendingState {
     parent: Id,
     view: Id,
     values: BTreeMap<Id, Vec<u8>>,
-    undo: Option<UndoLog>,
+    // Every staged write records the value it replaced, so savepoints nest.
+    undo: UndoLog,
 }
 #[derive(Default)]
 struct NodeCache {
@@ -113,9 +114,11 @@ struct Listing {
     id: String,
     bytes: Option<Vec<u8>>,
 }
+#[derive(Clone, Copy)]
 pub(crate) struct Checkpoint {
     nodes: usize,
     listings: usize,
+    undo: usize,
 }
 pub(crate) struct Changes {
     nodes: Vec<(Id, Node)>,
@@ -136,7 +139,7 @@ impl<'a> Trie<'a> {
             parent: *root,
             view,
             values: BTreeMap::new(),
-            undo: None,
+            undo: Vec::new(),
         }));
         *root = view;
     }
@@ -174,22 +177,19 @@ impl<'a> Trie<'a> {
         }
         id
     }
-    /// Only the current candidate can be rolled back. Starting the next
-    /// candidate commits the previous one to this in-memory view.
+    /// Savepoints nest. Rolling back to one discards every later write,
+    /// including those of savepoints taken after it.
     pub fn checkpoint(&self) -> Checkpoint {
-        if let Some(state) = self.state.borrow_mut().as_mut() {
-            state.undo.get_or_insert_with(Vec::new).clear();
-        }
         Checkpoint {
             nodes: self.cache.borrow().new_ids.len(),
             listings: self.listings.borrow().len(),
+            undo: self.state.borrow().as_ref().map_or(0, |s| s.undo.len()),
         }
     }
     pub fn rollback(&self, to: Checkpoint) {
-        if let Some(state) = self.state.borrow_mut().as_mut()
-            && let Some(undo) = &mut state.undo
-        {
-            for (key, old) in undo.drain(..).rev() {
+        if let Some(state) = self.state.borrow_mut().as_mut() {
+            while state.undo.len() > to.undo {
+                let (key, old) = state.undo.pop().expect("undo entry exists");
                 if let Some(bytes) = old {
                     state.values.insert(key, bytes);
                 } else {
@@ -261,9 +261,7 @@ impl<'a> Trie<'a> {
     pub fn insert(&self, root: &mut Id, key: Id, value: &[u8]) -> Result<()> {
         if let Some(state) = self.state.borrow_mut().as_mut().filter(|s| s.view == *root) {
             let old = state.values.insert(key, value.to_vec());
-            if let Some(undo) = &mut state.undo {
-                undo.push((key, old));
-            }
+            state.undo.push((key, old));
             return Ok(());
         }
         *root = self.put(*root, key, value)?.0;
@@ -480,6 +478,27 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(view, eager);
+    }
+
+    #[test]
+    fn nested_savepoints_restore_only_later_writes() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let tree = Trie::new(&db);
+        let mut view = EMPTY;
+        tree.stage_state(&mut view);
+        let (a, b) = (Id([1; 32]), Id([2; 32]));
+        tree.insert(&mut view, a, b"one").unwrap();
+        let outer = tree.checkpoint();
+        tree.insert(&mut view, a, b"two").unwrap();
+        let inner = tree.checkpoint();
+        tree.insert(&mut view, b, b"three").unwrap();
+        tree.insert(&mut view, a, b"four").unwrap();
+        tree.rollback(inner);
+        assert_eq!(tree.lookup(view, a).unwrap().unwrap(), b"two");
+        assert!(tree.lookup(view, b).unwrap().is_none());
+        tree.rollback(outer);
+        assert_eq!(tree.lookup(view, a).unwrap().unwrap(), b"one");
     }
 
     #[test]

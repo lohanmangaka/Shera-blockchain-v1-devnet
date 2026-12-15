@@ -1,6 +1,6 @@
 # Shera Blockchain
 
-Shera is a Rust devnet for reusable contracts on edge hardware. Developers register a circuit template once. Callers can prove a state change with a Goldilocks STARK, including calls with private inputs. Validators can also execute small public templates directly. Each transaction carries its own ML-DSA authorization.
+Shera is a Rust devnet for contracts on edge hardware such as phones. Contracts run on every validator in a small 128-bit integer VM, hold tokens and pay them out. Private templates let a caller prove a state change with a Goldilocks STARK without revealing its inputs. Each transaction carries its own ML-DSA authorization and stays valid until its expiry height.
 
 ## Run Shera
 
@@ -33,10 +33,10 @@ For a reproducible phone workload, see the [50-block measurements](EDGE_RESULTS.
 
 ## How it works
 
-- **Circuit registry.** Shera assembly compiles into a deterministic instruction schedule over Goldilocks. Each immutable, versioned template records its source, input layout and verification commitment in a Merkle trie. Template calls can compose registered code and update up to four adjacent state cells atomically.
-- **Public execution.** An ordered batch can update the same cells repeatedly. The wallet signs each result and validators check it against the preceding transaction's state. Private inputs and proof-based wallet policies retain their proof requirements.
+- **Contracts.** Contract assembly compiles to at most 4,096 forward-only instructions over unsigned 128-bit integers with checked arithmetic, a 256-bit multiply-divide, comparisons, hashing, key-value storage and token payouts. Validators compute every result in block order, so many users can trade on one shared pool. A call can deposit tokens into the contract's account. A failed call is undone and charged.
+- **Private templates.** A separate assembly compiles into a deterministic instruction schedule over Goldilocks. Each immutable, versioned template records its source, input layout and verification commitment in the registry trie. A call proves its update to up to four adjacent state cells.
 - **STARKs.** Plonky3 provides hiding FRI commitments over Goldilocks. Full validators verify template proofs using the authenticated key and public statement. They check transaction signatures, nonces, gas and state changes separately. Token transfers use checked integer arithmetic and carry no proof.
-- **Ledger.** SQLite WAL stores compact binary bodies and receipts, separate certified headers and immutable Merkle tries. Repeated writes to one balance produce a single final leaf for the block. SHERA begins with 100 million coins and 18 decimal places. Checked integer balances support custom assets. Base fees burn SHERA, proposers receive tips and template registrations fund the maintenance account.
+- **Ledger.** SQLite WAL stores canonical postcard bodies and receipts, separate certified headers and immutable Merkle tries. Repeated writes to one balance produce a single final leaf for the block. SHERA begins with 100 million coins and 18 decimal places. Checked integer balances support custom assets. Base fees burn SHERA, proposers receive tips and template registrations fund the maintenance account.
 - **Finality.** A weighted validator set runs two voting phases. In a staked devnet, any funded wallet can bond a validator key and enter the next epoch election. A precommit certificate requires more than two thirds of voting power. Validators persist votes and locks and can retry with a different proposer in a later round. Light clients follow signed headers and verify state and registry proofs from peers.
 - **Wallets and credentials.** ML-DSA-44 authenticates wallets, validators and credential issuers. A wallet can adopt a threshold key policy and a circuit-based spending rule. A holder can prove an issuer-attested age threshold while keeping the birth date and salt out of the presentation.
 

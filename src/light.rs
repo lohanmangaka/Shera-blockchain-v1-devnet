@@ -49,7 +49,7 @@ impl LightClient {
             .min(self.header.height.saturating_add(max_headers));
         let mut paging = true;
         while self.header.height < target {
-            let height = self.header.anchor()?.height;
+            let height = self.header.next_height()?;
             let count = (target - self.header.height).min(HEADERS_PER_PAGE);
             if paging && count > 1 {
                 let page = get_bounded::<Vec<CertifiedHeader>>(

@@ -1,12 +1,17 @@
 //! Bounded JSON transport for full nodes and header-only clients.
+//! Limits are set from canonical sizes. JSON spends at most three bytes per
+//! canonical byte, mostly on hex identifiers and proofs.
 use crate::chain::{MAX_BLOCK_BYTES, MAX_CERT_BYTES};
 use anyhow::{Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{io::Read, net::SocketAddr, time::Duration};
 use ureq::Agent;
 const TIMEOUT: Duration = Duration::from_secs(5);
-pub(crate) const MAX_ROUND_BYTES: usize = MAX_BLOCK_BYTES + 2 * MAX_CERT_BYTES + 65536;
-pub(crate) const MAX_HEADER_BYTES: usize = MAX_CERT_BYTES + 65536;
+pub(crate) const fn json_limit(canonical: usize) -> usize {
+    canonical * 3 + 65536
+}
+pub(crate) const MAX_ROUND_BYTES: usize = json_limit(MAX_BLOCK_BYTES + 2 * MAX_CERT_BYTES);
+pub(crate) const MAX_HEADER_BYTES: usize = json_limit(MAX_CERT_BYTES);
 pub(crate) const HEADERS_PER_PAGE: u64 = 4;
 
 pub fn agent() -> Agent {

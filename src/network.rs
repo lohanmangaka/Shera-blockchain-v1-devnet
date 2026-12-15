@@ -1,6 +1,6 @@
 //! Peer synchronization, certificate collection and versioned JSON RPC.
 pub use crate::light::LightClient;
-use crate::transport::{MAX_ROUND_BYTES, get_bounded, post_bytes, read_body, url};
+use crate::transport::{MAX_ROUND_BYTES, get_bounded, json_limit, post_bytes, read_body, url};
 pub use crate::transport::{agent, get, post};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -74,7 +74,7 @@ fn synchronize_to(
     );
     let mut local = ledger.head()?;
     while local.height < target.height {
-        let next = local.anchor()?.height;
+        let next = local.next_height()?;
         let block: Block = get(client, peer, &format!("block/{next}"))?;
         ensure!(
             block.header.height == next,
@@ -179,7 +179,7 @@ fn route(
         }
         (&Method::Get, ["", "v1", "pending"]) => to_json(ledger.pending()?),
         (&Method::Post, ["", "v1", "submit"]) => {
-            let t: SignedTx = read_body(r.as_reader(), MAX_TX_BYTES)?;
+            let t: SignedTx = read_body(r.as_reader(), json_limit(MAX_TX_BYTES))?;
             let id = ledger.enqueue(&t)?;
             if let Some(leader) = wake {
                 leader.unpark();
@@ -187,7 +187,7 @@ fn route(
             to_json(id)
         }
         (&Method::Post, ["", "v1", "submit-batch"]) => {
-            let txs: Vec<SignedTx> = read_body(r.as_reader(), MAX_BLOCK_BYTES)?;
+            let txs: Vec<SignedTx> = read_body(r.as_reader(), json_limit(MAX_BLOCK_BYTES))?;
             let ids = ledger.enqueue_batch(&txs)?;
             if !ids.is_empty()
                 && let Some(leader) = wake
@@ -207,7 +207,7 @@ fn route(
         }
         (&Method::Post, ["", "v1", "precommit-ref"]) => {
             let k = key.context("node has no validator key")?;
-            let m: CertificateMessage = read_body(r.as_reader(), MAX_CERT_BYTES + 4096)?;
+            let m: CertificateMessage = read_body(r.as_reader(), json_limit(MAX_CERT_BYTES))?;
             let proposal = cache.find(m.proposal)?;
             check_clock(ledger, &proposal)?;
             let prevotes = PrevoteCertificate {
@@ -225,7 +225,7 @@ fn route(
             to_json(approval)
         }
         (&Method::Post, ["", "v1", "commit-ref"]) => {
-            let m: CertificateMessage = read_body(r.as_reader(), MAX_CERT_BYTES + 4096)?;
+            let m: CertificateMessage = read_body(r.as_reader(), json_limit(MAX_CERT_BYTES))?;
             let proposal = cache.find(m.proposal)?;
             let mut b = proposal.block.clone();
             b.final_round = Some(m.proposal.round);
@@ -234,7 +234,7 @@ fn route(
             to_json(b.header.id()?)
         }
         (&Method::Post, ["", "v1", "commit"]) => {
-            let b: Block = read_body(r.as_reader(), MAX_BLOCK_BYTES)?;
+            let b: Block = read_body(r.as_reader(), MAX_ROUND_BYTES)?;
             ledger.accept(&b)?;
             to_json(b.header.id()?)
         }
@@ -354,7 +354,7 @@ fn tick(
     let Some(round) = active_round(&head, ledger.genesis(), time) else {
         return Ok(());
     };
-    if current.leader(head.anchor()?.height, round) != public(key) {
+    if current.leader(head.next_height()?, round) != public(key) {
         return Ok(());
     }
     // A response can be an entire block. Bound simultaneous large

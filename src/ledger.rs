@@ -1,6 +1,6 @@
 //! SQLite-backed state transitions. The write transaction includes the trie, blocks and receipts.
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::RefCell,
     collections::{HashMap, VecDeque},
     path::Path,
     rc::Rc,
@@ -16,16 +16,19 @@ use crate::{
     auth::{PublicKey, SigningKey},
     chain::*,
     circuit::{self, Environment, Program, STATE_CELLS},
+    contract::{self, Contract},
     merkle::{self, Changes, Path as MerklePath, Trie},
     proof::{self, Call, PreparedCircuit},
     staking::{self, Bond, Exit, StakeRules},
+    state_proof::{contract_account, contract_key, token_count_key, token_number_key},
     storage,
-    types::{Amount, GWEI, Id, NATIVE, UNIT, address, hash, public},
+    types::{Amount, GWEI, Id, NATIVE, UNIT, address, decode, encode, hash, public},
 };
 
 const SCHEMA:&str="
 CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS blocks (height INTEGER PRIMARY KEY, bytes BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS certificates (height INTEGER PRIMARY KEY, bytes BLOB NOT NULL, receipt_ids BLOB);
 CREATE TABLE IF NOT EXISTS receipts (id BLOB PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS votes (
     height INTEGER NOT NULL, round INTEGER NOT NULL, phase INTEGER NOT NULL, hash BLOB NOT NULL,
@@ -35,31 +38,33 @@ CREATE TABLE IF NOT EXISTS proposals (
     height INTEGER NOT NULL, round INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(height,round)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS locks (height INTEGER PRIMARY KEY, bytes BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS pending (seq INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE, bytes BLOB NOT NULL);";
+CREATE TABLE IF NOT EXISTS pending (
+    seq INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE, sender BLOB NOT NULL,
+    nonce INTEGER NOT NULL, expires INTEGER NOT NULL, bytes BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pending_sender ON pending(sender, nonce);
+CREATE INDEX IF NOT EXISTS pending_expiry ON pending(expires);";
 
-const JSON_DB: i64 = 4;
-const DB_VERSION: i64 = 5;
-const CERTIFICATES: &str = "CREATE TABLE IF NOT EXISTS certificates (
-    height INTEGER PRIMARY KEY, bytes BLOB NOT NULL, receipt_ids BLOB
-)";
-
-fn packed(db: &Connection) -> Result<bool> {
-    Ok(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == DB_VERSION)
-}
+/// Protocol 4 databases. Earlier schemas belong to earlier protocols.
+const DB_VERSION: i64 = 6;
 
 const KEY_CACHE: usize = 64;
 const PENDING_LIMIT: i64 = 2048;
 const PENDING_BYTES: i64 = 32 * 1024 * 1024;
 
-/// The caller supplies wallet indices, never wallet names or secret key paths.
+/// One contract call in a signed batch. The caller supplies wallet indices,
+/// never wallet names or secret key paths.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PublicCall {
+pub struct ContractCall {
     #[serde(default)]
     pub signer: usize,
     #[serde(default)]
-    pub slot: u64,
-    pub public: Vec<u64>,
+    pub args: Vec<Amount>,
+    #[serde(default)]
+    pub accounts: Vec<Id>,
+    #[serde(default)]
+    pub deposits: Vec<Deposit>,
 }
 
 const BOOTSTRAP: &[(&str, &str)] = &[
@@ -99,13 +104,16 @@ impl Roots {
         }
     }
 }
+/// A database failure stops the node. Every other action error is a
+/// deterministic failure that the block records and charges.
+fn is_fatal(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| cause.is::<rusqlite::Error>())
+}
 fn get_value<T: DeserializeOwned>(tree: &Trie<'_>, root: Id, key: Id) -> Result<Option<T>> {
-    tree.lookup(root, key)?
-        .map(|b| Ok(serde_json::from_slice(&b)?))
-        .transpose()
+    tree.lookup(root, key)?.map(|b| decode(&b)).transpose()
 }
 fn set_value<T: Serialize>(tree: &Trie<'_>, root: &mut Id, key: Id, value: &T) -> Result<()> {
-    tree.insert(root, key, &serde_json::to_vec(value)?)
+    tree.insert(root, key, &encode(value)?)
 }
 
 pub use crate::state_proof::{balance_key, signer_key, token_key};
@@ -139,7 +147,7 @@ fn add_balance(tree: &Trie<'_>, root: &mut Id, a: Id, symbol: &str, n: u128) -> 
 fn sub_balance(tree: &Trie<'_>, root: &mut Id, a: Id, symbol: &str, n: u128) -> Result<()> {
     let value = balance(tree, *root, a, symbol)?
         .checked_sub(n)
-        .context("insufficient balance")?;
+        .with_context(|| format!("insufficient {symbol} balance"))?;
     set_balance(tree, root, a, symbol, value)
 }
 fn account(tree: &Trie<'_>, root: Id, a: Id) -> Result<Account> {
@@ -150,6 +158,7 @@ fn token(tree: &Trie<'_>, root: Id, symbol: &str) -> Result<Token> {
 }
 fn write_token(tree: &Trie<'_>, root: &mut Id, t: &Token) -> Result<()> {
     set_value(tree, root, token_key(&t.symbol), t)?;
+    set_value(tree, root, token_number_key(t.number), &t.symbol)?;
     tree.record("token", t.symbol.clone(), t)
 }
 fn template(tree: &Trie<'_>, root: Id, id: Id) -> Result<Template> {
@@ -199,6 +208,10 @@ fn resolve_program(tree: &Trie<'_>, root: Id, source: &str) -> Result<Program> {
         budget.set(left);
         circuit::compile(src, &|id| {
             let callee = template(tree, root, id)?;
+            ensure!(
+                callee.kind != Kind::Contract,
+                "TEMPLATE_CALL needs a private template"
+            );
             resolve(tree, root, &callee.source, depth + 1, budget)
         })
     }
@@ -269,29 +282,48 @@ fn settle_epoch(
     candidate.validate()?;
     Ok((candidate != *current).then_some(candidate))
 }
-fn synthesis(
-    source: String,
-    scope: Scope,
-    name: String,
+/// Registry metadata for a deployment. Private kinds carry a STARK key.
+struct Registration<'a> {
+    source: &'a str,
+    kind: Kind,
+    name: &'a str,
     version: u32,
     creator: Option<Id>,
     height: u64,
-    program: &Program,
-) -> Result<Template> {
-    Ok(Template {
-        id: Template::address(scope, &source),
-        source,
-        scope,
-        name,
-        version,
-        creator,
-        height,
-        key: proof::verification_key(program)?,
-        steps: program.len() as u16,
-        public: program.public as u8,
-        private: program.private as u8,
-        cells: program.cells as u8,
-    })
+}
+impl Registration<'_> {
+    fn private(&self, program: &Program) -> Result<Template> {
+        Ok(Template {
+            id: Template::address(self.kind, self.source),
+            name: self.name.to_owned(),
+            version: self.version,
+            creator: self.creator,
+            height: self.height,
+            source: self.source.to_owned(),
+            kind: self.kind,
+            key: Some(proof::verification_key(program)?),
+            steps: program.len() as u16,
+            public: program.public_inputs() as u8,
+            private: program.private_inputs() as u8,
+            cells: program.state_cells() as u8,
+        })
+    }
+    fn contract(&self, code: &Contract) -> Template {
+        Template {
+            id: Template::address(Kind::Contract, self.source),
+            name: self.name.to_owned(),
+            version: self.version,
+            creator: self.creator,
+            height: self.height,
+            source: self.source.to_owned(),
+            kind: Kind::Contract,
+            key: None,
+            steps: code.len() as u16,
+            public: 0,
+            private: 0,
+            cells: 0,
+        }
+    }
 }
 fn metadata<T: DeserializeOwned>(db: &Connection, name: &str) -> Result<T> {
     let bytes: Vec<u8> =
@@ -318,16 +350,15 @@ fn body_window(db: &Connection) -> Result<Option<u64>> {
 }
 
 fn stored_header(db: &Connection, height: u64) -> Result<Option<Header>> {
-    #[derive(Deserialize)]
-    struct Projection {
-        header: Header,
+    if height == 0 {
+        let genesis: Option<Block> = load_row(db, "SELECT bytes FROM blocks WHERE height=?", 0)?;
+        return Ok(genesis.map(|b| b.header));
     }
-    let sql = if height != 0 && (packed(db)? || body_window(db)?.is_some()) {
-        "SELECT bytes FROM certificates WHERE height=?"
-    } else {
-        "SELECT bytes FROM blocks WHERE height=?"
-    };
-    let row: Option<Projection> = load_row(db, sql, i64::try_from(height)?)?;
+    let row: Option<CertifiedHeader> = load_row(
+        db,
+        "SELECT bytes FROM certificates WHERE height=?",
+        i64::try_from(height)?,
+    )?;
     Ok(row.map(|r| r.header))
 }
 
@@ -399,8 +430,8 @@ impl Ledger {
         setup(&db)?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(
-            matches!(version, 0 | JSON_DB | DB_VERSION),
-            "incompatible database version. Protocol 2 uses a fresh ML-DSA chain"
+            matches!(version, 0 | DB_VERSION),
+            "this database belongs to an earlier protocol. Protocol 4 needs a fresh database"
         );
         db.pragma_update(None, "journal_mode", "WAL")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -429,6 +460,7 @@ impl Ledger {
                 )?;
             }
             write_token(&tree, &mut roots.state, &Token::native())?;
+            set_value(&tree, &mut roots.state, token_count_key(), &1u64)?;
             for (a, n) in &genesis.allocations {
                 set_balance(&tree, &mut roots.state, *a, NATIVE, n.0)?;
             }
@@ -453,15 +485,15 @@ impl Ledger {
             set_metadata(&tx, "committee", &committee)?;
             for &(name, code) in BOOTSTRAP {
                 let program = resolve_program(&tree, roots.registry, code)?;
-                let t = synthesis(
-                    code.to_owned(),
-                    Scope::Account,
-                    name.to_owned(),
-                    1,
-                    None,
-                    0,
-                    &program,
-                )?;
+                let t = Registration {
+                    source: code,
+                    kind: Kind::Account,
+                    name,
+                    version: 1,
+                    creator: None,
+                    height: 0,
+                }
+                .private(&program)?;
                 save_template(&tree, &mut roots.registry, &t)?;
             }
             tree.flush([roots.state, roots.registry])?;
@@ -478,6 +510,7 @@ impl Ledger {
                 state_root: roots.state,
                 registry_root: roots.registry,
                 tx_root: tx_root(&[])?,
+                receipt_root: receipt_root(&[])?,
                 tx_count: 0,
                 gas_used: 0,
                 base_fee: Amount(GWEI),
@@ -495,12 +528,7 @@ impl Ledger {
             )?;
             set_metadata(&tx, "genesis", &genesis)?;
         }
-        // A schema 4 node can continue using its original JSON database.
-        // Only newly created nodes opt in to compact records.
-        if version != JSON_DB {
-            tx.execute_batch(CERTIFICATES)?;
-            tx.pragma_update(None, "user_version", DB_VERSION)?;
-        }
+        tx.pragma_update(None, "user_version", DB_VERSION)?;
         tx.commit()?;
         Ok(Self {
             db,
@@ -522,7 +550,7 @@ impl Ledger {
         setup(&db)?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(
-            matches!(version, JSON_DB | DB_VERSION),
+            version == DB_VERSION,
             "database is uninitialized or belongs to another protocol version"
         );
         let genesis: Genesis = metadata(&db, "genesis")?;
@@ -539,6 +567,7 @@ impl Ledger {
     pub fn genesis(&self) -> &Genesis {
         &self.genesis
     }
+    /// The chain identifier every transaction signs.
     pub fn id(&self) -> Id {
         self.id
     }
@@ -556,18 +585,16 @@ impl Ledger {
             head.height == 0,
             "configure body retention before the first block"
         );
-        db.execute_batch(CERTIFICATES)?;
         set_metadata(&db, "body_window", &count)?;
         db.commit()?;
         Ok(())
     }
     pub fn light_checkpoint(&self) -> Result<crate::light::LightClient> {
         let snapshot = self.db.unchecked_transaction()?;
-        let initial: Block = load_row(&snapshot, "SELECT bytes FROM blocks WHERE height=?", 0)?
-            .context("missing genesis block")?;
+        let initial = stored_header(&snapshot, 0)?.context("missing genesis block")?;
         let checkpoint = crate::light::LightClient {
             genesis: self.genesis.clone(),
-            genesis_hash: initial.header.id()?,
+            genesis_hash: initial.id()?,
             header: metadata(&snapshot, "head")?,
             committee: metadata(&snapshot, "committee")?,
         };
@@ -584,70 +611,57 @@ impl Ledger {
         merkle::list(&self.db, "bond")
     }
     pub fn block(&self, height: u64) -> Result<Option<Block>> {
-        if height != 0 && packed(&self.db)? {
-            let mut query = self.db.prepare_cached(
-                "SELECT c.bytes, b.bytes FROM blocks b JOIN certificates c USING(height) WHERE b.height=?"
-            )?;
-            let mut rows = query.query([i64::try_from(height)?])?;
-            let Some(row) = rows.next()? else {
-                return Ok(None);
-            };
-            let cert = serde_json::from_slice(row.get_ref(0)?.as_blob()?)?;
-            return Ok(Some(storage::block(cert, row.get_ref(1)?.as_blob()?)?));
+        if height == 0 {
+            return load_row(&self.db, "SELECT bytes FROM blocks WHERE height=?", 0);
         }
-        load_row(
-            &self.db,
-            "SELECT bytes FROM blocks WHERE height=?",
-            i64::try_from(height)?,
-        )
+        let mut query = self.db.prepare_cached(
+            "SELECT c.bytes, b.bytes FROM blocks b JOIN certificates c USING(height) WHERE b.height=?",
+        )?;
+        let mut rows = query.query([i64::try_from(height)?])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let cert: CertifiedHeader = decode(row.get_ref(0)?.as_blob()?)?;
+        Ok(Some(storage::block(cert, row.get_ref(1)?.as_blob()?)?))
     }
     pub(crate) fn certified_headers(&self, start: u64, count: u64) -> Result<Vec<CertifiedHeader>> {
         ensure!(
             start > 0 && (1..=crate::transport::HEADERS_PER_PAGE).contains(&count),
             "invalid header range"
         );
-        // A projection of the stored block. Serde skips transactions and proof data.
-        #[derive(Deserialize)]
-        struct StoredCertificate {
-            header: Header,
-            proposal: Approval,
-            certificate: Vec<Approval>,
-            final_round: u32,
-            next_committee: Option<ValidatorSet>,
-        }
-        let sql = if packed(&self.db)? || body_window(&self.db)?.is_some() {
-            "SELECT bytes FROM certificates WHERE height>=? ORDER BY height LIMIT ?"
-        } else {
-            "SELECT bytes FROM blocks WHERE height>=? ORDER BY height LIMIT ?"
-        };
-        let mut statement = self.db.prepare_cached(sql)?;
+        let mut statement = self.db.prepare_cached(
+            "SELECT bytes FROM certificates WHERE height>=? ORDER BY height LIMIT ?",
+        )?;
         let mut rows = statement.query(params![i64::try_from(start)?, i64::try_from(count)?])?;
         let mut headers = Vec::with_capacity(count as usize);
         while let Some(row) = rows.next()? {
-            let stored: StoredCertificate = serde_json::from_slice(row.get_ref(0)?.as_blob()?)?;
-            headers.push(CertifiedHeader {
-                header: stored.header,
-                proposal: stored.proposal,
-                certificate: stored.certificate,
-                final_round: stored.final_round,
-                next_committee: stored.next_committee,
-            });
+            headers.push(decode(row.get_ref(0)?.as_blob()?)?);
         }
         Ok(headers)
     }
     pub fn receipt(&self, id: Id) -> Result<Option<Receipt>> {
-        read_receipt(&self.db, id, packed(&self.db)?)
+        read_receipt(&self.db, id)
     }
     pub(crate) fn receipts(&self, ids: &[Id]) -> Result<Vec<Option<Receipt>>> {
         ensure!(ids.len() <= MAX_BLOCK_TXS, "too many receipt lookups");
         let db = self.db.unchecked_transaction()?;
-        let compact = packed(&db)?;
-        ids.iter()
-            .map(|&id| read_receipt(&db, id, compact))
-            .collect()
+        ids.iter().map(|&id| read_receipt(&db, id)).collect()
     }
     pub fn account(&self, a: Id) -> Result<Account> {
         account(&Trie::new(&self.db), self.head()?.state_root, a)
+    }
+    /// The next nonce for a sender, after its finalized and locally pending transactions.
+    pub fn next_nonce(&self, sender: Id) -> Result<u64> {
+        let finalized = self.account(sender)?.nonce;
+        let pending: Option<i64> = self.db.query_row(
+            "SELECT MAX(nonce) FROM pending WHERE sender=?",
+            [sender],
+            |r| r.get(0),
+        )?;
+        Ok(match pending {
+            Some(n) => finalized.max(u64::try_from(n)? + 1),
+            None => finalized,
+        })
     }
     pub fn balance(&self, a: Id, symbol: &str) -> Result<u128> {
         balance(&Trie::new(&self.db), self.head()?.state_root, a, symbol)
@@ -664,6 +678,7 @@ impl Ledger {
     pub fn template(&self, id: Id) -> Result<Template> {
         template(&Trie::new(&self.db), self.head()?.registry_root, id)
     }
+    /// Compile private template source against the current registry.
     pub fn compile(&self, source: &str) -> Result<Program> {
         resolve_program(&Trie::new(&self.db), self.head()?.registry_root, source)
     }
@@ -677,6 +692,16 @@ impl Ledger {
             caller,
             key,
         )
+    }
+    /// A contract storage value, global when `owner` is None.
+    pub fn contract_value(&self, contract: Id, owner: Option<Id>, key: u128) -> Result<u128> {
+        let tree = Trie::new(&self.db);
+        let value: Option<Amount> = get_value(
+            &tree,
+            self.head()?.state_root,
+            contract_key(contract, owner, key),
+        )?;
+        Ok(value.unwrap_or_default().0)
     }
     pub fn path(&self, height: u64, key: Id, registry: bool) -> Result<MerklePath> {
         let header = stored_header(&self.db, height)?.context("header not found")?;
@@ -698,6 +723,7 @@ impl Ledger {
             cache.push_back(entry);
             return Ok(result);
         }
+        ensure!(t.kind != Kind::Contract, "contracts have no circuit");
         let program = resolve_program(tree, root, &t.source)?;
         let height = program.height();
         // The expanded preprocessing matrices grow linearly with the trace height.
@@ -712,13 +738,14 @@ impl Ledger {
         }
         let setup = Arc::new(PreparedCircuit::new(program)?);
         ensure!(
-            setup.key() == t.key,
+            Some(setup.key()) == t.key,
             "local compiler disagrees with the registered key"
         );
         cache.push_back((t.id, setup.clone()));
         Ok(setup)
     }
-    /// Prepare a complete, signed envelope using a consistent snapshot of the current tip.
+    /// Prepare a complete, signed envelope from a consistent snapshot of the current head.
+    /// A private call proves its transition from the cells it reads now.
     pub fn prove_transaction(
         &self,
         mut intent: Intent,
@@ -729,14 +756,11 @@ impl Ledger {
         let db = self.db.unchecked_transaction()?;
         let tree = Trie::new(&db);
         let head: Header = metadata(&db, "head")?;
-        ensure!(
-            intent.anchor == head.anchor()?,
-            "transaction requires the current tip"
-        );
+        ensure!(intent.chain == self.id, "transaction names another chain");
         intent.action.validate_shape()?;
         // The output is part of the signed intent, so evaluate it before deriving the transcript.
         let caller = intent.sender;
-        let height = intent.anchor.height;
+        let height = intent.expires;
         let prepared = if let Action::Call {
             template: id,
             slot: s,
@@ -762,7 +786,7 @@ impl Ledger {
             *outputs = result[..usize::from(t.cells)].to_vec();
             Some((p, old, env))
         } else {
-            ensure!(witness.is_empty(), "only circuit calls accept a witness");
+            ensure!(witness.is_empty(), "only private calls accept a witness");
             None
         };
         let action_proof = match &intent.action {
@@ -840,112 +864,104 @@ impl Ledger {
         tx.verify_approvals(&a, |id| registered_key(&tree, head.state_root, id))?;
         Ok(tx)
     }
-    /// Sign an ordered sequence against a single snapshot. The transient trie
-    /// includes prior calls, fees and nonces, but no writes reach the database.
-    pub fn prepare_public_calls(
-        &self,
-        id: Id,
-        keys: &[SigningKey],
-        calls: Vec<PublicCall>,
-    ) -> Result<Vec<SignedTx>> {
-        self.prepare_ordered(
-            keys,
-            calls.into_iter().map(|call| {
-                (
-                    call.signer,
-                    Action::Call {
-                        template: id,
-                        slot: call.slot,
-                        public: call.public,
-                        outputs: Vec::new(),
-                    },
-                )
-            }),
-        )
-    }
-
-    fn prepare_ordered(
-        &self,
-        keys: &[SigningKey],
-        calls: impl ExactSizeIterator<Item = (usize, Action)>,
-    ) -> Result<Vec<SignedTx>> {
+    /// Execute an unsigned intent against the current head and discard the
+    /// result. Wallets use it to preview contract outputs and estimate gas.
+    pub fn simulate(&self, intent: Intent) -> Result<Receipt> {
         ensure!(
-            (1..=MAX_BLOCK_TXS).contains(&calls.len()),
-            "invalid batch size"
+            !matches!(intent.action, Action::Call { .. }),
+            "prove a private call instead of simulating it"
         );
         let db = self.db.unchecked_transaction()?;
         let tree = Trie::new(&db);
         let head: Header = metadata(&db, "head")?;
         let mut roots = Roots::from(&head);
         tree.stage_state(&mut roots.state);
-        // Public calls carry no priority fee and cannot read time or producer.
-        let ex = Execution::new(&tree, &self.genesis, &head, Id::default(), head.time)?;
-        let fee_cap = Amount(ex.base_fee.checked_mul(2).context("fee cap overflow")?);
+        let time = next_time(&self.genesis, &head)?;
+        let ex = Execution::new(&tree, &self.genesis, self.id, &head, Id::default(), time)?;
+        let sender = account(&tree, roots.state, intent.sender)?;
+        let tx = SignedTx {
+            intent,
+            approvals: Vec::new(),
+            action_proof: ActionProof::None,
+            policy_proof: None,
+        };
+        tx.intent.action.validate_shape()?;
+        ex.execute(&mut roots, &tx, sender)
+    }
+    /// Sign a batch of contract calls. Validators compute every result, so
+    /// the wallet only assigns consecutive nonces per signer.
+    pub fn sign_contract_calls(
+        &self,
+        contract: Id,
+        keys: &[SigningKey],
+        calls: Vec<ContractCall>,
+        gas_limit: u64,
+        lifetime: u64,
+    ) -> Result<Vec<SignedTx>> {
+        ensure!(
+            (1..=MAX_BLOCK_TXS).contains(&calls.len()),
+            "invalid batch size"
+        );
+        ensure!(
+            gas_limit <= BLOCK_GAS_LIMIT,
+            "gas limit exceeds the block limit"
+        );
+        let head = self.head()?;
+        let tree = Trie::new(&self.db);
+        let fee_cap = Amount(
+            head.child_fee()?
+                .checked_mul(2)
+                .context("fee cap overflow")?,
+        );
+        let expires = head
+            .height
+            .checked_add(lifetime.clamp(1, MAX_LIFETIME))
+            .context("expiry overflow")?;
+        let mut nonces: HashMap<Id, u64> = HashMap::new();
         let mut batch = Vec::with_capacity(calls.len());
         let mut signing = Vec::with_capacity(calls.len());
-        let mut gas = 0;
-        for (signer, mut action) in calls {
-            let key = keys.get(signer).context("unknown signer index")?;
+        for call in calls {
+            let key = keys.get(call.signer).context("unknown signer index")?;
             let sender = address(public(key));
-            let (gas_limit, action_proof) = match &mut action {
-                Action::Call {
-                    template,
-                    slot,
-                    public,
-                    outputs,
-                } => {
-                    let cached = ex.load_template(*template)?;
-                    let t = &cached.template;
-                    let call = Call {
-                        env: Environment {
-                            caller: sender,
-                            slot: *slot,
-                            height: ex.anchor.height,
-                        },
-                        context: Id::default(),
-                        public,
-                        old: read_cells(&tree, roots.state, t, sender, *slot)?,
-                    };
-                    let result = proof::evaluate(ex.public_program(&cached)?, call, &[])?;
-                    *outputs = result[..usize::from(t.cells)].to_vec();
-                    (action.gas(Some(t), false)?, ActionProof::PublicExecution)
-                }
-                _ => bail!("invalid batch action"),
+            if let Some(policy) = &self.account(sender)?.policy {
+                ensure!(
+                    policy.threshold == 1
+                        && policy.template.is_none()
+                        && policy.keys.binary_search(&public(key)).is_ok(),
+                    "batch signer cannot satisfy wallet policy"
+                );
+            }
+            if !nonces.contains_key(&sender) {
+                nonces.insert(sender, self.next_nonce(sender)?);
+            }
+            let nonce = nonces.get_mut(&sender).expect("nonce was inserted");
+            let action = Action::Invoke {
+                contract,
+                args: call.args,
+                accounts: call.accounts,
+                deposits: call.deposits,
             };
-            gas += gas_limit;
-            ensure!(gas <= BLOCK_GAS_LIMIT, "batch exceeds block gas limit");
-            let sender_account = account(&tree, roots.state, sender)?;
-            let tx = SignedTx {
+            action.validate_shape()?;
+            batch.push(SignedTx {
                 intent: Intent {
-                    anchor: ex.anchor.clone(),
+                    chain: self.id,
                     sender,
-                    nonce: sender_account.nonce,
+                    nonce: *nonce,
+                    expires,
                     gas_limit,
                     fee_cap,
                     tip: Amount(0),
                     action,
                 },
-                action_proof,
                 approvals: Vec::new(),
+                action_proof: ActionProof::None,
                 policy_proof: None,
-            };
-            // The wallet's private scratch state is discarded. Only public
-            // calls can enter here, and they cannot replace the signer policy.
-            if let Some(policy) = &sender_account.policy {
-                ensure!(
-                    policy.threshold == 1 && policy.keys.binary_search(&public(key)).is_ok(),
-                    "batch signer cannot satisfy wallet policy"
-                );
-            }
-            tx.intent.action.validate_shape()?;
-            ex.execute(&mut roots, &tx, sender_account)?;
-            signing.push((key, ex.parent_key(public(key))?.is_none()));
-            batch.push(tx);
+            });
+            *nonce += 1;
+            let registered = registered_key(&tree, head.state_root, public(key))?.is_some();
+            signing.push((key, !registered));
         }
-        // No SQLite snapshot or mutable VM state is needed for signing.
-        drop(ex);
         drop(tree);
-        drop(db);
         sign_ordered_batch(&mut batch, &signing, body_budget())?;
         Ok(batch)
     }
@@ -993,7 +1009,7 @@ impl Ledger {
             current.members.len() == 1,
             "use the network to form a multi-validator certificate"
         );
-        let height = i64::try_from(parent.anchor()?.height)?;
+        let height = i64::try_from(parent.next_height()?)?;
         let reserved: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM proposals WHERE height=?1)
                  OR EXISTS(SELECT 1 FROM votes WHERE height=?1)
@@ -1014,6 +1030,7 @@ impl Ledger {
         let (mut block, transition) = assemble(
             &db,
             &self.genesis,
+            self.id,
             &parent,
             &current,
             key,
@@ -1043,7 +1060,7 @@ impl Ledger {
         Ok(Some((block, transition.receipts)))
     }
     pub fn locked(&self) -> Result<Option<LockedBlock>> {
-        let height = i64::try_from(self.head()?.anchor()?.height)?;
+        let height = i64::try_from(self.head()?.next_height()?)?;
         load_row(&self.db, "SELECT bytes FROM locks WHERE height=?", height)
     }
     pub fn propose(
@@ -1058,21 +1075,23 @@ impl Ledger {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let parent: Header = metadata(&db, "head")?;
         let current: ValidatorSet = metadata(&db, "committee")?;
-        let height = parent.anchor()?.height;
+        let height = parent.next_height()?;
         ensure!(
             public(key) == current.leader(height, round),
             "this validator is outside its round"
         );
         let h = i64::try_from(height)?;
-        let cached: Option<Vec<u8>> = db
+        let cached: Option<RoundProposal> = db
             .query_row(
                 "SELECT bytes FROM proposals WHERE height=? AND round=?",
                 params![h, round],
-                |r| r.get(0),
+                |r| r.get::<_, Vec<u8>>(0),
             )
-            .optional()?;
-        if let Some(bytes) = cached {
-            return Ok(serde_json::from_slice(&bytes)?);
+            .optional()?
+            .map(|bytes| decode(&bytes))
+            .transpose()?;
+        if let Some(proposal) = cached {
+            return Ok(proposal);
         }
         let mut executed = None;
         let (block, justification) = if let Some(locked) = carry {
@@ -1087,6 +1106,7 @@ impl Ledger {
             let (block, transition) = assemble(
                 &db,
                 &self.genesis,
+                self.id,
                 &parent,
                 &current,
                 key,
@@ -1112,7 +1132,7 @@ impl Ledger {
         };
         db.execute(
             "INSERT INTO proposals(height,round,bytes) VALUES(?,?,?)",
-            params![h, round, serde_json::to_vec(&proposal)?],
+            params![h, round, encode(&proposal)?],
         )?;
         db.commit()?;
         if let Some(transition) = executed {
@@ -1193,7 +1213,7 @@ impl Ledger {
                 prevotes: prevotes.clone(),
             };
             db.execute("INSERT INTO locks(height,bytes) VALUES(?,?) ON CONFLICT(height) DO UPDATE SET bytes=excluded.bytes",
-                params![height,serde_json::to_vec(&locked)?])?;
+                params![height,encode(&locked)?])?;
             remember_vote(&db, height, round, Phase::Precommit, hash)?;
         }
         db.commit()?;
@@ -1260,49 +1280,53 @@ impl Ledger {
         let mut ids = Vec::with_capacity(txs.len());
         {
             let head: Header = metadata(&db, "head")?;
-            let anchor = head.anchor()?;
+            let next = head.next_height()?;
             let fee = head.child_fee()?;
             let tree = Trie::new(&db);
-            let ex = Execution::new(&tree, &self.genesis, &head, Id::default(), head.time)?;
+            let ex = Execution::new(
+                &tree,
+                &self.genesis,
+                self.id,
+                &head,
+                Id::default(),
+                head.time,
+            )?;
             let (mut count, mut len): (i64, i64) = db.query_row(
                 "SELECT count(*), COALESCE(sum(length(bytes)),0) FROM pending",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let mut lookup = db.prepare_cached("SELECT bytes FROM pending WHERE id=?")?;
-            let mut insert = db.prepare_cached("INSERT INTO pending(id,bytes) VALUES(?,?)")?;
+            let mut insert = db.prepare_cached(
+                "INSERT INTO pending(id,sender,nonce,expires,bytes) VALUES(?,?,?,?,?)",
+            )?;
             if !skip_invalid && count == 0 {
                 ex.verify_batch_signatures(txs)?;
             }
             for tx in txs {
                 let checked = (|| -> Result<_> {
-                    ensure!(tx.intent.anchor == anchor, "stale transaction anchor");
-                    if matches!(tx.action_proof, ActionProof::PublicExecution) {
-                        let Action::Call { template: id, .. } = &tx.intent.action else {
-                            bail!("public execution requires a template call");
-                        };
-                        ensure!(
-                            ex.load_template(*id)?.template.private == 0,
-                            "private inputs require a proof"
-                        );
-                    }
-                    let bytes = serde_json::to_vec(tx)?;
+                    let i = &tx.intent;
+                    ensure!(i.chain == self.id, "transaction names another chain");
+                    ensure!(
+                        i.expires >= next && i.expires <= head.height.saturating_add(MAX_LIFETIME),
+                        "transaction expiry outside the admission window"
+                    );
+                    let bytes = encode(tx)?;
                     ensure!(bytes.len() <= MAX_TX_BYTES, "transaction above byte limit");
-                    let id = tx.intent.id()?;
+                    let id = i.id()?;
                     let prior: Option<Vec<u8>> = lookup.query_row([id], |r| r.get(0)).optional()?;
                     if prior.as_deref() == Some(bytes.as_slice()) {
                         return Ok((id, None));
                     }
-                    tx.intent.action.validate_shape()?;
-                    let acct = account(&tree, head.state_root, tx.intent.sender)?;
+                    i.action.validate_shape()?;
+                    let acct = account(&tree, head.state_root, i.sender)?;
                     tx.verify_approvals(&acct, |key| ex.parent_key(key))?;
                     ensure!(
-                        tx.intent.nonce >= acct.nonce
-                            && tx.intent.nonce.saturating_sub(acct.nonce) <= MAX_BLOCK_TXS as u64,
+                        i.nonce >= acct.nonce && i.nonce - acct.nonce <= MAX_BLOCK_TXS as u64,
                         "transaction nonce outside pending window"
                     );
                     ensure!(
-                        tx.intent.fee_cap.0 >= fee && tx.intent.gas_limit <= BLOCK_GAS_LIMIT,
+                        i.fee_cap.0 >= fee && i.gas_limit <= BLOCK_GAS_LIMIT,
                         "invalid fee or gas limit"
                     );
                     if prior.is_some() {
@@ -1317,13 +1341,19 @@ impl Ledger {
                 match checked {
                     Ok((id, bytes)) => {
                         if let Some(bytes) = bytes {
-                            insert.execute(params![id, &bytes])?;
+                            insert.execute(params![
+                                id,
+                                tx.intent.sender,
+                                i64::try_from(tx.intent.nonce)?,
+                                i64::try_from(tx.intent.expires)?,
+                                &bytes
+                            ])?;
                             count += 1;
                             len += bytes.len() as i64;
                         }
                         ids.push(id);
                     }
-                    Err(e) if skip_invalid && e.downcast_ref::<rusqlite::Error>().is_none() => {}
+                    Err(e) if skip_invalid && !is_fatal(&e) => {}
                     Err(e) => return Err(e),
                 }
             }
@@ -1349,7 +1379,7 @@ fn sign_ordered_batch(
                 approval = approval.with_public_key(key);
             }
             tx.approvals.push(approval);
-            bytes += encoded_len(tx)? + 160;
+            bytes += encoded_len(tx)? + 8;
         }
         Ok(bytes)
     }
@@ -1434,7 +1464,7 @@ fn pending(db: &Connection) -> Result<Vec<SignedTx>> {
         if bytes > MAX_BLOCK_BYTES {
             break;
         }
-        txs.push(serde_json::from_slice(raw)?);
+        txs.push(decode(raw)?);
     }
     Ok(txs)
 }
@@ -1444,66 +1474,62 @@ fn load_row<T: DeserializeOwned>(
     id: impl rusqlite::ToSql,
 ) -> Result<Option<T>> {
     let bytes: Option<Vec<u8>> = db.query_row(sql, [id], |r| r.get(0)).optional()?;
-    bytes.map(|v| Ok(serde_json::from_slice(&v)?)).transpose()
+    bytes.map(|v| decode(&v)).transpose()
 }
-fn read_receipt(db: &Connection, id: Id, compact: bool) -> Result<Option<Receipt>> {
+fn read_receipt(db: &Connection, id: Id) -> Result<Option<Receipt>> {
     let mut stmt = db.prepare_cached("SELECT bytes FROM receipts WHERE id=?")?;
     let mut rows = stmt.query([id])?;
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
-    let bytes = row.get_ref(0)?.as_blob()?;
-    Ok(Some(if compact {
-        storage::receipt(id, bytes)?
-    } else {
-        serde_json::from_slice(bytes)?
-    }))
+    Ok(Some(storage::receipt(id, row.get_ref(0)?.as_blob()?)?))
 }
 
 fn store_block(db: &Connection, block: &Block) -> Result<()> {
+    let height = i64::try_from(block.header.height)?;
+    let bytes = if block.header.height == 0 {
+        encode(block)?
+    } else {
+        storage::body(block)?
+    };
     db.execute(
         "INSERT INTO blocks(height,bytes) VALUES(?,?)",
-        params![
-            i64::try_from(block.header.height)?,
-            if block.header.height != 0 && packed(db)? {
-                storage::body(block)?
-            } else {
-                serde_json::to_vec(block)?
-            }
-        ],
+        params![height, bytes],
     )?;
     set_metadata(db, "head", &block.header)
 }
 fn commit_block(db: &Connection, block: &Block, receipts: &[Receipt]) -> Result<()> {
     store_block(db, block)?;
-    let compact = packed(db)?;
-    let window = body_window(db)?;
-    if compact || window.is_some() {
-        retain_history(db, block, receipts, window)?;
-    }
+    retain_history(db, block, receipts, body_window(db)?)?;
     if let Some(next) = &block.next_committee {
         set_metadata(db, "committee", next)?;
     }
     {
         let mut stmt = db.prepare_cached("INSERT INTO receipts(id,bytes) VALUES(?,?)")?;
         for r in receipts {
-            let bytes = if compact {
-                storage::outcome(r)?
-            } else {
-                serde_json::to_vec(r)?
-            };
-            stmt.execute(params![r.hash, bytes])?;
+            stmt.execute(params![r.hash, storage::outcome(r)?])?;
         }
     }
-    db.execute("DELETE FROM pending", [])?;
     let height = i64::try_from(block.header.height)?;
+    // Pending transactions survive the block unless it included them, used
+    // their nonce or passed their expiry.
+    {
+        let mut included = db.prepare_cached("DELETE FROM pending WHERE id=?")?;
+        let mut used = db.prepare_cached("DELETE FROM pending WHERE sender=? AND nonce<=?")?;
+        for tx in &block.transactions {
+            included.execute([tx.intent.id()?])?;
+            used.execute(params![tx.intent.sender, i64::try_from(tx.intent.nonce)?])?;
+        }
+    }
+    db.execute("DELETE FROM pending WHERE expires<=?", [height])?;
     db.execute("DELETE FROM proposals WHERE height<=?", [height])?;
     db.execute("DELETE FROM locks WHERE height<=?", [height])?;
+    db.execute("DELETE FROM votes WHERE height<=?", [height])?;
     Ok(())
 }
 
 // In the same SQLite transaction as finality, expire just one old body and
-// its receipts. The compact ID list avoids decoding a multi-MiB old block.
+// its receipts. The receipt ID list avoids decoding an old block.
 fn retain_history(
     db: &Connection,
     block: &Block,
@@ -1515,11 +1541,7 @@ fn retain_history(
     let ids: Option<Vec<u8>> = window.map(|_| receipts.iter().flat_map(|r| r.hash.0).collect());
     db.execute(
         "INSERT INTO certificates(height,bytes,receipt_ids) VALUES(?,?,?)",
-        params![
-            i64::try_from(height)?,
-            serde_json::to_vec(&certificate)?,
-            ids
-        ],
+        params![i64::try_from(height)?, encode(&certificate)?, ids],
     )?;
     if let Some(window) = window
         && height > window
@@ -1559,25 +1581,84 @@ fn next_time(g: &Genesis, parent: &Header) -> Result<u64> {
 
 struct CachedTemplate {
     template: Template,
-    program: OnceCell<Program>,
+}
+
+/// Outcomes an action reports to the fee and receipt logic.
+#[derive(Default)]
+struct Effects {
+    /// Metered contract gas beyond the action's intrinsic gas.
+    gas: u64,
+    events: Vec<Amount>,
+    payouts: Vec<Payout>,
+    /// The part of a registration fee that burns.
+    burn: u128,
+    registration: u128,
+}
+
+/// Contract storage and token access backed by the staged state trie.
+struct LedgerHost<'a> {
+    tree: &'a Trie<'a>,
+    state: &'a mut Id,
+    contract: Id,
+    holder: Id,
+    accounts: &'a [Id],
+    payouts: Vec<Payout>,
+}
+impl contract::Host for LedgerHost<'_> {
+    fn load(&mut self, account: Option<usize>, key: u128) -> Result<u128> {
+        let owner = account.map(|i| self.accounts[i]);
+        let value: Option<Amount> = get_value(
+            self.tree,
+            *self.state,
+            contract_key(self.contract, owner, key),
+        )?;
+        Ok(value.unwrap_or_default().0)
+    }
+    fn store(&mut self, account: Option<usize>, key: u128, value: u128) -> Result<()> {
+        let owner = account.map(|i| self.accounts[i]);
+        set_value(
+            self.tree,
+            self.state,
+            contract_key(self.contract, owner, key),
+            &Amount(value),
+        )
+    }
+    fn pay(&mut self, asset: u128, amount: u128, account: usize) -> Result<()> {
+        let number = u64::try_from(asset).context("unknown asset number")?;
+        let symbol: String = get_value(self.tree, *self.state, token_number_key(number))?
+            .with_context(|| format!("unknown asset number {number}"))?;
+        let to = self.accounts[account];
+        sub_balance(self.tree, self.state, self.holder, &symbol, amount)
+            .context("contract balance is too low for the payout")?;
+        add_balance(self.tree, self.state, to, &symbol, amount)?;
+        self.payouts.push(Payout {
+            symbol,
+            amount: Amount(amount),
+            to,
+        });
+        Ok(())
+    }
 }
 
 struct Execution<'a> {
     tree: &'a Trie<'a>,
     genesis: &'a Genesis,
+    chain: Id,
     parent: &'a Header,
     producer: Id,
+    height: u64,
     time: u64,
-    anchor: Anchor,
     base_fee: u128,
     key_cache: RefCell<HashMap<Id, PublicKey>>,
-    // At most one expanded program per execution, bound to the parent registry.
+    // At most one registry entry per execution, bound to the parent registry.
     last_template: RefCell<Option<Rc<CachedTemplate>>>,
+    contracts: RefCell<HashMap<Id, Rc<Contract>>>,
 }
 impl Execution<'_> {
     fn new<'a>(
         tree: &'a Trie<'a>,
         genesis: &'a Genesis,
+        chain: Id,
         parent: &'a Header,
         producer: Id,
         time: u64,
@@ -1585,13 +1666,15 @@ impl Execution<'_> {
         Ok(Execution {
             tree,
             genesis,
+            chain,
             parent,
             producer,
+            height: parent.next_height()?,
             time,
-            anchor: parent.anchor()?,
             base_fee: parent.child_fee()?,
             key_cache: RefCell::default(),
             last_template: RefCell::default(),
+            contracts: RefCell::default(),
         })
     }
     fn load_template(&self, id: Id) -> Result<Rc<CachedTemplate>> {
@@ -1605,26 +1688,21 @@ impl Execution<'_> {
         }
         let entry = Rc::new(CachedTemplate {
             template: template(self.tree, self.parent.registry_root, id)?,
-            program: OnceCell::new(),
         });
         self.last_template.replace(Some(Rc::clone(&entry)));
         Ok(entry)
     }
-    fn public_program<'a>(&self, entry: &'a CachedTemplate) -> Result<&'a Program> {
-        let t = &entry.template;
-        ensure!(t.private == 0, "private inputs require a proof");
-        if let Some(program) = entry.program.get() {
-            return Ok(program);
+    fn contract(&self, t: &Template) -> Result<Rc<Contract>> {
+        if let Some(code) = self.contracts.borrow().get(&t.id) {
+            return Ok(code.clone());
         }
-        let program = resolve_program(self.tree, self.parent.registry_root, &t.source)?;
+        let code = Rc::new(contract::compile(&t.source)?);
         ensure!(
-            program.private_inputs() == 0
-                && program.public_inputs() == usize::from(t.public)
-                && program.len() == usize::from(t.steps)
-                && program.state_cells() == usize::from(t.cells),
-            "registered program metadata mismatch"
+            code.len() == usize::from(t.steps),
+            "registered contract metadata mismatch"
         );
-        Ok(entry.program.get_or_init(|| program))
+        self.contracts.borrow_mut().insert(t.id, code.clone());
+        Ok(code)
     }
     fn parent_key(&self, id: Id) -> Result<Option<PublicKey>> {
         if let Some(key) = self.key_cache.borrow().get(&id) {
@@ -1650,13 +1728,10 @@ impl Execution<'_> {
             let [approval] = tx.approvals.as_slice() else {
                 return Ok(());
             };
-            if tx.intent.anchor != self.anchor
+            if tx.intent.chain != self.chain
                 || approval.public_key.is_some()
                 || tx.policy_proof.is_some()
-                || !matches!(
-                    tx.action_proof,
-                    ActionProof::None | ActionProof::PublicExecution
-                )
+                || tx.action_proof != ActionProof::None
             {
                 return Ok(());
             }
@@ -1691,94 +1766,172 @@ impl Execution<'_> {
             local
         })
     }
+    /// Consensus enters here. An error means the transaction is invalid at
+    /// this position and cannot be included.
     fn apply(&self, roots: &mut Roots, tx: &SignedTx) -> Result<Receipt> {
         let i = &tx.intent;
-        ensure!(
-            i.anchor == self.anchor,
-            "transaction is bound to another parent"
-        );
+        ensure!(i.chain == self.chain, "transaction names another chain");
+        ensure!(self.height <= i.expires, "transaction expired");
         i.action.validate_shape()?;
         let account = account(self.tree, roots.state, i.sender)?;
         ensure!(account.nonce == i.nonce, "invalid wallet nonce");
         tx.verify_approvals(&account, |id| self.parent_key(id))?;
+        self.check_policy(tx, &account)?;
         self.execute(roots, tx, account)
     }
-
-    // Consensus always enters through apply. Wallet previews use only their
-    // own read snapshot and sign the complete ordered result before returning.
-    fn execute(&self, roots: &mut Roots, tx: &SignedTx, mut a: Account) -> Result<Receipt> {
-        let Self {
-            tree,
-            genesis,
-            parent,
-            producer,
-            time,
-            base_fee,
-            ..
-        } = *self;
+    fn check_policy(&self, tx: &SignedTx, account: &Account) -> Result<()> {
         let i = &tx.intent;
-        match (a.policy.as_ref().and_then(|p| p.template), &tx.policy_proof) {
+        match (
+            account.policy.as_ref().and_then(|p| p.template),
+            &tx.policy_proof,
+        ) {
             (Some(id), Some(stark)) => {
-                let t = template(tree, parent.registry_root, id)?;
+                let t = template(self.tree, self.parent.registry_root, id)?;
+                let key = t.key.context("wallet policy template has no circuit")?;
                 let inputs = i.action.policy_inputs(i.id()?);
                 let relevant = inputs
                     .get(..usize::from(t.public))
                     .context("wallet template has too many public inputs")?;
-
-                let env = Environment {
-                    caller: i.sender,
-                    slot: 0,
-                    height: i.anchor.height,
-                };
                 let call = Call {
-                    env,
+                    env: Environment {
+                        caller: i.sender,
+                        slot: 0,
+                        height: i.expires,
+                    },
                     context: i.policy_context()?,
                     public: relevant,
                     old: [0; STATE_CELLS],
                 };
-                proof::verify_call_in(t.key, call, proof::one_cell(1), &stark.0)?;
+                proof::verify_call_in(key, call, proof::one_cell(1), &stark.0)
             }
-            (None, None) => {}
+            (None, None) => Ok(()),
             _ => bail!("wrong wallet policy proof"),
         }
+    }
+
+    /// Charge and record an authorized transaction. Checks before the action
+    /// make it invalid. A failed action is undone, charged and recorded.
+    fn execute(&self, roots: &mut Roots, tx: &SignedTx, mut a: Account) -> Result<Receipt> {
+        let tree = self.tree;
+        let i = &tx.intent;
         let call_template = if let Action::Call { template: id, .. } = &i.action {
             Some(self.load_template(*id)?)
         } else {
             None
         };
-        let gas = i.action.gas(
+        let intrinsic = i.action.gas(
             call_template.as_ref().map(|c| &c.template),
             tx.policy_proof.is_some(),
         )?;
-        let (registration, native_value) = match &i.action {
-            Action::Send { symbol, amount, .. } if symbol == NATIVE => (0, amount.0),
-            Action::Faucet { amount, .. } | Action::Bond { amount, .. } => (0, amount.0),
-            Action::Deploy { .. } | Action::CreateToken { .. } => (REGISTER_FEE, 0),
-            _ => (0, 0),
-        };
         ensure!(
-            i.gas_limit >= gas && i.gas_limit <= BLOCK_GAS_LIMIT,
-            "gas limit below {gas} or above block limit"
+            i.gas_limit >= intrinsic && i.gas_limit <= BLOCK_GAS_LIMIT,
+            "gas limit below {intrinsic} or above block limit"
         );
-        ensure!(i.fee_cap.0 >= base_fee, "fee cap below base fee");
+        ensure!(i.fee_cap.0 >= self.base_fee, "fee cap below base fee");
+        let registration = match &i.action {
+            Action::Deploy { .. } | Action::CreateToken { .. } => REGISTER_FEE,
+            _ => 0,
+        };
         let reserve = i
             .fee_cap
             .0
             .checked_mul(u128::from(i.gas_limit))
             .and_then(|v| v.checked_add(registration))
-            .and_then(|v| v.checked_add(native_value))
+            .and_then(|v| v.checked_add(i.action.native_value()))
             .context("fee reservation overflow")?;
         ensure!(
             balance(tree, roots.state, i.sender, NATIVE)? >= reserve,
             "insufficient SHERA for value and fee cap"
         );
-        let tip = i.tip.0.min(i.fee_cap.0 - base_fee) * u128::from(gas);
-        let base = base_fee * u128::from(gas);
-        let mut registration_burn = registration;
-        let output = match (&i.action, &tx.action_proof) {
+        let saved = *roots;
+        let savepoint = tree.checkpoint();
+        let original = a.clone();
+        let mut effects = Effects::default();
+        let outcome = self.run_action(
+            roots,
+            tx,
+            &mut a,
+            call_template.as_deref(),
+            i.gas_limit - intrinsic,
+            &mut effects,
+        );
+        let (status, output) = match outcome {
+            Ok(output) => (Status::Success, output),
+            Err(e) if is_fatal(&e) => return Err(e),
+            Err(e) => {
+                *roots = saved;
+                tree.rollback(savepoint);
+                a = original;
+                let gas = effects.gas;
+                effects = Effects {
+                    gas,
+                    ..Effects::default()
+                };
+                (Status::Failed(format!("{e:#}")), None)
+            }
+        };
+        let gas = intrinsic + effects.gas;
+        let tip = i.tip.0.min(i.fee_cap.0 - self.base_fee) * u128::from(gas);
+        let base = self.base_fee * u128::from(gas);
+        sub_balance(
+            tree,
+            &mut roots.state,
+            i.sender,
+            NATIVE,
+            base + tip + effects.registration,
+        )?;
+        if tip > 0 {
+            add_balance(tree, &mut roots.state, address(self.producer), NATIVE, tip)?;
+        }
+        let maintenance = effects.registration - effects.burn;
+        if maintenance > 0 {
+            add_balance(
+                tree,
+                &mut roots.state,
+                self.genesis.maintenance,
+                NATIVE,
+                maintenance,
+            )?;
+        }
+        let burned = base + effects.burn;
+        a.nonce = a.nonce.checked_add(1).context("wallet nonce exhausted")?;
+        for approval in &tx.approvals {
+            if let Some(key) = &approval.public_key
+                && registered_key(tree, roots.state, approval.key)?.is_none()
+            {
+                set_value(tree, &mut roots.state, signer_key(approval.key), key)?;
+            }
+        }
+        set_value(tree, &mut roots.state, account_key(i.sender), &a)?;
+        Ok(Receipt {
+            hash: i.id()?,
+            height: self.height,
+            sender: i.sender,
+            status,
+            gas_used: gas,
+            fee: Amount(base + tip + effects.registration),
+            burned: Amount(burned),
+            output,
+            events: effects.events,
+            payouts: effects.payouts,
+        })
+    }
+
+    fn run_action(
+        &self,
+        roots: &mut Roots,
+        tx: &SignedTx,
+        a: &mut Account,
+        call_template: Option<&CachedTemplate>,
+        budget: u64,
+        fx: &mut Effects,
+    ) -> Result<Option<Id>> {
+        let Self { tree, genesis, .. } = *self;
+        let i = &tx.intent;
+        match (&i.action, &tx.action_proof) {
             (Action::Send { to, symbol, amount }, ActionProof::None) => {
                 self.apply_send(roots, i.sender, *to, symbol, amount.0)?;
-                None
+                Ok(None)
             }
             (Action::Faucet { to, amount }, ActionProof::None) => {
                 ensure!(
@@ -1786,7 +1939,7 @@ impl Execution<'_> {
                     "invalid faucet request"
                 );
                 self.apply_send(roots, i.sender, *to, NATIVE, amount.0)?;
-                None
+                Ok(None)
             }
             (
                 Action::CreateToken {
@@ -1803,13 +1956,22 @@ impl Execution<'_> {
                 );
                 let id = hash(
                     "Shera v1 custom token id",
-                    &[&parent.genesis.0, symbol.as_bytes()],
+                    &[&self.parent.genesis.0, symbol.as_bytes()],
                 );
+                let number: u64 = get_value(tree, roots.state, token_count_key())?
+                    .context("missing asset counter")?;
+                set_value(
+                    tree,
+                    &mut roots.state,
+                    token_count_key(),
+                    &number.checked_add(1).context("asset numbers exhausted")?,
+                )?;
                 write_token(
                     tree,
                     &mut roots.state,
                     &Token {
                         id,
+                        number,
                         name: name.clone(),
                         symbol: symbol.clone(),
                         decimals: *decimals,
@@ -1818,18 +1980,20 @@ impl Execution<'_> {
                     },
                 )?;
                 set_balance(tree, &mut roots.state, i.sender, symbol, supply.0)?;
-                Some(id)
+                fx.registration = REGISTER_FEE;
+                fx.burn = REGISTER_FEE;
+                Ok(Some(id))
             }
             (
                 Action::Deploy {
                     name,
                     version,
-                    scope,
+                    kind,
                     source,
                 },
                 ActionProof::None,
             ) => {
-                let id = Template::address(*scope, source);
+                let id = Template::address(*kind, source);
                 ensure!(
                     get_value::<Template>(tree, roots.registry, id)?.is_none(),
                     "template already deployed"
@@ -1842,20 +2006,28 @@ impl Execution<'_> {
                     get_value::<Id>(tree, roots.registry, version_key)?.is_none(),
                     "template name and version already exist"
                 );
-                let p = resolve_program(tree, parent.registry_root, source)?;
-                let t = synthesis(
-                    source.clone(),
-                    *scope,
-                    name.clone(),
-                    *version,
-                    Some(i.sender),
-                    i.anchor.height,
-                    &p,
-                )?;
+                let registration = Registration {
+                    source,
+                    kind: *kind,
+                    name,
+                    version: *version,
+                    creator: Some(i.sender),
+                    height: self.height,
+                };
+                let t = if *kind == Kind::Contract {
+                    registration.contract(&contract::compile(source)?)
+                } else {
+                    registration.private(&resolve_program(
+                        tree,
+                        self.parent.registry_root,
+                        source,
+                    )?)?
+                };
                 save_template(tree, &mut roots.registry, &t)?;
                 set_value(tree, &mut roots.registry, version_key, &id)?;
-                registration_burn = registration * 4 / 5;
-                Some(id)
+                fx.registration = REGISTER_FEE;
+                fx.burn = REGISTER_FEE * 4 / 5;
+                Ok(Some(id))
             }
             (
                 Action::Call {
@@ -1864,10 +2036,14 @@ impl Execution<'_> {
                     public,
                     outputs,
                 },
-                witness,
+                ActionProof::Circuit { stark },
             ) => {
-                let entry = call_template.as_ref().context("missing call template")?;
-                let t = &entry.template;
+                let t = &call_template.context("missing call template")?.template;
+                ensure!(
+                    t.kind != Kind::Contract,
+                    "contracts take Invoke transactions"
+                );
+                let key = t.key.context("private template has no verification key")?;
                 ensure!(
                     public.len() == usize::from(t.public),
                     "incorrect template public inputs"
@@ -1877,36 +2053,45 @@ impl Execution<'_> {
                     "incorrect template output count"
                 );
                 let old = read_cells(tree, roots.state, t, i.sender, *s)?;
-
-                let env = Environment {
-                    caller: i.sender,
-                    slot: *s,
-                    height: i.anchor.height,
-                };
                 let call = Call {
-                    env,
+                    env: Environment {
+                        caller: i.sender,
+                        slot: *s,
+                        height: i.expires,
+                    },
                     context: i.action_context()?,
                     public,
                     old,
                 };
-                let expected = proof::state_cells(outputs)?;
-                match witness {
-                    ActionProof::Circuit { stark } => {
-                        proof::verify_call_in(t.key, call, expected, &stark.0)?
-                    }
-                    ActionProof::PublicExecution => {
-                        ensure!(
-                            proof::evaluate(self.public_program(entry)?, call, &[])? == expected,
-                            "public execution output mismatch"
-                        );
-                    }
-                    _ => bail!("invalid template call witness"),
-                }
+                proof::verify_call_in(key, call, proof::state_cells(outputs)?, &stark.0)?;
                 let owner = t.owner(i.sender);
                 for (value, cell) in outputs.iter().zip(slot_span(*s, t.cells)?) {
                     set_value(tree, &mut roots.state, slot_key(*id, owner, cell), value)?;
                 }
-                Some(*id)
+                Ok(Some(*id))
+            }
+            (
+                Action::Invoke {
+                    contract,
+                    args,
+                    accounts,
+                    deposits,
+                },
+                ActionProof::None,
+            ) => {
+                self.invoke(
+                    roots,
+                    i.sender,
+                    Invocation {
+                        contract: *contract,
+                        args,
+                        accounts,
+                        deposits,
+                    },
+                    budget,
+                    fx,
+                )?;
+                Ok(Some(*contract))
             }
             (
                 Action::Bond {
@@ -1923,7 +2108,7 @@ impl Execution<'_> {
                     .context("this network has a fixed validator set")?;
                 let id = validator_key.id();
                 validator_key.verify(
-                    staking::possession_message(parent.genesis, i.sender, id, *peer),
+                    staking::possession_message(self.parent.genesis, i.sender, id, *peer),
                     possession,
                 )?;
                 let existing = bond(tree, roots.state, id)?.filter(|b| b.amount.0 > 0);
@@ -1947,7 +2132,7 @@ impl Execution<'_> {
                         owner: i.sender,
                         validator_key: validator_key.clone(),
                         amount: Amount(0),
-                        activates: rules.next_committee_height(i.anchor.height)?,
+                        activates: rules.next_committee_height(self.height)?,
                         peer: *peer,
                         exit: None,
                     }
@@ -1960,7 +2145,7 @@ impl Execution<'_> {
                     .context("bond amount overflow")?;
                 sub_balance(tree, &mut roots.state, i.sender, NATIVE, amount.0)?;
                 save_bond(tree, &mut roots.state, id, &record)?;
-                Some(id)
+                Ok(Some(id))
             }
             (Action::Unbond { validator }, ActionProof::None) => {
                 let rules = genesis
@@ -1973,7 +2158,7 @@ impl Execution<'_> {
                     record.owner == i.sender && record.amount.0 > 0 && record.exit.is_none(),
                     "bond cannot exit"
                 );
-                let inactive_from = rules.next_committee_height(i.anchor.height)?;
+                let inactive_from = rules.next_committee_height(self.height)?;
                 let entries: Vec<Bond> = tree.list("bond")?;
                 ensure!(
                     entries
@@ -1986,7 +2171,7 @@ impl Execution<'_> {
                     withdraw_after: None,
                 });
                 save_bond(tree, &mut roots.state, *validator, &record)?;
-                Some(*validator)
+                Ok(Some(*validator))
             }
             (Action::Withdraw { validator }, ActionProof::None) => {
                 let mut record =
@@ -1997,68 +2182,79 @@ impl Execution<'_> {
                     "only the bond owner can withdraw the available stake"
                 );
                 ensure!(
-                    i.anchor.height >= exit.inactive_from
-                        && exit.withdraw_after.is_some_and(|unlock| time >= unlock),
+                    self.height >= exit.inactive_from
+                        && exit
+                            .withdraw_after
+                            .is_some_and(|unlock| self.time >= unlock),
                     "stake is still locked"
                 );
                 add_balance(tree, &mut roots.state, i.sender, NATIVE, record.amount.0)?;
                 record.amount = Amount(0);
                 save_bond(tree, &mut roots.state, *validator, &record)?;
-                Some(*validator)
+                Ok(Some(*validator))
             }
             (Action::SetPolicy { policy }, ActionProof::None) => {
                 if let Some(id) = policy.as_ref().and_then(|p| p.template) {
-                    let t = template(tree, parent.registry_root, id)?;
+                    let t = template(tree, self.parent.registry_root, id)?;
                     ensure!(
-                        t.public <= 13 && t.cells == 1,
-                        "wallet policy needs at most 13 public inputs and one output cell"
+                        t.kind != Kind::Contract && t.public <= 13 && t.cells == 1,
+                        "wallet policy needs a private template with at most 13 public inputs and one output cell"
                     );
                 }
                 a.policy = policy.clone();
-                None
+                Ok(None)
             }
             _ => bail!("transaction proof does not match the action"),
+        }
+    }
+    fn invoke(
+        &self,
+        roots: &mut Roots,
+        sender: Id,
+        call: Invocation<'_>,
+        budget: u64,
+        fx: &mut Effects,
+    ) -> Result<()> {
+        let tree = self.tree;
+        let entry = self.load_template(call.contract)?;
+        ensure!(
+            entry.template.kind == Kind::Contract,
+            "template is not a contract"
+        );
+        let code = self.contract(&entry.template)?;
+        let holder = contract_account(call.contract);
+        let mut credited = Vec::with_capacity(call.deposits.len());
+        for d in call.deposits {
+            let asset = token(tree, roots.state, &d.symbol)?;
+            sub_balance(tree, &mut roots.state, sender, &d.symbol, d.amount.0)?;
+            add_balance(tree, &mut roots.state, holder, &d.symbol, d.amount.0)?;
+            credited.push((asset.number, d.amount.0));
+        }
+        let mut members = Vec::with_capacity(1 + call.accounts.len());
+        members.push(sender);
+        members.extend_from_slice(call.accounts);
+        let words: Vec<u128> = call.args.iter().map(|a| a.0).collect();
+        let env = contract::Env {
+            args: &words,
+            deposits: &credited,
+            accounts: &members,
+            height: self.height,
+            time: self.time,
         };
-        sub_balance(
+        let mut host = LedgerHost {
             tree,
-            &mut roots.state,
-            i.sender,
-            NATIVE,
-            base + tip + registration,
-        )?;
-        if tip > 0 {
-            add_balance(tree, &mut roots.state, address(producer), NATIVE, tip)?;
-        }
-        let maintenance = registration - registration_burn;
-        if maintenance > 0 {
-            add_balance(
-                tree,
-                &mut roots.state,
-                genesis.maintenance,
-                NATIVE,
-                maintenance,
-            )?;
-        }
-        let burned = base + registration_burn;
-        a.nonce = a.nonce.checked_add(1).context("wallet nonce exhausted")?;
-        for approval in &tx.approvals {
-            if let Some(key) = &approval.public_key
-                && registered_key(tree, roots.state, approval.key)?.is_none()
-            {
-                set_value(tree, &mut roots.state, signer_key(approval.key), key)?;
-            }
-        }
-        set_value(tree, &mut roots.state, account_key(i.sender), &a)?;
-        let receipt = Receipt {
-            hash: i.id()?,
-            height: i.anchor.height,
-            sender: i.sender,
-            gas_used: gas,
-            fee: Amount(base + tip + registration),
-            burned: Amount(burned),
-            output,
+            state: &mut roots.state,
+            contract: call.contract,
+            holder,
+            accounts: &members,
+            payouts: Vec::new(),
         };
-        Ok(receipt)
+        let run = contract::run(&code, &env, &mut host, budget);
+        fx.gas = run.gas_used;
+        let events = run.result?;
+        fx.events = events.into_iter().map(Amount).collect();
+        fx.payouts = host.payouts;
+        Ok(())
     }
     fn apply_send(
         &self,
@@ -2070,11 +2266,17 @@ impl Execution<'_> {
     ) -> Result<()> {
         ensure!(to != from, "cannot transfer to the sender");
         token(self.tree, roots.state, symbol)?;
-        sub_balance(self.tree, &mut roots.state, from, symbol, amount)
-            .context("insufficient transfer balance")?;
+        sub_balance(self.tree, &mut roots.state, from, symbol, amount)?;
         add_balance(self.tree, &mut roots.state, to, symbol, amount)
             .context("recipient balance overflow")
     }
+}
+/// The parts of an `Invoke` action that execution reads.
+struct Invocation<'a> {
+    contract: Id,
+    args: &'a [Amount],
+    accounts: &'a [Id],
+    deposits: &'a [Deposit],
 }
 
 fn record_burns(tree: &Trie<'_>, roots: &mut Roots, receipts: &[Receipt]) -> Result<()> {
@@ -2104,7 +2306,14 @@ fn validate_transition(
     let mut roots = Roots::from(parent);
     let tree = Trie::new(db);
     tree.stage_state(&mut roots.state);
-    let ex = Execution::new(&tree, g, parent, block.header.producer, block.header.time)?;
+    let ex = Execution::new(
+        &tree,
+        g,
+        g.id()?,
+        parent,
+        block.header.producer,
+        block.header.time,
+    )?;
     ex.verify_batch_signatures(&block.transactions)?;
     let mut gas = 0;
     let mut receipts = Vec::new();
@@ -2131,7 +2340,8 @@ fn validate_transition(
     ensure!(
         gas == block.header.gas_used
             && roots.state == block.header.state_root
-            && roots.registry == block.header.registry_root,
+            && roots.registry == block.header.registry_root
+            && receipt_root(&receipts)? == block.header.receipt_root,
         "computed transition does not match the block header"
     );
     Ok(Transition {
@@ -2151,9 +2361,11 @@ fn body_budget() -> usize {
     MAX_BLOCK_BYTES - MAX_CERT_BYTES - 32768
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble(
     db: &Connection,
     g: &Genesis,
+    chain: Id,
     parent: &Header,
     current: &ValidatorSet,
     key: &SigningKey,
@@ -2172,16 +2384,16 @@ fn assemble(
     let mut roots = Roots::from(parent);
     let tree = Trie::new(db);
     tree.stage_state(&mut roots.state);
-    let ex = Execution::new(&tree, g, parent, public(key), now)?;
+    let ex = Execution::new(&tree, g, chain, parent, public(key), now)?;
     let mut chosen = Vec::new();
     let mut receipts = Vec::new();
     let mut gas = 0;
     let mut bytes = 0;
     for tx in candidates {
-        let size = encoded_len(&tx)?;
         if chosen.len() == MAX_BLOCK_TXS {
             break;
         }
+        let size = encoded_len(&tx)? + 8;
         if bytes + size > body_budget() {
             ensure!(skip_invalid, "block body exceeds byte budget");
             continue;
@@ -2199,11 +2411,11 @@ fn assemble(
             Ok(receipt) => {
                 roots = post;
                 gas += receipt.gas_used;
-                bytes += size + 160;
+                bytes += size;
                 chosen.push(tx);
                 receipts.push(receipt);
             }
-            Err(e) if skip_invalid && e.downcast_ref::<rusqlite::Error>().is_none() => {
+            Err(e) if skip_invalid && !is_fatal(&e) => {
                 tree.rollback(checkpoint);
             }
             Err(e) => return Err(e),
@@ -2212,7 +2424,7 @@ fn assemble(
     record_burns(&tree, &mut roots, &receipts)?;
     let tx_root = tx_root(&chosen)?;
     let parent_id = parent.id()?;
-    let height = parent.anchor()?.height;
+    let height = parent.next_height()?;
     let next_committee = settle_epoch(
         &tree,
         &mut roots.state,
@@ -2231,7 +2443,7 @@ fn assemble(
     let header = Header {
         protocol: g.protocol,
         genesis: parent.genesis,
-        height: parent.anchor()?.height,
+        height,
         parent: parent_id,
         time: now,
         round,
@@ -2241,6 +2453,7 @@ fn assemble(
         state_root: roots.state,
         registry_root: roots.registry,
         tx_root,
+        receipt_root: receipt_root(&receipts)?,
         tx_count: chosen.len() as u32,
         gas_used: gas,
         base_fee: Amount(parent.child_fee()?),

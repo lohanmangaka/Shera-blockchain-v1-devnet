@@ -99,13 +99,13 @@ fn main() -> Result<()> {
     }
     let leader = Ledger::open(&paths[0])?;
     let head = leader.head()?;
-    let anchor = head.anchor()?;
     let mut transfers = Vec::with_capacity(args.transfers);
     for i in 0..args.transfers as u64 {
         let intent = Intent {
-            anchor: anchor.clone(),
+            chain: leader.id(),
             sender: sender_address,
             nonce: i,
+            expires: head.height + 256,
             gas_limit: 21_000,
             fee_cap: Amount(head.child_fee()?),
             tip: Amount(0),

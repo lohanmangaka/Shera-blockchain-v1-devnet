@@ -74,13 +74,4 @@ After restarting the replica, `shera-light` followed all 66 certificates from a 
 
 ## Reproduce
 
-These commands reproduce the public template rows at commit `fb79c18`. The settled rows and the archive replay need that commit's native pool and `scripts/dex_replay.py`, both removed in protocol 4. Use sibling release binaries `shera` and `shera-light` in `target/release`, or change the binary path to the extracted ARM64 artifact. Run one workload at a time from the repository root. Each destination must be new. The generated directories include disposable signing keys and should stay private.
-
-```bash
-python3 scripts/dex_long_bench.py target/release/shera --public --blocks 50 --transactions-per-block 4 --pools 4 --state-dir target/public-four
-python3 scripts/dex_long_bench.py target/release/shera --public --blocks 50 --transactions-per-block 267 --state-dir target/public-full
-```
-
-To exercise the proof path, omit `--public` and set `--transactions-per-block 4`. The recorded baseline used the experimental protocol 2 build `c8c9ce2`.
-
-For serial proof-based liquidity operations, use `scripts/dex_bench.py`. To test byte-limited inclusion of independently proved calls, use `scripts/dex_batch_bench.py` with `--batch-sizes 14,31,32`.
+The scripts and template behind these rows, `scripts/dex_long_bench.py`, `scripts/dex_bench.py`, `scripts/dex_batch_bench.py`, `scripts/dex_replay.py` and `examples/dex-pool.shera`, remain at commit `fb79c18`. Protocol 4 replaces them with the contract pool benchmark.

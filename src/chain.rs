@@ -1,4 +1,5 @@
 //! Wire types and consensus rules shared by full nodes and light clients.
+//! Every digest covers the canonical postcard encoding of a structure.
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
@@ -9,13 +10,14 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "node")]
 use crate::{
-    auth::MAX_APPROVAL_BYTES,
+    auth::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES},
     circuit::{MAX_PUBLIC, MAX_SOURCE, STATE_CELLS},
+    contract::{DEPOSIT_GAS, INVOKE_GAS, MAX_ACCOUNTS, MAX_ARGS, MAX_DEPOSITS},
     proof::{MAX_PROOF, VerificationKey},
     types::{NATIVE, address},
 };
 use crate::{
-    auth::{MAX_VOTE_BYTES, PublicKey, Signature, SigningKey},
+    auth::{PublicKey, Signature, SigningKey},
     staking::StakeRules,
     types::{Amount, GWEI, Id, SUPPLY, UNIT, digest, hash, public, valid_name},
 };
@@ -24,11 +26,16 @@ pub const VERSION: u16 = 4;
 pub const BLOCK_GAS_LIMIT: u64 = 30_000_000;
 pub const TARGET_GAS: u64 = BLOCK_GAS_LIMIT / 2;
 pub const MAX_BLOCK_TXS: usize = 1024;
-pub const MAX_BLOCK_BYTES: usize = 16 * 1024 * 1024;
-#[cfg(feature = "node")]
-pub const MAX_TX_BYTES: usize = MAX_PROOF * 4 + MAX_SOURCE * 6 + 8 * MAX_APPROVAL_BYTES + 8192;
+/// Canonical bytes of a finalized block, including its certificate.
+pub const MAX_BLOCK_BYTES: usize = 4 * 1024 * 1024;
+/// A transaction expires at most this many heights after the current head.
+pub const MAX_LIFETIME: u64 = 1024;
 pub const MAX_VALIDATORS: usize = 32;
-pub const MAX_CERT_BYTES: usize = MAX_VALIDATORS * MAX_VOTE_BYTES + 1024;
+/// Canonical bytes of a certificate: one signed vote per validator.
+pub const MAX_CERT_BYTES: usize = MAX_VALIDATORS * (crate::auth::SIGNATURE_BYTES + 48) + 1024;
+#[cfg(feature = "node")]
+pub const MAX_TX_BYTES: usize =
+    2 * MAX_PROOF + MAX_SOURCE + 8 * (PUBLIC_KEY_BYTES + SIGNATURE_BYTES + 48) + 4096;
 #[cfg(feature = "node")]
 pub const REGISTER_FEE: u128 = UNIT;
 #[cfg(feature = "node")]
@@ -40,7 +47,7 @@ pub struct Validator {
     pub key: Id,
     pub power: u64,
     pub public_key: PublicKey,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub peer: Option<SocketAddr>,
 }
 impl Validator {
@@ -65,7 +72,7 @@ pub struct Genesis {
     pub timestamp: u64,
     pub block_millis: u64,
     pub validators: Vec<Validator>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub staking: Option<StakeRules>,
     pub allocations: BTreeMap<Id, Amount>,
     pub maintenance: Id,
@@ -123,8 +130,9 @@ impl Genesis {
         }
         Ok(())
     }
+    /// The chain identifier signed by every transaction.
     pub fn id(&self) -> Result<Id> {
-        digest("Shera v2 genesis parameters", self)
+        digest("Shera v4 genesis parameters", self)
     }
     pub fn committee(&self) -> ValidatorSet {
         ValidatorSet {
@@ -139,7 +147,7 @@ pub struct ValidatorSet {
 }
 impl ValidatorSet {
     pub fn id(&self) -> Result<Id> {
-        digest("Shera v2 active validator set", self)
+        digest("Shera v4 active validator set", self)
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -209,7 +217,7 @@ impl ValidatorSet {
 pub struct Approval {
     pub key: Id,
     pub signature: Signature,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub public_key: Option<PublicKey>,
 }
 impl Approval {
@@ -252,16 +260,23 @@ pub struct Header {
     pub state_root: Id,
     pub registry_root: Id,
     pub tx_root: Id,
+    pub receipt_root: Id,
     pub tx_count: u32,
     pub gas_used: u64,
     pub base_fee: Amount,
 }
 impl Header {
     pub fn id(&self) -> Result<Id> {
-        digest("Shera v2 block header", self)
+        digest("Shera v4 block header", self)
+    }
+    /// Height of the block that extends this header.
+    pub fn next_height(&self) -> Result<u64> {
+        self.height
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("height overflow"))
     }
     pub fn proposal_message(&self) -> Result<Id> {
-        Ok(hash("Shera v2 block proposal", &[&self.id()?.0]))
+        Ok(hash("Shera v4 block proposal", &[&self.id()?.0]))
     }
     pub fn vote_message(&self, round: u32, phase: Phase) -> Result<Id> {
         Ok(hash(phase.domain(), &[&self.id()?.0, &round.to_le_bytes()]))
@@ -288,10 +303,7 @@ impl Header {
         genesis: &Genesis,
         current: &ValidatorSet,
     ) -> Result<()> {
-        let height = parent
-            .height
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("height overflow"))?;
+        let height = parent.next_height()?;
         ensure!(
             self.protocol == genesis.protocol
                 && self.protocol == parent.protocol
@@ -353,27 +365,6 @@ impl Header {
             Ok(current.clone())
         }
     }
-    pub fn anchor(&self) -> Result<Anchor> {
-        Ok(Anchor {
-            genesis: self.genesis,
-            parent: self.id()?,
-            state_root: self.state_root,
-            registry_root: self.registry_root,
-            height: self
-                .height
-                .checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("height overflow"))?,
-        })
-    }
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Anchor {
-    pub genesis: Id,
-    pub parent: Id,
-    pub state_root: Id,
-    pub registry_root: Id,
-    pub height: u64,
 }
 
 #[cfg(feature = "node")]
@@ -385,7 +376,7 @@ pub struct Block {
     pub proposal: Option<Approval>,
     pub certificate: Vec<Approval>,
     pub final_round: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub next_committee: Option<ValidatorSet>,
 }
 #[cfg(feature = "node")]
@@ -442,7 +433,7 @@ pub struct CertifiedHeader {
     pub proposal: Approval,
     pub certificate: Vec<Approval>,
     pub final_round: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub next_committee: Option<ValidatorSet>,
 }
 #[cfg(feature = "node")]
@@ -496,8 +487,8 @@ pub enum Phase {
 impl Phase {
     fn domain(self) -> &'static str {
         match self {
-            Self::Prevote => "Shera v2 prevote",
-            Self::Precommit => "Shera v2 precommit",
+            Self::Prevote => "Shera v4 prevote",
+            Self::Precommit => "Shera v4 precommit",
         }
     }
     #[cfg(feature = "node")]
@@ -555,7 +546,7 @@ mod node {
         pub fn message(round: u32, block: &Block, valid_round: Option<u32>) -> Result<Id> {
             let valid_round = valid_round.map_or(0, |r| u64::from(r) + 1);
             Ok(hash(
-                "Shera v2 round proposal",
+                "Shera v4 round proposal",
                 &[
                     &block.header.id()?.0,
                     &round.to_le_bytes(),
@@ -600,34 +591,46 @@ mod node {
 
     pub fn tx_root(txs: &[SignedTx]) -> Result<Id> {
         let mut scratch = Vec::new();
-        let mut list = blake3::Hasher::new_derive_key("Shera v2 transaction list");
+        let mut list = blake3::Hasher::new_derive_key("Shera v4 transaction list");
         for tx in txs {
             scratch.clear();
-            serde_json::to_writer(&mut scratch, tx)?;
-            let leaf = hash("Shera v2 block transaction", &[&scratch]);
+            scratch = postcard::to_extend(tx, std::mem::take(&mut scratch))?;
+            let leaf = hash("Shera v4 block transaction", &[&scratch]);
+            list.update(&(leaf.0.len() as u64).to_le_bytes());
+            list.update(&leaf.0);
+        }
+        Ok(Id(*list.finalize().as_bytes()))
+    }
+    /// Commits every receipt, so validators agree on each status, fee, event
+    /// and payout. A failure reason is local diagnostics and stays outside.
+    pub fn receipt_root(receipts: &[Receipt]) -> Result<Id> {
+        let mut scratch = Vec::new();
+        let mut list = blake3::Hasher::new_derive_key("Shera v4 receipt list");
+        for r in receipts {
+            let committed = (
+                r.hash,
+                r.height,
+                r.sender,
+                r.succeeded(),
+                r.gas_used,
+                r.fee,
+                r.burned,
+                r.output,
+                &r.events,
+                &r.payouts,
+            );
+            scratch.clear();
+            scratch = postcard::to_extend(&committed, std::mem::take(&mut scratch))?;
+            let leaf = hash("Shera v4 block receipt", &[&scratch]);
             list.update(&(leaf.0.len() as u64).to_le_bytes());
             list.update(&leaf.0);
         }
         Ok(Id(*list.finalize().as_bytes()))
     }
 
-    // Keep the size check tied to the actual wire serializer, without
-    // allocating another full block during each voting phase.
+    /// Size of the canonical encoding, computed without allocating it.
     pub(crate) fn encoded_len(value: &impl Serialize) -> Result<usize> {
-        #[derive(Default)]
-        struct Counter(usize);
-        impl std::io::Write for Counter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0 += buf.len();
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut count = Counter::default();
-        serde_json::to_writer(&mut count, value)?;
-        Ok(count.0)
+        Ok(postcard::experimental::serialized_size(value)?)
     }
 
     #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -664,6 +667,8 @@ mod node {
     #[serde(deny_unknown_fields)]
     pub struct Token {
         pub id: Id,
+        /// Contracts refer to assets by number. SHERA is number 0.
+        pub number: u64,
         pub symbol: String,
         pub name: String,
         pub decimals: u8,
@@ -674,6 +679,7 @@ mod node {
         pub fn native() -> Self {
             Self {
                 id: Id::default(),
+                number: 0,
                 symbol: NATIVE.to_owned(),
                 name: "Shera".to_owned(),
                 decimals: 18,
@@ -692,12 +698,23 @@ mod node {
             Ok(())
         }
     }
+    /// Private kinds run on the caller with a STARK. Contracts run on every validator.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
-    pub enum Scope {
+    pub enum Kind {
         #[default]
         Account,
         Shared,
+        Contract,
+    }
+    impl Kind {
+        fn tag(self) -> u8 {
+            match self {
+                Self::Account => 0,
+                Self::Shared => 1,
+                Self::Contract => 2,
+            }
+        }
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -709,30 +726,34 @@ mod node {
         pub creator: Option<Id>,
         pub height: u64,
         pub source: String,
-        pub scope: Scope,
-        pub key: VerificationKey,
+        pub kind: Kind,
+        /// Present for private templates.
+        pub key: Option<VerificationKey>,
+        /// Expanded private steps or contract instructions.
         pub steps: u16,
         pub public: u8,
         pub private: u8,
         pub cells: u8,
     }
     impl Template {
-        pub fn address(scope: Scope, source: &str) -> Id {
-            let scope = match scope {
-                Scope::Account => 0,
-                Scope::Shared => 1,
-            };
-            hash("Shera v2 circuit template", &[&[scope], source.as_bytes()])
+        pub fn address(kind: Kind, source: &str) -> Id {
+            hash("Shera v4 template", &[&[kind.tag()], source.as_bytes()])
         }
         pub fn owner(&self, caller: Id) -> Id {
-            match self.scope {
-                Scope::Account => caller,
-                Scope::Shared => Id::default(),
+            match self.kind {
+                Kind::Account => caller,
+                Kind::Shared | Kind::Contract => Id::default(),
             }
         }
     }
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Deposit {
+        pub symbol: String,
+        pub amount: Amount,
+    }
     #[derive(Debug, Clone, Serialize, Deserialize)]
-    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    #[serde(deny_unknown_fields)]
     pub enum Action {
         Send {
             to: Id,
@@ -752,14 +773,22 @@ mod node {
         Deploy {
             name: String,
             version: u32,
-            scope: Scope,
+            kind: Kind,
             source: String,
         },
+        /// A proved transition of a private template's cells.
         Call {
             template: Id,
             slot: u64,
             public: Vec<u64>,
             outputs: Vec<u64>,
+        },
+        /// A contract call executed by every validator.
+        Invoke {
+            contract: Id,
+            args: Vec<Amount>,
+            accounts: Vec<Id>,
+            deposits: Vec<Deposit>,
         },
         SetPolicy {
             policy: Option<Policy>,
@@ -821,6 +850,27 @@ mod node {
                         "too many public values"
                     );
                 }
+                Self::Invoke {
+                    args,
+                    accounts,
+                    deposits,
+                    ..
+                } => {
+                    ensure!(
+                        args.len() <= MAX_ARGS
+                            && accounts.len() < MAX_ACCOUNTS
+                            && deposits.len() <= MAX_DEPOSITS,
+                        "too many contract arguments, accounts or deposits"
+                    );
+                    let mut symbols = BTreeSet::new();
+                    for d in deposits {
+                        Token::validate_symbol(&d.symbol)?;
+                        ensure!(
+                            d.amount.0 > 0 && symbols.insert(d.symbol.as_str()),
+                            "deposits need positive amounts of distinct assets"
+                        );
+                    }
+                }
                 Self::Bond { amount, peer, .. } => {
                     ensure!(
                         amount.0 > 0 && amount.0.is_multiple_of(UNIT),
@@ -837,6 +887,7 @@ mod node {
             }
             Ok(())
         }
+        /// Gas charged before any metered contract execution.
         pub fn gas(&self, template: Option<&Template>, policy_proof: bool) -> Result<u64> {
             let base = match self {
                 Self::Send { .. } | Self::Faucet { .. } => 21_000,
@@ -847,6 +898,7 @@ mod node {
                         .ok_or_else(|| anyhow::anyhow!("call needs a registered template"))?;
                     21_000 + 700 + PROOF_GAS + 20_800 * u64::from(t.cells) + 10 * u64::from(t.steps)
                 }
+                Self::Invoke { deposits, .. } => INVOKE_GAS + DEPOSIT_GAS * deposits.len() as u64,
                 Self::SetPolicy { .. }
                 | Self::Bond { .. }
                 | Self::Unbond { .. }
@@ -854,8 +906,21 @@ mod node {
             };
             Ok(base + if policy_proof { PROOF_GAS } else { 0 })
         }
+        /// SHERA the action moves out of the sender's balance, excluding fees.
+        pub fn native_value(&self) -> u128 {
+            match self {
+                Self::Send { symbol, amount, .. } if symbol == NATIVE => amount.0,
+                Self::Faucet { amount, .. } | Self::Bond { amount, .. } => amount.0,
+                Self::Invoke { deposits, .. } => deposits
+                    .iter()
+                    .filter(|d| d.symbol == NATIVE)
+                    .map(|d| d.amount.0)
+                    .sum(),
+                _ => 0,
+            }
+        }
         /// First public inputs available to a wallet policy circuit.
-        /// The operation code and transfer amount are followed by gateway-independent intent hash limbs.
+        /// The operation code and amount limbs are followed by the intent digest limbs.
         pub fn policy_inputs(&self, intent: Id) -> Vec<u64> {
             let (kind, n) = match self {
                 Self::Send { amount, .. } => (0, amount.0),
@@ -867,6 +932,7 @@ mod node {
                 Self::Bond { amount, .. } => (6, amount.0),
                 Self::Unbond { .. } => (7, 0),
                 Self::Withdraw { .. } => (8, 0),
+                Self::Invoke { .. } => (9, self.native_value()),
             };
             std::iter::once(kind)
                 .chain((0..4).map(|i| u64::from((n >> (32 * i)) as u32)))
@@ -882,12 +948,15 @@ mod node {
         })
     }
 
+    /// A transaction is valid on one chain until it expires or its nonce is used.
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct Intent {
-        pub anchor: Anchor,
+        pub chain: Id,
         pub sender: Id,
         pub nonce: u64,
+        /// The last height that may include the transaction.
+        pub expires: u64,
         pub gas_limit: u64,
         pub fee_cap: Amount,
         pub tip: Amount,
@@ -895,49 +964,72 @@ mod node {
     }
     impl Intent {
         pub fn id(&self) -> Result<Id> {
-            digest("Shera v2 signed transaction intent", self)
+            digest("Shera v4 transaction intent", self)
         }
         pub fn action_context(&self) -> Result<Id> {
-            Ok(hash("Shera v2 action STARK statement", &[&self.id()?.0]))
+            Ok(hash("Shera v4 action STARK statement", &[&self.id()?.0]))
         }
         pub fn policy_context(&self) -> Result<Id> {
-            Ok(hash("Shera v2 wallet STARK statement", &[&self.id()?.0]))
+            Ok(hash("Shera v4 wallet STARK statement", &[&self.id()?.0]))
         }
     }
 
-    #[derive(Clone, Serialize, Deserialize)]
-    #[serde(try_from = "String", into = "String")]
+    #[derive(Clone, PartialEq, Eq)]
     pub struct ProofBytes(pub Vec<u8>);
     impl std::fmt::Debug for ProofBytes {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             write!(f, "ProofBytes({} bytes)", self.0.len())
         }
     }
-    impl TryFrom<String> for ProofBytes {
-        type Error = anyhow::Error;
-        fn try_from(s: String) -> Result<Self> {
-            ensure!(
-                !s.is_empty() && s.len() <= 2 * MAX_PROOF,
-                "invalid proof wire length"
-            );
-            Ok(Self(hex::decode(s)?))
+    impl Serialize for ProofBytes {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            if s.is_human_readable() {
+                s.serialize_str(&hex::encode(&self.0))
+            } else {
+                s.serialize_bytes(&self.0)
+            }
         }
     }
-    impl From<ProofBytes> for String {
-        fn from(b: ProofBytes) -> Self {
-            hex::encode(b.0)
+    impl<'de> Deserialize<'de> for ProofBytes {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            use serde::de::Error;
+            let bytes = if d.is_human_readable() {
+                let s = String::deserialize(d)?;
+                if s.len() > 2 * MAX_PROOF {
+                    return Err(D::Error::custom("invalid proof wire length"));
+                }
+                hex::decode(s).map_err(D::Error::custom)?
+            } else {
+                serde_bytes_vec(d)?
+            };
+            if bytes.is_empty() || bytes.len() > MAX_PROOF {
+                return Err(D::Error::custom("invalid proof length"));
+            }
+            Ok(Self(bytes))
         }
+    }
+    fn serde_bytes_vec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        struct Bytes;
+        impl<'de> serde::de::Visitor<'de> for Bytes {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a byte string")
+            }
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {
+                Ok(v.to_vec())
+            }
+            fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Vec<u8>, E> {
+                Ok(v)
+            }
+        }
+        d.deserialize_byte_buf(Bytes)
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
     pub enum ActionProof {
-        /// Validators execute the registered program against the current cells.
-        PublicExecution,
-        Circuit {
-            stark: ProofBytes,
-        },
         None,
+        Circuit { stark: ProofBytes },
     }
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -949,13 +1041,13 @@ mod node {
     }
     impl SignedTx {
         pub fn authorization(&self) -> Result<Id> {
-            let action = digest("Shera v2 signed action proof", &self.action_proof)?;
+            let action = digest("Shera v4 signed action proof", &self.action_proof)?;
             let policy = self
                 .policy_proof
                 .as_ref()
-                .map(|p| hash("Shera v2 signed policy proof", &[&p.0]));
+                .map(|p| hash("Shera v4 signed policy proof", &[&p.0]));
             digest(
-                "Shera v2 transaction authorization",
+                "Shera v4 transaction authorization",
                 &(self.intent.id()?, action, policy),
             )
         }
@@ -1007,15 +1099,36 @@ mod node {
         }
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum Status {
+        Success,
+        /// The action failed. Its state changes were undone and its gas was charged.
+        Failed(String),
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Payout {
+        pub symbol: String,
+        pub amount: Amount,
+        pub to: Id,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct Receipt {
         pub hash: Id,
         pub height: u64,
         pub sender: Id,
+        pub status: Status,
         pub gas_used: u64,
         pub fee: Amount,
         pub burned: Amount,
         pub output: Option<Id>,
+        pub events: Vec<Amount>,
+        pub payouts: Vec<Payout>,
+    }
+    impl Receipt {
+        pub fn succeeded(&self) -> bool {
+            self.status == Status::Success
+        }
     }
 }

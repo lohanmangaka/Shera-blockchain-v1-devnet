@@ -4,6 +4,8 @@ pub mod chain;
 #[cfg(feature = "node")]
 pub mod circuit;
 #[cfg(feature = "node")]
+pub mod contract;
+#[cfg(feature = "node")]
 pub mod identity;
 #[cfg(feature = "node")]
 pub mod ledger;

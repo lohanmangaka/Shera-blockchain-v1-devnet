@@ -136,7 +136,11 @@ impl fmt::Display for PublicKey {
 }
 impl Serialize for PublicKey {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_str(self)
+        if s.is_human_readable() {
+            s.collect_str(self)
+        } else {
+            s.serialize_bytes(&self.0.bytes)
+        }
     }
 }
 impl<'de> Deserialize<'de> for PublicKey {
@@ -163,7 +167,11 @@ impl fmt::Debug for Signature {
 }
 impl Serialize for Signature {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&STANDARD_NO_PAD.encode(self.0.as_ref()))
+        if s.is_human_readable() {
+            s.serialize_str(&STANDARD_NO_PAD.encode(self.0.as_ref()))
+        } else {
+            s.serialize_bytes(self.0.as_ref())
+        }
     }
 }
 impl<'de> Deserialize<'de> for Signature {
@@ -171,7 +179,22 @@ impl<'de> Deserialize<'de> for Signature {
         read_bytes(d).map(|bytes| Self(Arc::new(bytes)))
     }
 }
+/// JSON carries unpadded base64. The canonical encoding carries the raw bytes.
 fn read_bytes<'de, D: Deserializer<'de>, const N: usize>(d: D) -> Result<[u8; N], D::Error> {
+    struct Raw<const N: usize>;
+    impl<'de, const N: usize> serde::de::Visitor<'de> for Raw<N> {
+        type Value = [u8; N];
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "{N} bytes of ML-DSA material")
+        }
+        fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<[u8; N], E> {
+            v.try_into()
+                .map_err(|_| E::custom("incorrect ML-DSA byte count"))
+        }
+    }
+    if !d.is_human_readable() {
+        return d.deserialize_bytes(Raw::<N>);
+    }
     let input = String::deserialize(d)?;
     if input.len() != (N * 8).div_ceil(6) {
         return Err(serde::de::Error::custom("incorrect ML-DSA encoding length"));

@@ -3,12 +3,13 @@ use std::collections::BTreeMap;
 use crt_zkvm::auth::SigningKey;
 use crt_zkvm::{
     chain::{
-        Action, Approval, CertifiedHeader, Genesis, Intent, Policy, PrecommitRequest,
-        PrevoteCertificate, RoundProposal, Scope, SignedTx, Validator,
+        Action, Approval, Block, CertifiedHeader, Deposit, Genesis, Intent, Kind, Payout, Policy,
+        PrecommitRequest, PrevoteCertificate, RoundProposal, SignedTx, Status, Validator,
     },
     ledger::{self, Ledger},
     network::LightClient,
-    types::{Amount, GWEI, Id, NATIVE, SUPPLY, UNIT, address, public},
+    state_proof,
+    types::{Amount, GWEI, Id, NATIVE, SUPPLY, UNIT, address, decode, encode, public},
 };
 use tempfile::tempdir;
 
@@ -37,9 +38,10 @@ fn genesis(validators: &[SigningKey], owner: &SigningKey) -> Genesis {
 }
 fn intent(ledger: &Ledger, sender: Id, action: Action) -> Intent {
     Intent {
-        anchor: ledger.head().unwrap().anchor().unwrap(),
+        chain: ledger.id(),
         sender,
-        nonce: ledger.account(sender).unwrap().nonce,
+        nonce: ledger.next_nonce(sender).unwrap(),
+        expires: ledger.head().unwrap().height + 64,
         gas_limit: 1_000_000,
         fee_cap: Amount(2 * GWEI),
         tip: Amount(0),
@@ -58,118 +60,213 @@ fn send(to: Id, amount: u128, symbol: &str) -> Action {
         amount: Amount(amount),
     }
 }
+/// Finalize the next block from the pending pool through the voting path.
+fn finalize(l: &mut Ledger, v: &SigningKey) -> Block {
+    let time = l.head().unwrap().time;
+    let proposal = l.propose(v, 0, time, None).unwrap();
+    let prevote = l.prevote(v, &proposal).unwrap();
+    let request = PrecommitRequest {
+        proposal,
+        prevotes: PrevoteCertificate {
+            round: 0,
+            votes: vec![prevote],
+        },
+    };
+    let precommit = l.precommit(v, &request).unwrap();
+    let mut block = request.proposal.block;
+    block.final_round = Some(0);
+    block.certificate = vec![precommit];
+    l.accept(&block).unwrap();
+    block
+}
+
+const ESCROW: &str = "
+# arg0 0 credits the deposit to the sender. arg0 1 withdraws arg2 units of asset arg1.
+LOAD r0 arg0
+JUMP r0 withdraw
+REQUIRE dep_amount0
+ALOAD r1 0 dep_asset0
+ADD r1 r1 dep_amount0
+ASTORE 0 dep_asset0 r1
+SLOAD r2 dep_asset0
+ADD r2 r2 dep_amount0
+SSTORE dep_asset0 r2
+EMIT r1
+STOP
+withdraw:
+ALOAD r1 0 arg1
+SUB r1 r1 arg2
+ASTORE 0 arg1 r1
+SLOAD r2 arg1
+SUB r2 r2 arg2
+SSTORE arg1 r2
+PAY arg1 arg2 0
+EMIT r1
+HALT
+";
 
 #[test]
-fn public_calls_execute_in_order_and_replay_on_an_independent_validator() {
-    use ledger::PublicCall;
+fn contract_escrow_moves_tokens_and_records_charged_failures() {
     let tmp = tempdir().unwrap();
-    let v = key(1);
-    let signers = [key(2)];
-    let alice = &signers[0];
-    let g = genesis(std::slice::from_ref(&v), alice);
+    let (v, alice, bob) = (key(1), key(2), key(3));
+    let g = genesis(std::slice::from_ref(&v), &alice);
     let mut l = Ledger::initialize(&tmp.path().join("node.db"), g.clone()).unwrap();
     let mut observer = Ledger::initialize(&tmp.path().join("observer.db"), g).unwrap();
+    let token = prepare(
+        &l,
+        &alice,
+        Action::CreateToken {
+            name: "Gold".into(),
+            symbol: "GOLD".into(),
+            decimals: 0,
+            supply: Amount(1_000),
+        },
+    );
+    let (_, r) = l.seal(&v, vec![token]).unwrap();
+    assert!(r[0].succeeded());
+    assert_eq!(l.token("GOLD").unwrap().number, 1);
     let deploy = prepare(
         &l,
-        alice,
+        &alice,
         Action::Deploy {
-            name: "counter".into(),
+            name: "escrow".into(),
             version: 1,
-            scope: Scope::Shared,
-            source: include_str!("../examples/counter.shera").into(),
+            kind: Kind::Contract,
+            source: ESCROW.into(),
         },
     );
-    let (block, receipts) = l.seal(&v, vec![deploy]).unwrap();
-    observer.accept(&block).unwrap();
-    let id = receipts[0].output.unwrap();
-    let increment = |n| PublicCall {
-        signer: 0,
-        slot: 2,
-        public: vec![n],
+    let (_, r) = l.seal(&v, vec![deploy]).unwrap();
+    let escrow = r[0].output.unwrap();
+    assert_eq!(l.template(escrow).unwrap().kind, Kind::Contract);
+    let holder = state_proof::contract_account(escrow);
+    let call = |args: &[u128], deposits: Vec<Deposit>| Action::Invoke {
+        contract: escrow,
+        args: args.iter().copied().map(Amount).collect(),
+        accounts: vec![],
+        deposits,
     };
-    let batch = l
-        .prepare_public_calls(id, &signers, vec![increment(5), increment(7)])
-        .unwrap();
-    assert_eq!(l.slot(id, wallet(alice), 2).unwrap(), 0);
-    assert_eq!(batch[1].intent.nonce, batch[0].intent.nonce + 1);
-    let mut forged = batch[0].clone();
-    if let Action::Call { outputs, .. } = &mut forged.intent.action {
-        outputs[0] += 1;
-    }
-    assert!(l.enqueue(&forged).is_err());
-    forged.approvals = vec![Approval::new(alice, forged.authorization().unwrap())];
-    assert!(
-        l.seal(&v, vec![forged])
-            .unwrap_err()
-            .to_string()
-            .contains("output mismatch")
-    );
-    assert!(
-        l.seal(&v, vec![batch[1].clone(), batch[0].clone()])
-            .is_err()
-    );
-    let private = l
-        .templates()
-        .unwrap()
-        .into_iter()
-        .find(|t| t.private > 0)
-        .unwrap();
-    assert!(
-        l.prepare_public_calls(private.id, &signers, vec![increment(0)])
-            .is_err()
-    );
-    let mut wrong = batch[0].clone();
-    wrong.intent.action = Action::Call {
-        template: private.id,
-        slot: 0,
-        public: vec![],
-        outputs: vec![1],
+    let gold = |n| Deposit {
+        symbol: "GOLD".into(),
+        amount: Amount(n),
     };
-    wrong.approvals = vec![Approval::new(alice, wrong.authorization().unwrap())];
-    assert!(l.enqueue(&wrong).is_err());
-    assert!(l.seal(&v, vec![wrong]).is_err());
-    let (block, receipts) = l.seal(&v, batch.clone()).unwrap();
-    assert_eq!(receipts.len(), 2);
-    let stored = l.block(block.header.height).unwrap().unwrap();
+
+    let tx = prepare(&l, &alice, call(&[0], vec![gold(300)]));
+    let (_, r) = l.seal(&v, vec![tx]).unwrap();
+    assert!(r[0].succeeded(), "{:?}", r[0].status);
+    assert_eq!(r[0].events, vec![Amount(300)]);
+    assert_eq!(l.balance(holder, "GOLD").unwrap(), 300);
+    assert_eq!(l.balance(wallet(&alice), "GOLD").unwrap(), 700);
     assert_eq!(
-        serde_json::to_vec(&stored).unwrap(),
-        serde_json::to_vec(&block).unwrap()
+        l.contract_value(escrow, Some(wallet(&alice)), 1).unwrap(),
+        300
     );
-    observer.accept(&block).unwrap();
-    assert_eq!(l.head().unwrap(), observer.head().unwrap());
-    assert_eq!(observer.slot(id, wallet(alice), 2).unwrap(), 12);
-    assert!(l.enqueue_batch(&batch).is_err());
-    let batch = l
-        .prepare_public_calls(id, &signers, (0..33).map(|_| increment(1)).collect())
-        .unwrap();
-    assert!(batch.iter().all(|t| t.approvals[0].public_key.is_none()));
-    let mut corrupt = batch.clone();
-    corrupt[32].approvals = corrupt[0].approvals.clone();
-    assert!(l.enqueue_batch(&corrupt).is_err());
-    assert!(l.pending().unwrap().is_empty());
-    assert_eq!(l.enqueue_batch(&batch).unwrap().len(), 33);
-    assert!(l.enqueue_batch(&corrupt).is_err());
-    let (block, _) = l.seal(&v, batch).unwrap();
-    observer.accept(&block).unwrap();
-    assert_eq!(observer.slot(id, wallet(alice), 2).unwrap(), 45);
-    let mut keys = vec![public(alice), public(&key(5))];
-    keys.sort();
-    let policy = prepare(
-        &l,
-        alice,
-        Action::SetPolicy {
-            policy: Some(Policy {
-                keys,
-                threshold: 2,
-                template: None,
-            }),
-        },
-    );
-    l.seal(&v, vec![policy]).unwrap();
+    assert_eq!(l.contract_value(escrow, None, 1).unwrap(), 300);
+
+    // Withdrawing more than the record underflows. The block still includes
+    // the call and charges it, and every write it made is undone.
+    let before = l.balance(wallet(&alice), NATIVE).unwrap();
+    let nonce = l.account(wallet(&alice)).unwrap().nonce;
+    let tx = prepare(&l, &alice, call(&[1, 1, 500], vec![]));
+    let (block, r) = l.seal(&v, vec![tx]).unwrap();
+    assert_eq!(block.header.tx_count, 1);
     assert!(
-        l.prepare_public_calls(id, &signers, vec![increment(1)])
-            .is_err()
+        matches!(&r[0].status, Status::Failed(reason) if reason.contains("underflow")),
+        "{:?}",
+        r[0].status
     );
+    assert!(r[0].fee.0 > 0 && r[0].payouts.is_empty());
+    assert_eq!(
+        l.balance(wallet(&alice), NATIVE).unwrap(),
+        before - r[0].fee.0
+    );
+    assert_eq!(l.account(wallet(&alice)).unwrap().nonce, nonce + 1);
+    assert_eq!(l.balance(holder, "GOLD").unwrap(), 300);
+    assert_eq!(
+        l.contract_value(escrow, Some(wallet(&alice)), 1).unwrap(),
+        300
+    );
+
+    let tx = prepare(&l, &alice, call(&[1, 1, 120], vec![]));
+    let (_, r) = l.seal(&v, vec![tx]).unwrap();
+    assert!(r[0].succeeded(), "{:?}", r[0].status);
+    assert_eq!(
+        r[0].payouts,
+        vec![Payout {
+            symbol: "GOLD".into(),
+            amount: Amount(120),
+            to: wallet(&alice)
+        }]
+    );
+    assert_eq!(l.balance(wallet(&alice), "GOLD").unwrap(), 820);
+    assert_eq!(l.balance(holder, "GOLD").unwrap(), 180);
+
+    // A deposit the sender cannot cover fails, and an empty record cannot
+    // withdraw another account's tokens.
+    let tx = prepare(&l, &alice, send(wallet(&bob), UNIT, NATIVE));
+    l.seal(&v, vec![tx]).unwrap();
+    let tx = prepare(&l, &bob, call(&[0], vec![gold(5)]));
+    let (_, r) = l.seal(&v, vec![tx]).unwrap();
+    assert!(!r[0].succeeded());
+    let tx = prepare(&l, &bob, call(&[1, 1, 1], vec![]));
+    let (_, r) = l.seal(&v, vec![tx]).unwrap();
+    assert!(!r[0].succeeded());
+    assert_eq!(l.balance(holder, "GOLD").unwrap(), 180);
+
+    // A preview executes against the head without writing anything.
+    let preview = l
+        .simulate(intent(&l, wallet(&alice), call(&[1, 1, 80], vec![])))
+        .unwrap();
+    assert!(preview.succeeded());
+    assert_eq!(preview.payouts[0].amount, Amount(80));
+    assert_eq!(l.balance(holder, "GOLD").unwrap(), 180);
+
+    for height in 1..=l.head().unwrap().height {
+        observer.accept(&l.block(height).unwrap().unwrap()).unwrap();
+    }
+    assert_eq!(observer.head().unwrap(), l.head().unwrap());
+    assert_eq!(observer.receipt(r[0].hash).unwrap().unwrap(), r[0]);
+}
+
+#[test]
+fn pending_transactions_survive_blocks_until_included_used_or_expired() {
+    let tmp = tempdir().unwrap();
+    let (v, alice, bob) = (key(1), key(2), key(3));
+    let g = genesis(std::slice::from_ref(&v), &alice);
+    let mut l = Ledger::initialize(&tmp.path().join("node.db"), g).unwrap();
+    let head = l.head().unwrap().height;
+    let signed = |l: &Ledger, nonce: u64, expires: u64, amount: u128| {
+        let mut i = intent(l, wallet(&alice), send(wallet(&bob), amount, NATIVE));
+        i.nonce = nonce;
+        i.expires = expires;
+        l.prove_transaction(i, &[&alice], &[], &[]).unwrap()
+    };
+    let short = signed(&l, 0, head + 1, 1);
+    let later = signed(&l, 1, head + 10, 2);
+    assert!(l.enqueue(&signed(&l, 0, head, 3)).is_err());
+    let mut foreign = intent(&l, wallet(&alice), send(wallet(&bob), 3, NATIVE));
+    foreign.chain = Id([7; 32]);
+    assert!(l.prove_transaction(foreign, &[&alice], &[], &[]).is_err());
+    l.enqueue(&short).unwrap();
+    l.enqueue(&later).unwrap();
+    assert_eq!(l.next_nonce(wallet(&alice)).unwrap(), 2);
+
+    // A block without either transaction keeps the later one and expires the other.
+    l.seal(&v, vec![]).unwrap();
+    let pending = l.pending().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].intent.nonce, 1);
+    assert!(l.enqueue(&short).is_err());
+
+    // Nonce 1 arrived first. The proposer skips it until nonce 0 is final.
+    l.enqueue(&signed(&l, 0, head + 10, 5)).unwrap();
+    let first = finalize(&mut l, &v);
+    assert_eq!(first.transactions.len(), 1);
+    assert_eq!(first.transactions[0].intent.nonce, 0);
+    assert_eq!(l.pending().unwrap().len(), 1);
+    let second = finalize(&mut l, &v);
+    assert_eq!(second.transactions[0].intent.nonce, 1);
+    assert!(l.pending().unwrap().is_empty());
+    assert_eq!(l.balance(wallet(&bob), NATIVE).unwrap(), 7);
 }
 
 #[test]
@@ -247,7 +344,7 @@ fn retained_history_keeps_certified_headers_and_merkle_paths() {
 }
 
 #[test]
-fn ledger_commits_only_valid_proofs_and_preserves_historical_paths() {
+fn ledger_commits_only_valid_transactions_and_preserves_historical_paths() {
     let tmp = tempdir().unwrap();
     let path = tmp.path().join("chain.db");
     let (validator, alice, bob) = (key(1), key(2), key(3));
@@ -276,8 +373,7 @@ fn ledger_commits_only_valid_proofs_and_preserves_historical_paths() {
     );
     let present = l.path(1, ledger::balance_key(b, NATIVE), false).unwrap();
     assert_eq!(
-        serde_json::from_slice::<Amount>(present.verify(root.state_root).unwrap().unwrap())
-            .unwrap(),
+        decode::<Amount>(present.verify(root.state_root).unwrap().unwrap()).unwrap(),
         Amount(2 * UNIT)
     );
     assert!(present.verify(root.registry_root).is_err());
@@ -287,7 +383,7 @@ fn ledger_commits_only_valid_proofs_and_preserves_historical_paths() {
     let key_id = public(&alice);
     let key_path = l.path(1, ledger::signer_key(key_id), false).unwrap();
     let key: crt_zkvm::auth::PublicKey =
-        serde_json::from_slice(key_path.verify(root.state_root).unwrap().unwrap()).unwrap();
+        decode(key_path.verify(root.state_root).unwrap().unwrap()).unwrap();
     assert_eq!(key.id(), key_id);
     // Any change to the signed intent invalidates its authorization.
     tx.intent.action = send(b, UNIT + 1, NATIVE);
@@ -340,7 +436,7 @@ fn token_registry_deploy_call_and_multisig_policy_are_persistent() {
         Action::Deploy {
             name: "square_sum".into(),
             version: 1,
-            scope: Scope::Account,
+            kind: Kind::Account,
             source: code,
         },
     );
@@ -512,44 +608,39 @@ fn validators_and_light_client_agree_on_finalized_roots() {
 }
 
 #[test]
-fn compact_bodies_reject_corruption_and_legacy_databases_remain_writable() {
+fn stored_blocks_round_trip_reject_corruption_and_refuse_old_schemas() {
     let tmp = tempdir().unwrap();
     let validator = key(1);
     let owner = key(2);
     let genesis = genesis(std::slice::from_ref(&validator), &owner);
-    for schema in [4, 5] {
-        let path = tmp.path().join(format!("schema-{schema}.db"));
-        drop(Ledger::initialize(&path, genesis.clone()).unwrap());
-        let db = rusqlite::Connection::open(&path).unwrap();
-        if schema == 4 {
-            // Schema 4 genesis is identical, but an archive has no certificates table.
-            db.execute_batch("DROP TABLE certificates; PRAGMA user_version=4;")
-                .unwrap();
-        }
-        let mut node = Ledger::initialize(&path, genesis.clone()).unwrap();
-        let tx = prepare(&node, &owner, send(wallet(&key(3)), UNIT, NATIVE));
-        let (block, receipts) = node.seal(&validator, vec![tx]).unwrap();
-        drop(node);
-        let node = Ledger::open(&path).unwrap();
-        let stored = node.block(1).unwrap().unwrap();
-        assert_eq!(
-            serde_json::to_vec(&stored).unwrap(),
-            serde_json::to_vec(&block).unwrap()
-        );
-        assert!(node.receipt(receipts[0].hash).unwrap().is_some());
-        let version: i32 = db
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, schema);
-        if schema == 5 {
-            db.execute(
-                "UPDATE blocks SET bytes=substr(bytes,1,length(bytes)-1) WHERE height=1",
-                [],
-            )
-            .unwrap();
-            assert!(node.block(1).is_err());
-            db.execute("UPDATE receipts SET bytes=x'00'", []).unwrap();
-            assert!(node.receipt(receipts[0].hash).is_err());
-        }
-    }
+    let path = tmp.path().join("chain.db");
+    let mut node = Ledger::initialize(&path, genesis.clone()).unwrap();
+    let tx = prepare(&node, &owner, send(wallet(&key(3)), UNIT, NATIVE));
+    let (block, receipts) = node.seal(&validator, vec![tx]).unwrap();
+    drop(node);
+    let node = Ledger::open(&path).unwrap();
+    let stored = node.block(1).unwrap().unwrap();
+    assert_eq!(encode(&stored).unwrap(), encode(&block).unwrap());
+    assert_eq!(
+        node.receipt(receipts[0].hash).unwrap().unwrap(),
+        receipts[0]
+    );
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute(
+        "UPDATE blocks SET bytes=substr(bytes,1,length(bytes)-1) WHERE height=1",
+        [],
+    )
+    .unwrap();
+    assert!(node.block(1).is_err());
+    db.execute("UPDATE receipts SET bytes=x'00'", []).unwrap();
+    assert!(node.receipt(receipts[0].hash).is_err());
+
+    let old = tmp.path().join("old.db");
+    drop(Ledger::initialize(&old, genesis.clone()).unwrap());
+    rusqlite::Connection::open(&old)
+        .unwrap()
+        .execute_batch("PRAGMA user_version=5;")
+        .unwrap();
+    assert!(Ledger::open(&old).is_err());
+    assert!(Ledger::initialize(&old, genesis).is_err());
 }

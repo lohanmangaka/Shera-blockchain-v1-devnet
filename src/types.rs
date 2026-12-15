@@ -3,7 +3,8 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{fmt, str::FromStr};
 
-/// A canonical 32-byte identifier. JSON always uses lowercase 0x-prefixed hex.
+/// A canonical 32-byte identifier. JSON uses lowercase 0x-prefixed hex and the
+/// canonical encoding uses the 32 raw bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Id(pub [u8; 32]);
 impl fmt::Display for Id {
@@ -22,6 +23,9 @@ impl FromStr for Id {
 }
 impl Serialize for Id {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if !s.is_human_readable() {
+            return self.0.serialize(s);
+        }
         let mut buf = [0u8; 66];
         buf[..2].copy_from_slice(b"0x");
         hex::encode_to_slice(self.0, &mut buf[2..]).expect("fixed identifier length");
@@ -30,6 +34,9 @@ impl Serialize for Id {
 }
 impl<'de> Deserialize<'de> for Id {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        if !d.is_human_readable() {
+            return Ok(Self(<[u8; 32]>::deserialize(d)?));
+        }
         String::deserialize(d)?
             .parse()
             .map_err(serde::de::Error::custom)
@@ -60,8 +67,18 @@ pub fn hash(domain: &str, parts: &[&[u8]]) -> Id {
     }
     Id(*h.finalize().as_bytes())
 }
+/// The canonical postcard encoding of a consensus value.
+pub fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
+    Ok(postcard::to_allocvec(value)?)
+}
+/// Decode a complete canonical value and reject trailing bytes.
+pub fn decode<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T> {
+    let (value, rest) = postcard::take_from_bytes(bytes)?;
+    ensure!(rest.is_empty(), "trailing bytes after a canonical value");
+    Ok(value)
+}
 pub fn digest<T: Serialize>(domain: &str, value: &T) -> Result<Id> {
-    Ok(hash(domain, &[&serde_json::to_vec(value)?]))
+    Ok(hash(domain, &[&encode(value)?]))
 }
 pub fn address(key_id: Id) -> Id {
     hash("Shera v2 wallet address", &[&key_id.0])
@@ -75,10 +92,27 @@ pub const SUPPLY: u128 = 100_000_000 * UNIT;
 pub const GWEI: u128 = 1_000_000_000;
 pub const NATIVE: &str = "SHERA";
 
-/// Monetary values on the wire are decimal strings in the asset's smallest unit.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+/// An unsigned 128-bit value, such as an amount in an asset's smallest unit.
+/// JSON uses a canonical decimal string and the canonical encoding a varint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Amount(pub u128);
+impl Serialize for Amount {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            s.collect_str(&self.0)
+        } else {
+            s.serialize_u128(self.0)
+        }
+    }
+}
+impl<'de> Deserialize<'de> for Amount {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        if !d.is_human_readable() {
+            return Ok(Self(u128::deserialize(d)?));
+        }
+        Self::try_from(String::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
 impl From<Amount> for String {
     fn from(a: Amount) -> Self {
         a.0.to_string()

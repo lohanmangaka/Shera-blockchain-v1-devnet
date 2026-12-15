@@ -7,12 +7,14 @@ Protocol 4 targets phones and single-board computers as full validators. Validat
 | Area | Status |
 | --- | --- |
 | No native pools, no transfer proofs, idle heartbeat blocks | Implemented |
-| Canonical binary encoding, expiring transactions, persistent pending pool | Specified here |
-| Contract VM, contract storage, contract accounts and payouts | Specified here |
-| Failed calls included and charged | Specified here |
-| Gas calibrated on an ARM64 phone | Planned with the contract benchmark |
-| Header skipping for light clients, pruning, snapshot sync, binary wire, relays | Planned |
+| Canonical binary encoding, expiring transactions, persistent pending pool | Implemented |
+| Contract VM, contract storage, contract accounts and payouts | Implemented |
+| Failed calls included and charged | Implemented |
 | Calls between contracts | Implemented |
+| Header skipping for light clients, adaptive rounds, canonical wire | Implemented |
+| Certificate and trie pruning, snapshot sync, relays for validators behind NAT | Implemented |
+| Gas calibrated on an ARM64 phone | See the contract pool benchmark |
+| Smaller private-call proofs, slashing, rewards | Open |
 
 ## Encoding and identifiers
 
@@ -30,7 +32,7 @@ A genesis commits the protocol version, chain ID, timestamp, block interval in m
 
 A header commits the protocol, genesis, height, round, parent, time, producer, current and next validator set, state root, registry root, transaction list root, transaction count, gas used and base fee. The transaction root hashes the canonical bytes of every signed transaction in order.
 
-Consensus is unchanged from protocol 3. A proposal needs prevotes from more than two thirds of voting power, and a precommit quorum finalizes it. Validators persist votes and locks. A later proposer can carry the highest valid prevote certificate. Leaders rotate by height and round. A round lasts 12 seconds.
+A proposal needs prevotes from more than two thirds of voting power, and a precommit quorum finalizes it. Validators persist votes and locks. A later proposer can carry the highest valid prevote certificate. Leaders rotate by height and round. Round zero lasts eight block intervals, between 2 and 12 seconds, and each later round doubles up to sixteen times that, so an offline leader on a fast network costs about two seconds while slow links still get longer rounds. A leader cannot be skipped by its record, because a block's certificate can hold any two-thirds subset of signatures and nodes may disagree on it.
 
 A proposer with no pending transaction and no lock waits for an idle interval, 60 seconds by default, before it finalizes an empty heartbeat block. Staking epochs therefore advance on an idle chain without a header every slot.
 
@@ -192,11 +194,19 @@ In a staked network any wallet can bond at least the minimum whole-SHERA amount 
 
 ## Light clients
 
-A light client pins genesis, follows certified headers including committee handoffs and verifies Merkle paths from peers against the certified state and registry roots. It needs no ledger database or prover. Planned work lets it skip to committee handoffs and the latest header instead of reading every header.
+A light client pins genesis and verifies Merkle paths from peers against certified state and registry roots. It needs no ledger database or prover. A committee changes only at an epoch boundary that it certifies itself, so the client applies each committee handoff in order and then the latest header, checking each against the current committee's certificate. On a fixed committee it reads one header. A peer that hides a handoff makes the committee check fail, so it can stall the client but not mislead it. A client on a staked network needs a checkpoint younger than the withdrawal delay.
+
+## Networking
+
+Nodes exchange canonical bodies with the media type `application/x-shera`, about half the size of JSON. Every route also accepts and returns JSON for people and scripts. Each route has a body limit that is checked before any byte is read.
+
+A validator behind carrier NAT cannot accept connections. It announces a relay hub's address, logs in by signing a fresh timestamp with its consensus key and keeps an outbound long poll open to the hub. Committee members and bonded candidates can log in. Requests for a committee member carry its key in an `x-shera-validator` header. The hub passes them through the matching poll and returns the answer. Consensus messages carry their own signatures, so a hub can delay them but cannot forge them.
+
+A new node can join at a peer's latest certified header instead of replaying every block. It verifies the header with a light client from genesis, downloads the state and registry tries by node identifier, checks every node against the header's roots and checks the token and template listings against them. Elections read validator bonds from a sorted index in state, so the snapshot carries everything consensus needs.
 
 ## Local storage
 
-SQLite in WAL mode stores the trie, certified headers, block bodies, receipts, pending transactions, votes, proposals and locks. Bodies and receipts use the canonical encoding. A node can keep only a window of recent bodies and receipts, set at genesis. Headers and trie nodes stay. Pruning and snapshot sync are planned.
+SQLite in WAL mode stores the trie, certified headers, block bodies, receipts, pending transactions, votes, proposals and locks. Bodies and receipts use the canonical encoding. Votes, proposals and locks are deleted at finality. A node can keep only a window of recent bodies and receipts, set at genesis. Such a node also deletes older certificates that do not hand off the committee and, every 1,024 heights, sweeps trie nodes that genesis and the retained headers cannot reach. Paths and receipts outside the window then need an archive peer.
 
 ## Age presentations
 

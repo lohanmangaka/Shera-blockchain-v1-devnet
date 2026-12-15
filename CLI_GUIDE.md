@@ -158,7 +158,22 @@ alice=$(shera --config localnet/config.toml wallet address --name alice)
 shera light balance --peer 127.0.0.1:30304 --checkpoint light.json "$alice"
 ```
 
-The observer verifies full blocks, including STARKs. The light client trusts its local genesis and verifies quorum certificates and Merkle paths from peers. The checkpoint file records its latest verified header. The separate `shera-light` executable accepts the same checkpoint and verifies the same signatures and paths with no ledger database or prover.
+The observer verifies full blocks, including STARKs. The light client trusts its local genesis and verifies quorum certificates and Merkle paths from peers. It applies each committee handoff and then the latest header, so a sync reads a few certificates per epoch. The checkpoint file records its latest verified header. The separate `shera-light` executable accepts the same checkpoint and verifies the same signatures and paths with no ledger database or prover.
+
+### Snapshot sync
+
+A new node can start at a peer's latest certified state instead of replaying every block:
+
+```bash
+shera -d phone.db node snapshot --genesis localnet/genesis.json --peer 127.0.0.1:30304
+shera -d phone.db node serve --observer --peer 127.0.0.1:30304
+```
+
+The node verifies the peer's head from genesis like a light client, downloads the state by trie node and checks every node against that head before it follows new blocks. A database created with `init --retain-blocks N` also drops old certificates and sweeps unreachable trie nodes, so its size stays bounded.
+
+### Validators behind carrier NAT
+
+A phone usually cannot accept connections. Announce a reachable hub as the validator's address in genesis or in its bond, run the hub with `node serve --relay-hub`, and run the phone with `node serve --relay <hub address>`. The phone keeps an outbound connection to the hub, signs in with its validator key and answers the consensus requests the hub passes on. `shera devnet --relayed 1` builds a local network whose last validator works this way.
 
 For a staked chain older than its withdrawal delay, export a recent checkpoint from a trusted full node with `shera light checkpoint --checkpoint recent.json`. Send its printed `checkpoint_hash` through a trusted channel. Verify the file with `shera-light --checkpoint recent.json --checkpoint-hash "$CHECKPOINT_HASH" status`, then sync the checkpoint from peers.
 

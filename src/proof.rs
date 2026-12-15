@@ -317,7 +317,9 @@ impl ProgramAir {
         let table = program_table(program);
         let mut digest = blake3::Hasher::new_derive_key("Shera v4 private program");
         digest.update(&(program.height() as u64).to_le_bytes());
-        let mut columns = vec![Vec::with_capacity(program.height()); PRE_WIDTH];
+        let mut columns: Vec<Vec<F>> = (0..PRE_WIDTH)
+            .map(|_| Vec::with_capacity(program.height()))
+            .collect();
         for row in table.values.chunks(PRE_WIDTH) {
             for (column, value) in columns.iter_mut().zip(row) {
                 column.push(*value);

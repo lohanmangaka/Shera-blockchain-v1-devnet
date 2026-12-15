@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "node")]
 use crate::{
-    amm::Asset,
     auth::MAX_APPROVAL_BYTES,
     circuit::{MAX_PUBLIC, MAX_SOURCE, STATE_CELLS},
     proof::{MAX_PROOF, VerificationKey},
@@ -21,19 +20,11 @@ use crate::{
     types::{Amount, GWEI, Id, SUPPLY, UNIT, digest, hash, public, valid_name},
 };
 
-pub const VERSION: u16 = 3;
-pub const LEGACY_VERSION: u16 = 2;
+pub const VERSION: u16 = 4;
 pub const BLOCK_GAS_LIMIT: u64 = 30_000_000;
 pub const TARGET_GAS: u64 = BLOCK_GAS_LIMIT / 2;
 pub const MAX_BLOCK_TXS: usize = 1024;
 pub const MAX_BLOCK_BYTES: usize = 16 * 1024 * 1024;
-pub fn block_byte_limit(protocol: u16) -> usize {
-    if protocol == LEGACY_VERSION {
-        8 * 1024 * 1024
-    } else {
-        MAX_BLOCK_BYTES
-    }
-}
 #[cfg(feature = "node")]
 pub const MAX_TX_BYTES: usize = MAX_PROOF * 4 + MAX_SOURCE * 6 + 8 * MAX_APPROVAL_BYTES + 8192;
 pub const MAX_VALIDATORS: usize = 32;
@@ -83,10 +74,7 @@ pub struct Genesis {
 }
 impl Genesis {
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            matches!(self.protocol, LEGACY_VERSION | VERSION),
-            "unsupported Shera protocol"
-        );
+        ensure!(self.protocol == VERSION, "unsupported Shera protocol");
         valid_name(&self.chain_id)?;
         self.committee().validate()?;
         ensure!(
@@ -264,7 +252,6 @@ pub struct Header {
     pub state_root: Id,
     pub registry_root: Id,
     pub tx_root: Id,
-    pub transfer_proof_hash: Id,
     pub tx_count: u32,
     pub gas_used: u64,
     pub base_fee: Amount,
@@ -395,7 +382,6 @@ pub struct Anchor {
 pub struct Block {
     pub header: Header,
     pub transactions: Vec<SignedTx>,
-    pub transfer_proof: Option<ProofBytes>,
     pub proposal: Option<Approval>,
     pub certificate: Vec<Approval>,
     pub final_round: Option<u32>,
@@ -411,11 +397,7 @@ impl Block {
             "transaction commitment mismatch"
         );
         ensure!(
-            self.header.transfer_proof_hash == transfer_proof_hash(self.transfer_proof.as_ref()),
-            "batch proof commitment mismatch"
-        );
-        ensure!(
-            encoded_len(self)? <= block_byte_limit(self.header.protocol),
+            encoded_len(self)? <= MAX_BLOCK_BYTES,
             "block exceeds byte limit"
         );
         Ok(())
@@ -616,14 +598,6 @@ mod node {
         pub prevotes: PrevoteCertificate,
     }
 
-    pub fn transfer_proof_hash(proof: Option<&ProofBytes>) -> Id {
-        proof.map_or(Id::default(), |p| {
-            hash("Shera v2 block transfer proof", &[&p.0])
-        })
-    }
-    pub fn transfer_batch_context(parent: Id, tx_root: Id) -> Id {
-        hash("Shera v2 batch proof statement", &[&parent.0, &tx_root.0])
-    }
     pub fn tx_root(txs: &[SignedTx]) -> Result<Id> {
         let mut scratch = Vec::new();
         let mut list = blake3::Hasher::new_derive_key("Shera v2 transaction list");
@@ -802,41 +776,10 @@ mod node {
         Withdraw {
             validator: Id,
         },
-        OpenPool {
-            a: Asset,
-            b: Asset,
-        },
-        Swap {
-            pool: Id,
-            input: Asset,
-            min_out: Amount,
-        },
-        ClosePool {
-            pool: Id,
-        },
     }
     impl Action {
-        pub fn check_protocol(&self, protocol: u16) -> Result<()> {
-            if matches!(
-                self,
-                Self::OpenPool { .. } | Self::Swap { .. } | Self::ClosePool { .. }
-            ) {
-                ensure!(protocol == VERSION, "pools require protocol 3");
-            }
-            Ok(())
-        }
         pub fn validate_shape(&self) -> Result<()> {
             match self {
-                Self::OpenPool { a, b } => {
-                    a.validate()?;
-                    b.validate()?;
-                    ensure!(a.symbol != b.symbol, "pool requires two distinct assets");
-                }
-                Self::Swap { input, min_out, .. } => {
-                    input.validate()?;
-                    ensure!(min_out.0 > 0, "minimum output must be positive");
-                }
-                Self::ClosePool { .. } => {}
                 Self::Send { symbol, amount, .. } => {
                     Token::validate_symbol(symbol)?;
                     ensure!(amount.0 > 0, "amount must be positive");
@@ -896,10 +839,8 @@ mod node {
         }
         pub fn gas(&self, template: Option<&Template>, policy_proof: bool) -> Result<u64> {
             let base = match self {
-                Self::Send { .. } | Self::Faucet { .. } => 21_000 + PROOF_GAS,
+                Self::Send { .. } | Self::Faucet { .. } => 21_000,
                 Self::CreateToken { .. } => 32_000,
-                Self::OpenPool { .. } | Self::ClosePool { .. } => 90_000,
-                Self::Swap { .. } => 60_000,
                 Self::Deploy { source, .. } => 32_000 + 200 * source.len() as u64,
                 Self::Call { .. } => {
                     let t = template
@@ -926,9 +867,6 @@ mod node {
                 Self::Bond { amount, .. } => (6, amount.0),
                 Self::Unbond { .. } => (7, 0),
                 Self::Withdraw { .. } => (8, 0),
-                Self::OpenPool { a, b } => (9, a.native().max(b.native())),
-                Self::Swap { input, .. } => (10, input.amount.0),
-                Self::ClosePool { .. } => (11, 0),
             };
             std::iter::once(kind)
                 .chain((0..4).map(|i| u64::from((n >> (32 * i)) as u32)))
@@ -992,23 +930,10 @@ mod node {
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    pub struct SendProof {
-        pub debit_after: Amount,
-        pub credit_after: Amount,
-        pub stark: ProofBytes,
-    }
-    #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
     pub enum ActionProof {
-        Transfer(SendProof),
         /// Validators execute the registered program against the current cells.
         PublicExecution,
-        DeferredTransfer,
-        BatchTransfer {
-            debit_after: Amount,
-            credit_after: Amount,
-        },
         Circuit {
             stark: ProofBytes,
         },
@@ -1024,10 +949,7 @@ mod node {
     }
     impl SignedTx {
         pub fn authorization(&self) -> Result<Id> {
-            let action = match &self.action_proof {
-                ActionProof::BatchTransfer { .. } | ActionProof::DeferredTransfer => None,
-                other => Some(digest("Shera v2 signed action proof", other)?),
-            };
+            let action = digest("Shera v2 signed action proof", &self.action_proof)?;
             let policy = self
                 .policy_proof
                 .as_ref()
@@ -1095,7 +1017,5 @@ mod node {
         pub fee: Amount,
         pub burned: Amount,
         pub output: Option<Id>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub swap_output: Option<Asset>,
     }
 }

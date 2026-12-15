@@ -1,4 +1,4 @@
-//! Goldilocks STARK proofs for registered circuits and integer transfers.
+//! Goldilocks STARK proofs for registered private circuits.
 #[cfg(feature = "recursion")]
 pub mod recursive;
 
@@ -17,15 +17,15 @@ use p3_matrix::dense::RowMajorMatrix;
 use p3_merkle_tree::{MerkleCap, MerkleTreeHidingMmcs};
 use p3_symmetric::{CompressionFunctionFromHasher, SerializingHasher};
 use p3_uni_stark::{
-    PreprocessedProverData, PreprocessedVerifierKey, Proof, StarkConfig, prove,
-    prove_with_preprocessed, setup_preprocessed, verify, verify_with_preprocessed,
+    PreprocessedProverData, PreprocessedVerifierKey, Proof, StarkConfig, prove_with_preprocessed,
+    setup_preprocessed, verify_with_preprocessed,
 };
 use rand::{
     SeedableRng,
     rngs::{StdRng, SysRng},
 };
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, iter::Sum};
+use std::iter::Sum;
 
 use crate::circuit::{
     self, ENV_FIELDS, Environment, MAX_PRIVATE, MAX_PUBLIC, Machine, Math, Operand, Program, REGS,
@@ -521,171 +521,4 @@ pub fn verify_call_in(
         verify_with_preprocessed(&config, &CircuitAir(None), p, &values, Some(&key))
             .map_err(|e| anyhow!("circuit STARK rejected: {e:?}"))
     })
-}
-
-const TRANSFER_DOMAIN: &[u8] = b"Shera Goldilocks transfer v1";
-const BATCH_DOMAIN: &[u8] = b"Shera Goldilocks block transfer batch v1";
-pub const MAX_BATCH_TRANSFERS: usize = 1024;
-
-/// One transfer per trace row. The public limbs are verifier-supplied periodic columns.
-/// Plonky3 evaluates those public polynomials independently of the carry witness commitments.
-struct TransferAir {
-    public: Vec<Vec<F>>,
-    height: usize,
-}
-impl TransferAir {
-    fn new(transfers: &[Transfer]) -> Result<Self> {
-        ensure!(
-            (1..=MAX_BATCH_TRANSFERS).contains(&transfers.len()),
-            "invalid transfer batch size"
-        );
-        let period = transfers.len().next_power_of_two();
-        let mut public = vec![F::zero_vec(period); 20];
-        for (i, t) in transfers.iter().enumerate() {
-            for (col, limb) in public.iter_mut().zip(t.limbs()) {
-                col[i] = F::from_u32(limb);
-            }
-        }
-        Ok(Self {
-            public,
-            height: period.max(1 << LOG_MIN_HEIGHT),
-        })
-    }
-}
-impl BaseAir<F> for TransferAir {
-    fn width(&self) -> usize {
-        8
-    }
-    fn num_public_values(&self) -> usize {
-        CONTEXT
-    }
-    fn num_periodic_columns(&self) -> usize {
-        20
-    }
-    fn periodic_columns(&self) -> Cow<'_, [Vec<F>]> {
-        Cow::Borrowed(&self.public)
-    }
-    fn main_next_row_columns(&self) -> Vec<usize> {
-        Vec::new()
-    }
-}
-impl<B: AirBuilder<F = F>> Air<B> for TransferAir {
-    fn eval(&self, b: &mut B) {
-        let window = b.main();
-        let row = window.current_slice();
-        let p: [B::Expr; 20] = std::array::from_fn(|i| b.periodic_values()[i].into());
-        let base = F::from_u64(1 << 32);
-        let mut borrow = B::Expr::ZERO;
-        let mut carry = B::Expr::ZERO;
-        for i in 0..4 {
-            b.assert_bool(row[i]);
-            b.assert_bool(row[4 + i]);
-            b.assert_zero(
-                p[i].clone() - p[4 + i].clone() - borrow + row[i] * base - p[8 + i].clone(),
-            );
-            b.assert_zero(
-                p[12 + i].clone() + p[4 + i].clone() + carry
-                    - row[4 + i] * base
-                    - p[16 + i].clone(),
-            );
-            borrow = row[i].into();
-            carry = row[4 + i].into();
-        }
-        b.assert_zero(borrow);
-        b.assert_zero(carry);
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Transfer {
-    pub debit_before: u128,
-    pub amount: u128,
-    pub debit_after: u128,
-    pub credit_before: u128,
-    pub credit_after: u128,
-}
-impl Transfer {
-    fn limbs(&self) -> [u32; 20] {
-        let amounts = [
-            self.debit_before,
-            self.amount,
-            self.debit_after,
-            self.credit_before,
-            self.credit_after,
-        ];
-        std::array::from_fn(|i| (amounts[i / 4] >> ((i % 4) * 32)) as u32)
-    }
-    fn fill(&self, row: &mut [F]) -> Result<()> {
-        ensure!(
-            self.debit_before.checked_sub(self.amount) == Some(self.debit_after)
-                && self.credit_before.checked_add(self.amount) == Some(self.credit_after),
-            "transfer exceeds balance or integer range"
-        );
-        let p = self.limbs();
-        let mut borrow = 0;
-        let mut carry = 0;
-        for i in 0..4 {
-            borrow = u64::from(u64::from(p[i]) < u64::from(p[4 + i]) + borrow);
-            carry = (u64::from(p[12 + i]) + u64::from(p[4 + i]) + carry) >> 32;
-            row[i] = F::from_u64(borrow);
-            row[4 + i] = F::from_u64(carry);
-        }
-        Ok(())
-    }
-}
-
-fn transfer_values(context: Id, transfers: &[Transfer]) -> Vec<F> {
-    let mut public = Vec::with_capacity(transfers.len() * 20 * 4);
-    for t in transfers {
-        for limb in t.limbs() {
-            public.extend(limb.to_le_bytes());
-        }
-    }
-    context_fields(crate::types::hash(
-        "Shera v1 transfer public values",
-        &[&context.0, &public],
-    ))
-    .collect()
-}
-fn prove_many(domain: &[u8], context: Id, transfers: &[Transfer]) -> Result<Vec<u8>> {
-    let air = TransferAir::new(transfers)?;
-    let mut trace = F::zero_vec(8 * air.height);
-    let period = transfers.len().next_power_of_two();
-    for (index, row) in trace.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-        if let Some(transfer) = transfers.get(index % period) {
-            transfer.fill(row)?;
-        }
-    }
-    let proof = prove(
-        &config(&mut private_rng()?, domain),
-        &air,
-        RowMajorMatrix::new(trace, 8),
-        &transfer_values(context, transfers),
-    )
-    .map_err(|e| anyhow!("transfer STARK proving failed: {e:?}"))?;
-    encode(&proof)
-}
-fn verify_many(domain: &[u8], context: Id, transfers: &[Transfer], proof: &[u8]) -> Result<()> {
-    let air = TransferAir::new(transfers)?;
-    check(proof, air.height.ilog2() as usize, |p| {
-        verify(
-            &config(&mut StdRng::seed_from_u64(0), domain),
-            &air,
-            p,
-            &transfer_values(context, transfers),
-        )
-        .map_err(|e| anyhow!("transfer STARK rejected: {e:?}"))
-    })
-}
-pub fn prove_transfer(context: Id, t: Transfer) -> Result<Vec<u8>> {
-    prove_many(TRANSFER_DOMAIN, context, &[t])
-}
-pub fn verify_transfer(context: Id, t: Transfer, proof: &[u8]) -> Result<()> {
-    verify_many(TRANSFER_DOMAIN, context, &[t], proof)
-}
-pub fn prove_batch(context: Id, transfers: &[Transfer]) -> Result<Vec<u8>> {
-    prove_many(BATCH_DOMAIN, context, transfers)
-}
-pub fn verify_batch(context: Id, transfers: &[Transfer], proof: &[u8]) -> Result<()> {
-    verify_many(BATCH_DOMAIN, context, transfers, proof)
 }

@@ -84,7 +84,7 @@ def smoke(binary, directory, light_binary=None):
         block = read(peer, f"block/{receipt['height']}")
         assert receipt["height"] == 1, receipt
         assert block["final_round"] > 0 and len(block["certificate"]) == 3, block["header"]
-        assert block["transfer_proof"] and block["header"]["tx_count"] == 2
+        assert block["header"]["tx_count"] == 2
         assert read(peer, f"receipt/{faucet_tx}")["height"] == 1
         expected = block["header"]
 
@@ -112,7 +112,7 @@ def smoke(binary, directory, light_binary=None):
         synced = json.loads(cli("--db-path", observer, "query", "block", 1))
         assert synced["header"] == expected
         print(f"Four validator databases and an observer agreed on {expected['state_root']}.")
-        print(f"Round {block['final_round']} finalized two batched transfers with the initial proposer offline.")
+        print(f"Round {block['final_round']} finalized two transfers with the initial proposer offline.")
         print("The light client verified both balances from certified roots.")
     except Exception:
         for index in processes:
@@ -157,7 +157,8 @@ def stake_smoke(binary, directory, light_binary=None, validators=4):
                 [binary, *map(str, args)], cwd=directory, env=env, stdout=log, stderr=subprocess.STDOUT,
             ))
 
-    cli("devnet", net, "--base-port", base, "--validators", validators, "--block-ms", 600, "--epoch-blocks", 2)
+    cli("devnet", net, "--base-port", base, "--validators", validators, "--block-ms", 600, "--epoch-blocks", 2,
+        "--idle-ms", 600)
     candidate = json.loads(client("wallet", "create", "--name", "newcomer"))["key_id"]
     bond = client("stake", "bond", "--validator-wallet", "newcomer", "--amount", 300, "--listen", newcomer)
     cli("--db-path", work, "init", "--genesis", net / "genesis.json")
@@ -166,7 +167,8 @@ def stake_smoke(binary, directory, light_binary=None, validators=4):
 
     try:
         start("newcomer", "--db-path", work, "--wallet-dir", net / "wallets",
-              "node", "serve", "--validator", "newcomer", "--listen", newcomer, "--peer", first)
+              "node", "serve", "--validator", "newcomer", "--listen", newcomer, "--peer", first,
+              "--idle-ms", 600)
         for index in range(validators):
             start(f"stake-validator-{index}", "--config", net / f"node-{index}/config.toml", "node", "serve")
         assert wait_for(lambda: read(first, f"receipt/{bond}"))["height"] == 1

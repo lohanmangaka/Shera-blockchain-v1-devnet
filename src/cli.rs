@@ -11,7 +11,6 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use crt_zkvm::{
-    amm::Asset,
     auth::SigningKey,
     chain::{
         Action, Approval, Genesis, Intent, MAX_TX_BYTES, Policy, Receipt, RoundProposal, Scope,
@@ -70,7 +69,7 @@ enum Command {
         #[command(subcommand)]
         command: WalletCommand,
     },
-    /// Transfer SHERA or a custom token with an integer STARK proof.
+    /// Transfer SHERA or a custom token.
     Send {
         #[arg(short, long)]
         to: String,
@@ -125,11 +124,6 @@ enum Command {
         template: Id,
         #[command(flatten)]
         batch: BatchArgs,
-    },
-    /// Manage single-provider token pools or trade with a minimum output.
-    Pool {
-        #[command(subcommand)]
-        command: PoolCommand,
     },
     /// Inspect the circuit registry.
     Template {
@@ -205,6 +199,9 @@ struct DevnetArgs {
     /// Retain recent bodies and receipts on each generated node.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     retain_blocks: Option<u64>,
+    /// Milliseconds without transactions before a proposer finalizes an empty block.
+    #[arg(long, default_value_t = network::DEFAULT_IDLE_MILLIS)]
+    idle_ms: u64,
 }
 #[derive(Subcommand)]
 enum StakeCommand {
@@ -237,7 +234,7 @@ enum StakeCommand {
 
 #[derive(Args)]
 struct BatchArgs {
-    /// JSON array of calls or swap orders. Signer indexes the --from list.
+    /// JSON array of public calls. Signer indexes the --from list.
     file: PathBuf,
     #[arg(long)]
     from: Vec<String>,
@@ -269,46 +266,6 @@ impl BatchArgs {
         }
         print_json(&ids)
     }
-}
-
-#[derive(Subcommand)]
-enum PoolCommand {
-    Open {
-        token_a: String,
-        amount_a: String,
-        token_b: String,
-        amount_b: String,
-        #[command(flatten)]
-        tx: TxArgs,
-    },
-    Info {
-        pool: Id,
-    },
-    Quote {
-        pool: Id,
-        token: String,
-        amount: String,
-    },
-    Swap {
-        pool: Id,
-        token: String,
-        amount: String,
-        #[arg(long)]
-        min_out: String,
-        #[command(flatten)]
-        tx: TxArgs,
-    },
-    /// Input amounts and minimum outputs are in each token's smallest unit.
-    Batch {
-        pool: Id,
-        #[command(flatten)]
-        batch: BatchArgs,
-    },
-    Close {
-        pool: Id,
-        #[command(flatten)]
-        tx: TxArgs,
-    },
 }
 
 #[derive(Args, Default)]
@@ -454,6 +411,9 @@ enum NodeCommand {
         validator: String,
         #[arg(long)]
         observer: bool,
+        /// Milliseconds without transactions before a proposer finalizes an empty block.
+        #[arg(long)]
+        idle_ms: Option<u64>,
     },
     Sync {
         #[arg(long)]
@@ -635,12 +595,14 @@ impl Default for StorageConfig {
 struct NetworkConfig {
     listen: SocketAddr,
     peers: Vec<String>,
+    idle_millis: u64,
 }
 impl Default for NetworkConfig {
     fn default() -> Self {
         Self {
             listen: SocketAddr::from(([127, 0, 0, 1], 30303)),
             peers: Vec::new(),
+            idle_millis: network::DEFAULT_IDLE_MILLIS,
         }
     }
 }
@@ -797,10 +759,7 @@ impl App {
             action,
         };
         let signers: Vec<_> = keys.iter().collect();
-        let defer =
-            tx.out.is_none() && (!tx.peer.is_empty() || ledger.committee()?.members.len() > 1);
-        let envelope =
-            ledger.prepare_transaction(intent, &signers, &witness, &policy_witness, defer)?;
+        let envelope = ledger.prove_transaction(intent, &signers, &witness, &policy_witness)?;
         if let Some(out) = tx.out {
             write_json(&out, &envelope)?;
             println!("{}", envelope.intent.id()?);
@@ -996,7 +955,6 @@ pub fn run() -> Result<()> {
                 .prepare_public_calls(template, &batch.keys(&app)?, calls)?;
             batch.deliver(txs)
         }
-        Command::Pool { command } => pool_command(&app, command),
         Command::Template { command } => match command {
             TemplateCommand::List => print_json(&app.ledger()?.templates()?),
             TemplateCommand::Info { id } => print_json(&app.ledger()?.template(id)?),
@@ -1012,6 +970,7 @@ pub fn run() -> Result<()> {
                 mut peer,
                 validator,
                 observer,
+                idle_ms,
             } => {
                 peer.extend(app.config.network.peers.clone());
                 peer.sort();
@@ -1026,6 +985,7 @@ pub fn run() -> Result<()> {
                     listen.unwrap_or(app.config.network.listen),
                     peer,
                     key,
+                    idle_ms.unwrap_or(app.config.network.idle_millis),
                 )
             }
             NodeCommand::Sync { peer } => {
@@ -1044,68 +1004,6 @@ pub fn run() -> Result<()> {
         } => bench(samples, batch_size),
     }
 }
-fn pool_command(app: &App, command: PoolCommand) -> Result<()> {
-    let ledger = app.ledger()?;
-    let asset = |symbol: String, amount: &str| -> Result<Asset> {
-        let units = parse_units(amount, ledger.token(&symbol)?.decimals)?;
-        Ok(Asset {
-            symbol,
-            amount: Amount(units),
-        })
-    };
-    match command {
-        PoolCommand::Open {
-            token_a,
-            amount_a,
-            token_b,
-            amount_b,
-            tx,
-        } => app.transact(
-            Action::OpenPool {
-                a: asset(token_a, &amount_a)?,
-                b: asset(token_b, &amount_b)?,
-            },
-            tx,
-            vec![],
-            DEFAULT,
-        ),
-        PoolCommand::Info { pool } => print_json(&ledger.pool(pool)?),
-        PoolCommand::Quote {
-            pool,
-            token,
-            amount,
-        } => print_json(&ledger.pool(pool)?.quote(&asset(token, &amount)?)?),
-        PoolCommand::Swap {
-            pool,
-            token,
-            amount,
-            min_out,
-            tx,
-        } => {
-            let p = ledger.pool(pool)?;
-            let decimals = ledger.token(&p.output_asset(&token)?.symbol)?.decimals;
-            app.transact(
-                Action::Swap {
-                    pool,
-                    input: asset(token, &amount)?,
-                    min_out: Amount(parse_units(&min_out, decimals)?),
-                },
-                tx,
-                vec![],
-                DEFAULT,
-            )
-        }
-        PoolCommand::Batch { pool, batch } => {
-            let orders = read_json(&batch.file, GENESIS_LIMIT)?;
-            let txs = ledger.prepare_swaps(pool, &batch.keys(app)?, orders)?;
-            batch.deliver(txs)
-        }
-        PoolCommand::Close { pool, tx } => {
-            app.transact(Action::ClosePool { pool }, tx, vec![], DEFAULT)
-        }
-    }
-}
-
 fn wallet_command(app: &App, command: WalletCommand) -> Result<()> {
     match command {
         WalletCommand::Create { name } => {
@@ -1275,6 +1173,7 @@ fn devnet(args: DevnetArgs) -> Result<()> {
         minimum_bond,
         fixed_committee,
         retain_blocks,
+        idle_ms,
     } = args;
     let dir = &directory;
     let interval = if let Some(seconds) = block_seconds {
@@ -1351,6 +1250,7 @@ fn devnet(args: DevnetArgs) -> Result<()> {
             network: NetworkConfig {
                 listen: *bind,
                 peers,
+                idle_millis: idle_ms,
             },
             ..Default::default()
         };
@@ -1563,7 +1463,7 @@ fn identity_command(app: &App, command: IdentityCommand) -> Result<()> {
 fn bench(samples: usize, batch_size: usize) -> Result<()> {
     ensure!((1..=100).contains(&samples), "samples must be in 1..=100");
     ensure!(
-        (1..=proof::MAX_BATCH_TRANSFERS).contains(&batch_size),
+        (1..=crt_zkvm::chain::MAX_BLOCK_TXS).contains(&batch_size),
         "batch size outside protocol bounds"
     );
     let src = "READ r0\nLOAD r1 priv0\nRANGE_CHECK r1 16\nADD r0 r0 r1\nWRITE r0\nHALT\n";
@@ -1571,16 +1471,8 @@ fn bench(samples: usize, batch_size: usize) -> Result<()> {
     let clock = Instant::now();
     let prepared = proof::PreparedCircuit::new(p)?;
     let setup = clock.elapsed().as_secs_f64() * 1000.0;
-    let t = proof::Transfer {
-        debit_before: 100 * UNIT,
-        amount: UNIT,
-        debit_after: 99 * UNIT,
-        credit_before: 0,
-        credit_after: UNIT,
-    };
     let context = Id([42; 32]);
     let call = proof::Call::detached(context, &[], 4);
-    let mut transfer_times = Vec::new();
     let mut circuit_times = Vec::new();
     let mut block_times = Vec::new();
     let mut vote_times = Vec::new();
@@ -1606,17 +1498,6 @@ fn bench(samples: usize, batch_size: usize) -> Result<()> {
     let mut voter = Ledger::initialize(&tmp.path().join("voter.db"), g)?;
     for _ in 0..samples {
         let start = Instant::now();
-        let proof = proof::prove_transfer(context, t)?;
-        let proved = start.elapsed();
-        let start = Instant::now();
-        proof::verify_transfer(context, t, &proof)?;
-        transfer_times.push((
-            proved.as_secs_f64() * 1000.0,
-            start.elapsed().as_secs_f64() * 1000.0,
-            proof.len(),
-        ));
-
-        let start = Instant::now();
         let (out, proof) = prepared.prove(call, &[13])?;
         let proved = start.elapsed();
         let start = Instant::now();
@@ -1640,7 +1521,7 @@ fn bench(samples: usize, batch_size: usize) -> Result<()> {
                     anchor: anchor.clone(),
                     sender: sender_addr,
                     nonce: nonce + i as u64,
-                    gas_limit: 26_000,
+                    gas_limit: 21_000,
                     fee_cap,
                     tip: Amount(0),
                     action: Action::Send {
@@ -1649,7 +1530,7 @@ fn bench(samples: usize, batch_size: usize) -> Result<()> {
                         amount: Amount(UNIT),
                     },
                 };
-                sequencer.prepare_transaction(intent, &[&sender], &[], &[], true)
+                sequencer.prove_transaction(intent, &[&sender], &[], &[])
             })
             .collect::<Result<Vec<_>>>()?;
         let start = Instant::now();
@@ -1680,24 +1561,20 @@ fn bench(samples: usize, batch_size: usize) -> Result<()> {
             observer.head()? == block.header && voter.head()? == block.header,
             "benchmark full nodes disagree"
         );
-        let proof = block
-            .transfer_proof
-            .as_ref()
-            .context("no benchmark transfer proof")?;
         block_times.push((
             proved.as_secs_f64() * 1000.0,
             verified.as_secs_f64() * 1000.0,
-            proof.0.len(),
+            serde_json::to_vec(&block)?.len(),
         ));
     }
-    let summarize = |mut times: Vec<(f64, f64, usize)>| {
+    let summarize = |mut times: Vec<(f64, f64, usize)>, first: &str, second: &str, size: &str| {
         let n = times.len();
         times.sort_by(|a, b| a.0.total_cmp(&b.0));
         let prove = times[n / 2].0;
         times.sort_by(|a, b| a.1.total_cmp(&b.1));
         let verify = times[n / 2].1;
         times.sort_by_key(|t| t.2);
-        serde_json::json!({"median_prove_ms":prove,"median_verify_ms":verify,"median_proof_bytes":times[n/2].2})
+        serde_json::json!({first:prove,second:verify,size:times[n/2].2})
     };
     let median = |mut times: Vec<f64>| {
         times.sort_by(f64::total_cmp);
@@ -1707,11 +1584,10 @@ fn bench(samples: usize, batch_size: usize) -> Result<()> {
         "arch":std::env::consts::ARCH,
         "samples":samples,
         "template_preprocessing_ms":setup,
-        "transfer":summarize(transfer_times),
-        "private_range_and_add":summarize(circuit_times),
+        "private_range_and_add":summarize(circuit_times, "median_prove_ms", "median_verify_ms", "median_proof_bytes"),
         "sqlite_block": {
             "transfers": batch_size,
-            "including_apply_and_commit": summarize(block_times),
+            "including_apply_and_commit": summarize(block_times, "median_seal_ms", "median_observer_ms", "median_block_bytes"),
             "voter_median_prevote_ms": median(vote_times),
             "voter_median_commit_after_prevote_ms": median(cached_commit_times)
         }

@@ -28,6 +28,8 @@ use crate::{
 };
 
 const MAX_PEERS: usize = 32;
+/// A proposer with nothing to include waits this long before finalizing an empty block.
+pub const DEFAULT_IDLE_MILLIS: u64 = 60_000;
 const CLOCK_SKEW: u64 = 3_000;
 const ROUND_MILLIS: u64 = 12_000;
 const HEAD_BYTES: usize = 4096;
@@ -275,6 +277,7 @@ pub fn serve(
     bind: SocketAddr,
     peers: Vec<String>,
     key: Option<SigningKey>,
+    idle_millis: u64,
 ) -> Result<()> {
     ensure!(peers.len() <= MAX_PEERS, "too many peers");
     for peer in &peers {
@@ -304,7 +307,7 @@ pub fn serve(
     let client = agent();
     let mut last_error = None;
     loop {
-        if let Err(e) = tick(&mut ledger, &client, &peers, key.as_deref()) {
+        if let Err(e) = tick(&mut ledger, &client, &peers, key.as_deref(), idle_millis) {
             let current = format!("{e:#}");
             if last_error.as_ref() != Some(&current) {
                 eprintln!("{current}");
@@ -326,6 +329,7 @@ fn tick(
     client: &Agent,
     peers: &[String],
     key: Option<&SigningKey>,
+    idle_millis: u64,
 ) -> Result<()> {
     let me = key.map(public);
     let initial_peers = active_peers(peers, &ledger.committee()?, me);
@@ -399,6 +403,14 @@ fn tick(
                 consider(locked);
             }
         }
+    }
+    // An idle chain finalizes only an occasional heartbeat, so headers and
+    // certificates stop accumulating while staking epochs still advance.
+    let heartbeat = head
+        .time
+        .saturating_add(idle_millis.max(ledger.genesis().block_millis));
+    if carry.is_none() && !ledger.has_pending()? && time < heartbeat {
+        return Ok(());
     }
     if ledger.head()? != head || active_round(&head, ledger.genesis(), now()?) != Some(round) {
         return Ok(());

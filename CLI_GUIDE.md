@@ -50,7 +50,7 @@ Use `--witness-file` with a JSON array of Goldilocks field values for private in
 
 ### Ordered public calls
 
-On a protocol 3 node, a public-only program can run directly on each validator. The following command signs two additional increments against the same slot. The wallet computes both results in order against its local database and signs a separate transaction for each.
+A public-only program can run directly on each validator. The following command signs two additional increments against the same slot. The wallet computes both results in order against its local database and signs a separate transaction for each.
 
 ```bash
 printf '%s\n' '[{"public":[5]},{"public":[7]}]' > increments.json
@@ -58,30 +58,6 @@ shera public-batch "$template" increments.json --from default --out signed-calls
 ```
 
 On a live network, replace `--out signed-calls.json` with `--peer 127.0.0.1:30303` to submit immediately. Use the network's config and current local ledger. Each item accepts a `slot` and a zero-based `signer` index into the repeated `--from` arguments. Both default to zero. Batch signing uses one key per transaction and zero tip. Regular `shera call` retains the proof path and supports private witnesses.
-
-### Trade devnet tokens
-
-These standalone commands create a single-provider pool, trade against it and return the remaining liquidity to the provider. Use a fresh protocol 3 devnet with an initialized default wallet. The commands use whole units. JSON quotes and receipts use the smallest unit of each token.
-
-```bash
-shera faucet --amount 100
-shera token create --name Alpha --symbol DEXA --decimals 0 --supply 100000
-shera token create --name Beta --symbol DEXB --decimals 0 --supply 100000
-pool=$(shera pool open DEXA 30000 DEXB 40000 | jq -r .output)
-shera pool quote "$pool" DEXA 100
-shera pool swap "$pool" DEXA 100 --min-out 132
-shera pool info "$pool"
-shera pool close "$pool"
-```
-
-With the initial reserves above, 100 DEXA buys 132 DEXB. A swap below the signed minimum fails. The provider can close the pool at any time. To submit orders to a live node, use the open pool ID and a funded trader wallet with the input token.
-
-```bash
-printf '%s\n' '[{"signer":0,"input":{"symbol":"DEXA","amount":"100"},"min_out":"132"}]' > orders.json
-shera pool batch "$pool" orders.json --from trader --peer 127.0.0.1:30303
-```
-
-Batch files use decimal strings in the smallest token units. The wallet simulates each order before signing. The actual output depends on earlier trades in the block. Check each transaction's receipt for `swap_output`. The [phone benchmark](EDGE_RESULTS.md) exercises both transaction types from a fresh network.
 
 ### Standalone proof
 

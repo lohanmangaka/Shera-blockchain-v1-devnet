@@ -1,8 +1,4 @@
-use crt_zkvm::{
-    circuit,
-    proof::{self, Transfer},
-    types::Id,
-};
+use crt_zkvm::{circuit, proof, types::Id};
 
 #[test]
 fn circuit_proof_binds_key_context_and_state() {
@@ -20,23 +16,6 @@ fn circuit_proof_binds_key_context_and_state() {
     let mut corrupt = stark.clone();
     corrupt[stark.len() / 2] ^= 1;
     assert!(proof::verify_call(key, txn, &[], 9, 34, &corrupt).is_err());
-}
-#[test]
-fn transfer_proof_covers_full_width_with_borrow_and_carry() {
-    let transfer = Transfer {
-        debit_before: 1 << 90,
-        amount: (1 << 70) + 1,
-        debit_after: (1 << 90) - (1 << 70) - 1,
-        credit_before: (1 << 100) - 1,
-        credit_after: (1 << 100) + (1 << 70),
-    };
-    let txn = Id([3; 32]);
-    let bytes = proof::prove_transfer(txn, transfer).unwrap();
-    proof::verify_transfer(txn, transfer, &bytes).unwrap();
-    let mut altered = transfer;
-    altered.credit_after += 1;
-    assert!(proof::verify_transfer(txn, altered, &bytes).is_err());
-    assert!(proof::prove_transfer(txn, altered).is_err());
 }
 
 #[test]
@@ -65,23 +44,4 @@ fn reusable_template_binds_caller_and_every_state_cell() {
     forged[1] = 8;
     assert!(proof::verify_call_in(prepared.key(), call, forged, &bytes).is_err());
     assert!(prepared.prove(call, &[0]).is_err());
-}
-
-#[test]
-fn batch_binds_each_row_and_handles_padding() {
-    let mut batch: Vec<_> = [3, 5, 7]
-        .into_iter()
-        .map(|amount| Transfer {
-            debit_before: 10,
-            amount,
-            debit_after: 10 - amount,
-            credit_before: 5,
-            credit_after: 5 + amount,
-        })
-        .collect();
-    let context = Id([8; 32]);
-    let proof = proof::prove_batch(context, &batch).unwrap();
-    proof::verify_batch(context, &batch, &proof).unwrap();
-    batch.rotate_left(1);
-    assert!(proof::verify_batch(context, &batch, &proof).is_err());
 }

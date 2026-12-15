@@ -1,5 +1,7 @@
 # Shera on an ARM64 phone
 
+These measurements predate protocol 4. Rows labeled wallet settlement used the protocol 3 native pool, which protocol 4 removes. Contract pools replace it. The public template rows measured a field template that updated four shared cells without moving tokens.
+
 ## December 13, 2026 · compact storage and execution
 
 The ARM64 phone finalized **25,000 individually signed token swaps per run** in 62.39 seconds and 81.80 seconds using build [`1aa3473`](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/actions/runs/49114616612). The wallet, benchmark harness and one fixed validator shared the device. Four traders used a single pool. The script checked every fill, the closing reserves, all five wallets including the provider and both token supplies. Each 500-swap batch filled 30 million gas. The minimum slot was 250 ms. Both builds enforced the same gas cap and signature and proof rules.
@@ -72,16 +74,13 @@ After restarting the replica, `shera-light` followed all 66 certificates from a 
 
 ## Reproduce
 
-Use sibling release binaries `shera` and `shera-light` in `target/release`, or change the binary path to the extracted ARM64 artifact. Run one workload at a time from the repository root. Each destination must be new. The generated directories include disposable signing keys and should stay private.
+These commands reproduce the public template rows at commit `fb79c18`. The settled rows and the archive replay need that commit's native pool and `scripts/dex_replay.py`, both removed in protocol 4. Use sibling release binaries `shera` and `shera-light` in `target/release`, or change the binary path to the extracted ARM64 artifact. Run one workload at a time from the repository root. Each destination must be new. The generated directories include disposable signing keys and should stay private.
 
 ```bash
 python3 scripts/dex_long_bench.py target/release/shera --public --blocks 50 --transactions-per-block 4 --pools 4 --state-dir target/public-four
 python3 scripts/dex_long_bench.py target/release/shera --public --blocks 50 --transactions-per-block 267 --state-dir target/public-full
-python3 scripts/dex_long_bench.py target/release/shera --settled --blocks 50 --transactions-per-block 500 --state-dir target/archive
-python3 scripts/dex_replay.py target/release/shera target/archive target/replica --retain-blocks 4
-python3 scripts/dex_long_bench.py target/release/shera --settled --blocks 50 --transactions-per-block 500 --retain-blocks 4 --state-dir target/recent
 ```
 
-To exercise the proof path, omit `--public` and `--settled` and set `--transactions-per-block 4`. The recorded baseline used the experimental protocol 2 build `c8c9ce2`. The current proposer also reuses the verified transition for unchanged proposals, so a new proof run can have different timings.
+To exercise the proof path, omit `--public` and set `--transactions-per-block 4`. The recorded baseline used the experimental protocol 2 build `c8c9ce2`.
 
-For serial proof-based liquidity operations, use `scripts/dex_bench.py`. To test byte-limited inclusion of independently proved calls, use `scripts/dex_batch_bench.py` with `--batch-sizes 14,31,32`. Those probes exercise different paths from direct public execution and native token settlement.
+For serial proof-based liquidity operations, use `scripts/dex_bench.py`. To test byte-limited inclusion of independently proved calls, use `scripts/dex_batch_bench.py` with `--batch-sizes 14,31,32`.

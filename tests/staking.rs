@@ -62,7 +62,7 @@ fn queue(ledger: &mut Ledger, owner: &SigningKey, action: Action) -> Id {
         action,
     };
     let tx = ledger
-        .prepare_transaction(intent, &[owner], &[], &[], true)
+        .prove_transaction(intent, &[owner], &[], &[])
         .unwrap();
     ledger.enqueue(&tx).unwrap()
 }

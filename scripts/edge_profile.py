@@ -114,7 +114,7 @@ def profile(node, light, work, staked):
         receipt = wait(f"receipt/{tx}")
         produce = sample(before, snapshot(server.pid), start)
         block = read(f"block/{receipt['height']}")
-        assert block["header"]["tx_count"] == 1 and block["transfer_proof"], block["header"]
+        assert block["header"]["tx_count"] == 1, block["header"]
 
         observed, replay = timed(node, "-d", observer, "node", "sync", "--peer", peer)
         certified, sync = timed(light, "--checkpoint", checkpoint, "sync", "--peer", peer)

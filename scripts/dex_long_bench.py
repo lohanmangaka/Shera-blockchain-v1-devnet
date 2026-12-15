@@ -25,8 +25,7 @@ def main():
     parser.add_argument("--blocks", type=int, default=50)
     parser.add_argument("--transactions-per-block", type=int, default=8)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--public", action="store_true", help="Use protocol 3 direct execution")
-    mode.add_argument("--settled", action="store_true", help="Trade wallet tokens on a protocol 3 pool")
+    mode.add_argument("--public", action="store_true", help="Let the validator execute the calls")
     parser.add_argument("--pools", type=int, help="Rotate through this many independent pools")
     parser.add_argument("--traders", type=int, help="Rotate through this many funded wallets")
     parser.add_argument("--retain-blocks", type=int, help="Number of recent block bodies and receipts to keep")
@@ -34,7 +33,7 @@ def main():
     parser.add_argument("--state-dir", type=Path, required=True)
     args = parser.parse_args()
     count = args.transactions_per_block
-    ordered = args.public or args.settled
+    ordered = args.public
     if args.blocks < 1 or not 1 <= count <= 1024 or args.block_ms < 50:
         parser.error("need positive blocks, 1..1024 calls and block time >= 50 ms")
     if args.pools is None:
@@ -43,8 +42,6 @@ def main():
         args.traders = min(count, 4) if ordered else count
     if not (1 <= args.pools <= count and 1 <= args.traders <= count):
         parser.error("pool and trader counts must be in 1..transactions-per-block")
-    if args.settled and args.pools != 1:
-        parser.error("the settled benchmark uses one shared pool")
     if not ordered and (args.pools != count or args.traders != count):
         parser.error("the single-call prover needs distinct traders and pools in a block")
 
@@ -100,32 +97,17 @@ def main():
     try:
         await_value("head")
         submit_one("faucet", "--amount", 1000)
-        symbols = ["DEXA", "DEXB"]
-        funding = count * args.blocks * 360
-        supply = funding * args.traders + 100000
-        if args.settled:
-            for symbol in symbols:
-                submit_one("token", "create", "--name", symbol, "--symbol", symbol,
-                           "--supply", supply, "--decimals", 0)
-            pool = submit_one("pool", "open", symbols[0], 30000, symbols[1], 40000)["output"]
-        else:
-            pool = submit_one("deploy", "--code", POOL_SOURCE, "--name", "dex-pool",
-                              "--scope", "shared")["output"]
+        pool = submit_one("deploy", "--code", POOL_SOURCE, "--name", "dex-pool",
+                          "--scope", "shared")["output"]
         traders = []
-        balances = [[funding, funding] for _ in range(args.traders)]
         reserves = []
         for index in range(args.traders):
             name = f"trader-{index:03d}"
             trader = json.loads(cli(*client, "wallet", "create", "--name", name).stdout)["address"]
             submit_one("faucet", "--address", trader, "--amount", 1000 if ordered else 100)
-            if args.settled:
-                for symbol in symbols:
-                    submit_one("send", "--to", trader, "--amount", funding, "--token", symbol)
             traders.append(name)
         for index in range(args.pools):
-            slot = index * 4
-            if not args.settled:
-                submit_one("call", pool, "--slot", slot, "--public", "1,0,0,0,0")
+            submit_one("call", pool, "--slot", index * 4, "--public", "1,0,0,0,0")
             reserves.append([30000, 40000])
 
         db = network / "node-0/shera.db"
@@ -141,7 +123,6 @@ def main():
             previous_height = parent["height"]
             prepared_start = time.monotonic()
             calls = []
-            outputs = []
             next_reserves = reserves.copy()
             for index in range(count):
                 pool_index = index % args.pools
@@ -151,22 +132,13 @@ def main():
                 reserve_in, reserve_out = (reserve_b, reserve_a) if reverse else (reserve_a, reserve_b)
                 quote = 997 * amount * reserve_out // (1000 * reserve_in + 997 * amount)
                 signer = index % args.traders
-                if args.settled:
-                    incoming, outgoing = (1, 0) if reverse else (0, 1)
-                    calls.append({"signer": signer, "min_out": str(quote),
-                                  "input": {"symbol": symbols[incoming], "amount": str(amount)}})
-                    balances[signer][incoming] -= amount
-                    balances[signer][outgoing] += quote
-                    outputs.append({"symbol": symbols[outgoing], "amount": str(quote)})
-                else:
-                    calls.append({"signer": signer, "slot": pool_index * 4,
-                                  "public": [0, 0, int(reverse), amount, quote]})
+                calls.append({"signer": signer, "slot": pool_index * 4,
+                              "public": [0, 0, int(reverse), amount, quote]})
                 next_reserves[pool_index] = ([reserve_a + amount, reserve_b - quote] if not reverse
                                              else [reserve_a - quote, reserve_b + amount])
             if ordered:
                 inputs_file.write_text(json.dumps(calls))
-                command = ("pool", "batch") if args.settled else ("public-batch",)
-                ids = json.loads(cli(*client, *command, pool, inputs_file, *signer_args,
+                ids = json.loads(cli(*client, "public-batch", pool, inputs_file, *signer_args,
                                      "--out", output_file).stdout)
                 body = output_file.read_bytes()
                 output_file.unlink()
@@ -224,8 +196,6 @@ def main():
             if {r["hash"] for r in receipts} != set(ids) or any(
                     r["height"] != head["height"] or r["output"] != pool for r in receipts):
                 raise RuntimeError("incorrect batch receipts")
-            if args.settled and {r["hash"]: r["swap_output"] for r in receipts} != dict(zip(ids, outputs)):
-                raise RuntimeError("settlement receipt disagrees with the reference quote")
             reserves = next_reserves
             row = {
                 "block": block_index + 1, "height": head["height"], "transactions": count,
@@ -245,7 +215,7 @@ def main():
             total = count * len(outcomes)
             report = {
                 "system": os.uname().machine, "protocol": head["protocol"], "pool": pool,
-                "mode": "settled" if args.settled else "public_execution" if args.public else "stark",
+                "mode": "public_execution" if args.public else "stark",
                 "pools": args.pools, "traders": args.traders,
                 "block_ms": args.block_ms, "reserves_verified": False,
                 "blocks_requested": args.blocks, "transactions_per_block": args.transactions_per_block,
@@ -267,27 +237,12 @@ def main():
                                   "block_ms": row["submit_to_finality_ms"],
                                   "prepare_ms": row["prepare_and_sign_ms"],
                                   "max_rss_mib": round(after["peak_rss_kib"] / 1024, 1)}), flush=True)
-        if args.settled:
-            state = json.loads(cli(*client, "pool", "info", pool).stdout)
-            actual = [int(state[k]["amount"]) for k in ("a", "b")]
-            expected = reserves[0]
-            totals = actual.copy()
-            for name, reference in zip(traders + ["default"], balances + [[70000, 60000]]):
-                wallet = json.loads(cli(*client, "wallet", "balance", "--wallet", name).stdout)
-                holdings = [int(wallet[s]) for s in symbols]
-                if holdings != reference:
-                    raise RuntimeError(f"token balance mismatch at {name}")
-                totals = [x + y for x, y in zip(totals, holdings)]
-            if totals != [supply, supply]:
-                raise RuntimeError("token conservation check failed")
-            report["wallets_and_supply_verified"] = True
-        else:
-            actual = []
-            for slot in range(0, 4 * args.pools, 4):
-                actual.extend(json.loads(cli(*client, "template", "state", pool, "--slot", slot + offset).stdout)
-                              for offset in range(4))
-            expected = [value for reserve_a, reserve_b in reserves
-                        for value in (reserve_a, reserve_b, 65536 - reserve_a, 65536 - reserve_b)]
+        actual = []
+        for slot in range(0, 4 * args.pools, 4):
+            actual.extend(json.loads(cli(*client, "template", "state", pool, "--slot", slot + offset).stdout)
+                          for offset in range(4))
+        expected = [value for reserve_a, reserve_b in reserves
+                    for value in (reserve_a, reserve_b, 65536 - reserve_a, 65536 - reserve_b)]
         if actual != expected:
             raise RuntimeError("final DEX reserves do not match the reference calculations")
         reader = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)

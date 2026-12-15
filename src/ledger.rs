@@ -13,12 +13,11 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    amm::{Asset, Pool, pool_key},
     auth::{PublicKey, SigningKey},
     chain::*,
     circuit::{self, Environment, Program, STATE_CELLS},
     merkle::{self, Changes, Path as MerklePath, Trie},
-    proof::{self, Call, PreparedCircuit, Transfer},
+    proof::{self, Call, PreparedCircuit},
     staking::{self, Bond, Exit, StakeRules},
     storage,
     types::{Amount, GWEI, Id, NATIVE, UNIT, address, hash, public},
@@ -61,15 +60,6 @@ pub struct PublicCall {
     #[serde(default)]
     pub slot: u64,
     pub public: Vec<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SwapOrder {
-    #[serde(default)]
-    pub signer: usize,
-    pub input: Asset,
-    pub min_out: Amount,
 }
 
 const BOOTSTRAP: &[(&str, &str)] = &[
@@ -157,9 +147,6 @@ fn account(tree: &Trie<'_>, root: Id, a: Id) -> Result<Account> {
 }
 fn token(tree: &Trie<'_>, root: Id, symbol: &str) -> Result<Token> {
     get_value(tree, root, token_key(symbol))?.with_context(|| format!("unknown token {symbol}"))
-}
-fn pool(tree: &Trie<'_>, root: Id, id: Id) -> Result<Pool> {
-    get_value(tree, root, pool_key(id))?.context("unknown pool")
 }
 fn write_token(tree: &Trie<'_>, root: &mut Id, t: &Token) -> Result<()> {
     set_value(tree, root, token_key(&t.symbol), t)?;
@@ -491,7 +478,6 @@ impl Ledger {
                 state_root: roots.state,
                 registry_root: roots.registry,
                 tx_root: tx_root(&[])?,
-                transfer_proof_hash: Id::default(),
                 tx_count: 0,
                 gas_used: 0,
                 base_fee: Amount(GWEI),
@@ -501,7 +487,6 @@ impl Ledger {
                 &Block {
                     header,
                     transactions: Vec::new(),
-                    transfer_proof: None,
                     proposal: None,
                     certificate: Vec::new(),
                     final_round: None,
@@ -670,9 +655,6 @@ impl Ledger {
     pub fn token(&self, symbol: &str) -> Result<Token> {
         token(&Trie::new(&self.db), self.head()?.state_root, symbol)
     }
-    pub fn pool(&self, id: Id) -> Result<Pool> {
-        pool(&Trie::new(&self.db), self.head()?.state_root, id)
-    }
     pub fn tokens(&self) -> Result<Vec<Token>> {
         merkle::list(&self.db, "token")
     }
@@ -739,21 +721,10 @@ impl Ledger {
     /// Prepare a complete, signed envelope using a consistent snapshot of the current tip.
     pub fn prove_transaction(
         &self,
-        intent: Intent,
-        keys: &[&SigningKey],
-        witness: &[u64],
-        policy_witness: &[u64],
-    ) -> Result<SignedTx> {
-        self.prepare_transaction(intent, keys, witness, policy_witness, false)
-    }
-    /// Authorize a transfer for batched proving by the proposer, or prove it locally.
-    pub fn prepare_transaction(
-        &self,
         mut intent: Intent,
         keys: &[&SigningKey],
         witness: &[u64],
         policy_witness: &[u64],
-        defer_transfer: bool,
     ) -> Result<SignedTx> {
         let db = self.db.unchecked_transaction()?;
         let tree = Trie::new(&db);
@@ -762,7 +733,6 @@ impl Ledger {
             intent.anchor == head.anchor()?,
             "transaction requires the current tip"
         );
-        intent.action.check_protocol(head.protocol)?;
         intent.action.validate_shape()?;
         // The output is part of the signed intent, so evaluate it before deriving the transcript.
         let caller = intent.sender;
@@ -796,15 +766,6 @@ impl Ledger {
             None
         };
         let action_proof = match &intent.action {
-            Action::Send { .. } | Action::Faucet { .. } if defer_transfer => {
-                ActionProof::DeferredTransfer
-            }
-            Action::Send { to, symbol, amount } => {
-                ActionProof::Transfer(prove_send(&tree, &head, &intent, *to, symbol, amount.0)?)
-            }
-            Action::Faucet { to, amount } => {
-                ActionProof::Transfer(prove_send(&tree, &head, &intent, *to, NATIVE, amount.0)?)
-            }
             Action::Call {
                 public, outputs, ..
             } => {
@@ -903,27 +864,6 @@ impl Ledger {
         )
     }
 
-    pub fn prepare_swaps(
-        &self,
-        pool: Id,
-        keys: &[SigningKey],
-        orders: Vec<SwapOrder>,
-    ) -> Result<Vec<SignedTx>> {
-        self.prepare_ordered(
-            keys,
-            orders.into_iter().map(|order| {
-                (
-                    order.signer,
-                    Action::Swap {
-                        pool,
-                        input: order.input,
-                        min_out: order.min_out,
-                    },
-                )
-            }),
-        )
-    }
-
     fn prepare_ordered(
         &self,
         keys: &[SigningKey],
@@ -970,7 +910,6 @@ impl Ledger {
                     *outputs = result[..usize::from(t.cells)].to_vec();
                     (action.gas(Some(t), false)?, ActionProof::PublicExecution)
                 }
-                Action::Swap { .. } => (action.gas(None, false)?, ActionProof::None),
                 _ => bail!("invalid batch action"),
             };
             gas += gas_limit;
@@ -990,8 +929,8 @@ impl Ledger {
                 approvals: Vec::new(),
                 policy_proof: None,
             };
-            // The wallet's private scratch state is discarded. Only calls
-            // and swaps can enter here. Neither can replace the signer policy.
+            // The wallet's private scratch state is discarded. Only public
+            // calls can enter here, and they cannot replace the signer policy.
             if let Some(policy) = &sender_account.policy {
                 ensure!(
                     policy.threshold == 1 && policy.keys.binary_search(&public(key)).is_ok(),
@@ -999,8 +938,7 @@ impl Ledger {
                 );
             }
             tx.intent.action.validate_shape()?;
-            tx.intent.action.check_protocol(head.protocol)?;
-            ex.execute(&mut roots, &tx, sender_account, false)?;
+            ex.execute(&mut roots, &tx, sender_account)?;
             signing.push((key, ex.parent_key(public(key))?.is_none()));
             batch.push(tx);
         }
@@ -1008,7 +946,7 @@ impl Ledger {
         drop(ex);
         drop(tree);
         drop(db);
-        sign_ordered_batch(&mut batch, &signing, body_budget(head.protocol))?;
+        sign_ordered_batch(&mut batch, &signing, body_budget())?;
         Ok(batch)
     }
 
@@ -1073,7 +1011,7 @@ impl Ledger {
             }
             None => (transactions, 0, next_time(&self.genesis, &parent)?),
         };
-        let (mut block, mut transition) = assemble(
+        let (mut block, transition) = assemble(
             &db,
             &self.genesis,
             &parent,
@@ -1086,18 +1024,6 @@ impl Ledger {
                 skip_invalid: slot.is_some(),
             },
         )?;
-        // Deferred sends change the envelope during assembly. Check the
-        // completed proof and all resulting debits before authorizing a vote.
-        if block.transfer_proof.is_some() {
-            transition = validate_transition(
-                &db,
-                &self.genesis,
-                &parent,
-                &current,
-                &block,
-                transition.header,
-            )?;
-        }
         if slot.is_some() {
             let prevote = Approval::new(key, block.header.vote_message(round, Phase::Prevote)?);
             current.verify_votes(&block.header, round, Phase::Prevote, &[prevote])?;
@@ -1171,11 +1097,7 @@ impl Ledger {
                     skip_invalid: true,
                 },
             )?;
-            // Deferred transfers rewrite the envelope during assembly. Always
-            // replay those blocks and verify the finished batch proof.
-            if block.transfer_proof.is_none() {
-                executed = Some(transition);
-            }
+            executed = Some(transition);
             (block, None)
         };
         let approval = Approval::new(
@@ -1355,12 +1277,7 @@ impl Ledger {
             for tx in txs {
                 let checked = (|| -> Result<_> {
                     ensure!(tx.intent.anchor == anchor, "stale transaction anchor");
-                    tx.intent.action.check_protocol(head.protocol)?;
                     if matches!(tx.action_proof, ActionProof::PublicExecution) {
-                        ensure!(
-                            head.protocol == VERSION,
-                            "public execution needs protocol 3"
-                        );
                         let Action::Call { template: id, .. } = &tx.intent.action else {
                             bail!("public execution requires a template call");
                         };
@@ -1369,10 +1286,6 @@ impl Ledger {
                             "private inputs require a proof"
                         );
                     }
-                    ensure!(
-                        !matches!(tx.action_proof, ActionProof::BatchTransfer { .. }),
-                        "envelope carries a block-only transfer witness"
-                    );
                     let bytes = serde_json::to_vec(tx)?;
                     ensure!(bytes.len() <= MAX_TX_BYTES, "transaction above byte limit");
                     let id = tx.intent.id()?;
@@ -1637,38 +1550,6 @@ fn retain_history(
     }
     Ok(())
 }
-fn prove_send(
-    tree: &Trie<'_>,
-    head: &Header,
-    intent: &Intent,
-    to: Id,
-    symbol: &str,
-    n: u128,
-) -> Result<SendProof> {
-    ensure!(intent.sender != to, "cannot transfer to the sender");
-    token(tree, head.state_root, symbol)?;
-    let from = balance(tree, head.state_root, intent.sender, symbol)?;
-    let dest = balance(tree, head.state_root, to, symbol)?;
-    let debit_after = from
-        .checked_sub(n)
-        .context("insufficient transfer balance")?;
-    let credit_after = dest.checked_add(n).context("recipient balance overflow")?;
-    let stark = proof::prove_transfer(
-        intent.action_context()?,
-        Transfer {
-            debit_before: from,
-            amount: n,
-            debit_after,
-            credit_before: dest,
-            credit_after,
-        },
-    )?;
-    Ok(SendProof {
-        debit_after: Amount(debit_after),
-        credit_after: Amount(credit_after),
-        stark: ProofBytes(stark),
-    })
-}
 fn next_time(g: &Genesis, parent: &Header) -> Result<u64> {
     parent
         .time
@@ -1730,10 +1611,6 @@ impl Execution<'_> {
         Ok(entry)
     }
     fn public_program<'a>(&self, entry: &'a CachedTemplate) -> Result<&'a Program> {
-        ensure!(
-            self.genesis.protocol == VERSION,
-            "public execution needs protocol 3"
-        );
         let t = &entry.template;
         ensure!(t.private == 0, "private inputs require a proof");
         if let Some(program) = entry.program.get() {
@@ -1814,34 +1691,22 @@ impl Execution<'_> {
             local
         })
     }
-    fn apply(
-        &self,
-        roots: &mut Roots,
-        tx: &SignedTx,
-        proposing: bool,
-    ) -> Result<(Receipt, Option<Transfer>)> {
+    fn apply(&self, roots: &mut Roots, tx: &SignedTx) -> Result<Receipt> {
         let i = &tx.intent;
         ensure!(
             i.anchor == self.anchor,
             "transaction is bound to another parent"
         );
-        i.action.check_protocol(self.genesis.protocol)?;
         i.action.validate_shape()?;
         let account = account(self.tree, roots.state, i.sender)?;
         ensure!(account.nonce == i.nonce, "invalid wallet nonce");
         tx.verify_approvals(&account, |id| self.parent_key(id))?;
-        self.execute(roots, tx, account, proposing)
+        self.execute(roots, tx, account)
     }
 
     // Consensus always enters through apply. Wallet previews use only their
     // own read snapshot and sign the complete ordered result before returning.
-    fn execute(
-        &self,
-        roots: &mut Roots,
-        tx: &SignedTx,
-        mut a: Account,
-        proposing: bool,
-    ) -> Result<(Receipt, Option<Transfer>)> {
+    fn execute(&self, roots: &mut Roots, tx: &SignedTx, mut a: Account) -> Result<Receipt> {
         let Self {
             tree,
             genesis,
@@ -1887,8 +1752,6 @@ impl Execution<'_> {
         )?;
         let (registration, native_value) = match &i.action {
             Action::Send { symbol, amount, .. } if symbol == NATIVE => (0, amount.0),
-            Action::OpenPool { a, b } => (0, a.native().max(b.native())),
-            Action::Swap { input, .. } => (0, input.native()),
             Action::Faucet { amount, .. } | Action::Bond { amount, .. } => (0, amount.0),
             Action::Deploy { .. } | Action::CreateToken { .. } => (REGISTER_FEE, 0),
             _ => (0, 0),
@@ -1912,107 +1775,17 @@ impl Execution<'_> {
         let tip = i.tip.0.min(i.fee_cap.0 - base_fee) * u128::from(gas);
         let base = base_fee * u128::from(gas);
         let mut registration_burn = registration;
-        let mut batched = None;
-        let mut swap_output = None;
         let output = match (&i.action, &tx.action_proof) {
-            (Action::OpenPool { a, b }, ActionProof::None) => {
-                let id = i.id()?;
-                for asset in [a, b] {
-                    token(tree, roots.state, &asset.symbol)?;
-                    sub_balance(
-                        tree,
-                        &mut roots.state,
-                        i.sender,
-                        &asset.symbol,
-                        asset.amount.0,
-                    )?;
-                }
-                let pool = Pool {
-                    owner: i.sender,
-                    a: a.clone(),
-                    b: b.clone(),
-                };
-                set_value(tree, &mut roots.state, pool_key(id), &pool)?;
-                Some(id)
-            }
-            (
-                Action::Swap {
-                    pool: id,
-                    input,
-                    min_out,
-                },
-                ActionProof::None,
-            ) => {
-                let mut p = pool(tree, roots.state, *id)?;
-                let received = p.swap(input, *min_out)?;
-                sub_balance(
-                    tree,
-                    &mut roots.state,
-                    i.sender,
-                    &input.symbol,
-                    input.amount.0,
-                )?;
-                add_balance(
-                    tree,
-                    &mut roots.state,
-                    i.sender,
-                    &received.symbol,
-                    received.amount.0,
-                )?;
-                set_value(tree, &mut roots.state, pool_key(*id), &p)?;
-                swap_output = Some(received);
-                Some(*id)
-            }
-            (Action::ClosePool { pool: id }, ActionProof::None) => {
-                let mut p = pool(tree, roots.state, *id)?;
-                ensure!(
-                    p.owner == i.sender,
-                    "only the liquidity provider can close a pool"
-                );
-                for asset in [&mut p.a, &mut p.b] {
-                    ensure!(asset.amount.0 > 0, "pool already closed");
-                    add_balance(
-                        tree,
-                        &mut roots.state,
-                        i.sender,
-                        &asset.symbol,
-                        asset.amount.0,
-                    )?;
-                    asset.amount = Amount(0);
-                }
-                set_value(tree, &mut roots.state, pool_key(*id), &p)?;
-                Some(*id)
-            }
-            (Action::Send { to, symbol, amount }, p) => {
-                batched = self.apply_send(
-                    roots,
-                    i,
-                    SendTerms {
-                        to: *to,
-                        symbol,
-                        amount: amount.0,
-                    },
-                    p,
-                    proposing,
-                )?;
+            (Action::Send { to, symbol, amount }, ActionProof::None) => {
+                self.apply_send(roots, i.sender, *to, symbol, amount.0)?;
                 None
             }
-            (Action::Faucet { to, amount }, p) => {
+            (Action::Faucet { to, amount }, ActionProof::None) => {
                 ensure!(
                     genesis.faucet == Some(i.sender) && amount.0 <= genesis.faucet_limit.0,
                     "invalid faucet request"
                 );
-                batched = self.apply_send(
-                    roots,
-                    i,
-                    SendTerms {
-                        to: *to,
-                        symbol: NATIVE,
-                        amount: amount.0,
-                    },
-                    p,
-                    proposing,
-                )?;
+                self.apply_send(roots, i.sender, *to, NATIVE, amount.0)?;
                 None
             }
             (
@@ -2284,62 +2057,24 @@ impl Execution<'_> {
             fee: Amount(base + tip + registration),
             burned: Amount(burned),
             output,
-            swap_output,
         };
-        Ok((receipt, batched))
+        Ok(receipt)
     }
     fn apply_send(
         &self,
         roots: &mut Roots,
-        i: &Intent,
-        terms: SendTerms<'_>,
-        proof: &ActionProof,
-        proposing: bool,
-    ) -> Result<Option<Transfer>> {
-        let SendTerms { to, symbol, amount } = terms;
-        ensure!(to != i.sender, "cannot transfer to the sender");
-        let tree = self.tree;
-        token(tree, roots.state, symbol)?;
-        let debit_before = balance(tree, roots.state, i.sender, symbol)?;
-        let credit_before = balance(tree, roots.state, to, symbol)?;
-        let (debit_after, credit_after) = match proof {
-            ActionProof::Transfer(p) => (p.debit_after.0, p.credit_after.0),
-            ActionProof::DeferredTransfer if proposing => (
-                debit_before
-                    .checked_sub(amount)
-                    .context("insufficient transfer balance")?,
-                credit_before
-                    .checked_add(amount)
-                    .context("recipient balance overflow")?,
-            ),
-            ActionProof::BatchTransfer {
-                debit_after,
-                credit_after,
-            } if !proposing => (debit_after.0, credit_after.0),
-            _ => bail!("wrong transfer witness for this stage"),
-        };
-        let t = Transfer {
-            debit_before,
-            amount,
-            debit_after,
-            credit_before,
-            credit_after,
-        };
-        let batch = if let ActionProof::Transfer(p) = proof {
-            proof::verify_transfer(i.action_context()?, t, &p.stark.0)?;
-            None
-        } else {
-            Some(t)
-        };
-        set_balance(tree, &mut roots.state, i.sender, symbol, debit_after)?;
-        set_balance(tree, &mut roots.state, to, symbol, credit_after)?;
-        Ok(batch)
+        from: Id,
+        to: Id,
+        symbol: &str,
+        amount: u128,
+    ) -> Result<()> {
+        ensure!(to != from, "cannot transfer to the sender");
+        token(self.tree, roots.state, symbol)?;
+        sub_balance(self.tree, &mut roots.state, from, symbol, amount)
+            .context("insufficient transfer balance")?;
+        add_balance(self.tree, &mut roots.state, to, symbol, amount)
+            .context("recipient balance overflow")
     }
-}
-struct SendTerms<'a> {
-    to: Id,
-    symbol: &'a str,
-    amount: u128,
 }
 
 fn record_burns(tree: &Trie<'_>, roots: &mut Roots, receipts: &[Receipt]) -> Result<()> {
@@ -2373,28 +2108,11 @@ fn validate_transition(
     ex.verify_batch_signatures(&block.transactions)?;
     let mut gas = 0;
     let mut receipts = Vec::new();
-    let mut transfers = Vec::new();
     for tx in &block.transactions {
-        let (r, batch) = ex.apply(&mut roots, tx, false)?;
+        let r = ex.apply(&mut roots, tx)?;
         gas += r.gas_used;
         ensure!(gas <= BLOCK_GAS_LIMIT, "block gas exhaustion");
-        if let Some(t) = batch {
-            transfers.push(t);
-        }
         receipts.push(r);
-    }
-    if transfers.is_empty() {
-        ensure!(block.transfer_proof.is_none(), "unexpected batch proof");
-    } else {
-        let batch = block
-            .transfer_proof
-            .as_ref()
-            .context("missing batch transfer proof")?;
-        proof::verify_batch(
-            transfer_batch_context(block.header.parent, block.header.tx_root),
-            &transfers,
-            &batch.0,
-        )?;
     }
     record_burns(&tree, &mut roots, &receipts)?;
     let next = settle_epoch(
@@ -2429,8 +2147,8 @@ struct AssemblyOptions {
     round: u32,
     skip_invalid: bool,
 }
-fn body_budget(protocol: u16) -> usize {
-    block_byte_limit(protocol) - 2 * proof::MAX_PROOF - MAX_CERT_BYTES - 32768
+fn body_budget() -> usize {
+    MAX_BLOCK_BYTES - MAX_CERT_BYTES - 32768
 }
 
 fn assemble(
@@ -2457,43 +2175,31 @@ fn assemble(
     let ex = Execution::new(&tree, g, parent, public(key), now)?;
     let mut chosen = Vec::new();
     let mut receipts = Vec::new();
-    let mut transfers = Vec::new();
     let mut gas = 0;
     let mut bytes = 0;
-    for mut tx in candidates {
+    for tx in candidates {
         let size = encoded_len(&tx)?;
         if chosen.len() == MAX_BLOCK_TXS {
             break;
         }
-        if bytes + size > body_budget(g.protocol) {
+        if bytes + size > body_budget() {
             ensure!(skip_invalid, "block body exceeds byte budget");
             continue;
         }
         let mut post = roots;
         let checkpoint = tree.checkpoint();
-        let applied = ex.apply(&mut post, &tx, true).and_then(|(receipt, batch)| {
+        let applied = ex.apply(&mut post, &tx).and_then(|receipt| {
             ensure!(
                 gas + receipt.gas_used <= BLOCK_GAS_LIMIT,
                 "block gas exhaustion"
             );
-            ensure!(
-                batch.is_none() || transfers.len() < proof::MAX_BATCH_TRANSFERS,
-                "too many batch transfers"
-            );
-            Ok((receipt, batch))
+            Ok(receipt)
         });
         match applied {
-            Ok((receipt, batch)) => {
+            Ok(receipt) => {
                 roots = post;
                 gas += receipt.gas_used;
                 bytes += size + 160;
-                if let Some(t) = batch {
-                    tx.action_proof = ActionProof::BatchTransfer {
-                        debit_after: Amount(t.debit_after),
-                        credit_after: Amount(t.credit_after),
-                    };
-                    transfers.push(t);
-                }
                 chosen.push(tx);
                 receipts.push(receipt);
             }
@@ -2506,12 +2212,6 @@ fn assemble(
     record_burns(&tree, &mut roots, &receipts)?;
     let tx_root = tx_root(&chosen)?;
     let parent_id = parent.id()?;
-    let transfer_proof = if transfers.is_empty() {
-        None
-    } else {
-        let batch = proof::prove_batch(transfer_batch_context(parent_id, tx_root), &transfers)?;
-        Some(ProofBytes(batch))
-    };
     let height = parent.anchor()?.height;
     let next_committee = settle_epoch(
         &tree,
@@ -2541,7 +2241,6 @@ fn assemble(
         state_root: roots.state,
         registry_root: roots.registry,
         tx_root,
-        transfer_proof_hash: transfer_proof_hash(transfer_proof.as_ref()),
         tx_count: chosen.len() as u32,
         gas_used: gas,
         base_fee: Amount(parent.child_fee()?),
@@ -2551,7 +2250,6 @@ fn assemble(
     let block = Block {
         header,
         transactions: chosen,
-        transfer_proof,
         proposal,
         certificate: Vec::new(),
         final_round: None,

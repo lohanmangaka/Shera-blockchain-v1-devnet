@@ -1611,21 +1611,21 @@ fn detached(app: &App, command: ProofCommand) -> Result<()> {
         } => {
             let d: Detached = read_json(&file, PROOF_JSON)?;
             let program = compile(&code)?;
-            let key = proof::verification_key(&program)?;
             ensure!(
-                d.key == key
-                    && d.public.len() == program.public_inputs()
+                d.public.len() == program.public_inputs()
                     && d.old.len() == program.state_cells()
                     && d.output.len() == program.state_cells(),
                 "proof is for another circuit"
             );
+            let circuit = proof::PreparedCircuit::new(program)?;
+            ensure!(d.key == circuit.key(), "proof is for another circuit");
             let call = proof::Call {
                 context,
                 env: Default::default(),
                 public: &d.public,
                 old: proof::state_cells(&d.old)?,
             };
-            proof::verify_call_in(key, call, proof::state_cells(&d.output)?, &d.proof.0)?;
+            circuit.verify(call, proof::state_cells(&d.output)?, &d.proof.0)?;
             print_json(
                 &serde_json::json!({"verified":true,"public":d.public,"old":d.old,"output":d.output}),
             )
@@ -1713,7 +1713,7 @@ fn bench(samples: usize, batch_size: usize) -> Result<()> {
         let (out, proof) = prepared.prove(call, &[13])?;
         let proved = start.elapsed();
         let start = Instant::now();
-        proof::verify_call_in(prepared.key(), call, out, &proof)?;
+        prepared.verify(call, out, &proof)?;
         circuit_times.push((
             proved.as_secs_f64() * 1000.0,
             start.elapsed().as_secs_f64() * 1000.0,

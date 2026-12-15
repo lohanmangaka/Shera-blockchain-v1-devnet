@@ -1954,6 +1954,7 @@ struct Execution<'a> {
     // At most one registry entry per execution, bound to the parent registry.
     last_template: RefCell<Option<Rc<CachedTemplate>>>,
     contracts: RefCell<HashMap<Id, Rc<Contract>>>,
+    circuits: RefCell<HashMap<Id, Rc<PreparedCircuit>>>,
 }
 impl Execution<'_> {
     fn new<'a>(
@@ -1976,6 +1977,7 @@ impl Execution<'_> {
             key_cache: RefCell::default(),
             last_template: RefCell::default(),
             contracts: RefCell::default(),
+            circuits: RefCell::default(),
         })
     }
     fn load_template(&self, id: Id) -> Result<Rc<CachedTemplate>> {
@@ -2004,6 +2006,22 @@ impl Execution<'_> {
         );
         self.contracts.borrow_mut().insert(t.id, code.clone());
         Ok(code)
+    }
+    /// A private template's circuit, rebuilt from its registered source and
+    /// checked against its registered key.
+    fn circuit(&self, t: &Template) -> Result<Rc<PreparedCircuit>> {
+        if let Some(circuit) = self.circuits.borrow().get(&t.id) {
+            return Ok(circuit.clone());
+        }
+        ensure!(t.kind != Kind::Contract, "contracts have no circuit");
+        let program = resolve_program(self.tree, self.parent.registry_root, &t.source)?;
+        let circuit = Rc::new(PreparedCircuit::new(program)?);
+        ensure!(
+            Some(circuit.key()) == t.key,
+            "local compiler disagrees with the registered key"
+        );
+        self.circuits.borrow_mut().insert(t.id, circuit.clone());
+        Ok(circuit)
     }
     fn parent_key(&self, id: Id) -> Result<Option<PublicKey>> {
         if let Some(key) = self.key_cache.borrow().get(&id) {
@@ -2088,7 +2106,7 @@ impl Execution<'_> {
         ) {
             (Some(id), Some(stark)) => {
                 let t = template(self.tree, self.parent.registry_root, id)?;
-                let key = t.key.context("wallet policy template has no circuit")?;
+                let circuit = self.circuit(&t)?;
                 let inputs = i.action.policy_inputs(i.id()?);
                 let relevant = inputs
                     .get(..usize::from(t.public))
@@ -2103,7 +2121,7 @@ impl Execution<'_> {
                     public: relevant,
                     old: [0; STATE_CELLS],
                 };
-                proof::verify_call_in(key, call, proof::one_cell(1), &stark.0)
+                circuit.verify(call, proof::one_cell(1), &stark.0)
             }
             (None, None) => Ok(()),
             _ => bail!("wrong wallet policy proof"),
@@ -2344,7 +2362,7 @@ impl Execution<'_> {
                     t.kind != Kind::Contract,
                     "contracts take Invoke transactions"
                 );
-                let key = t.key.context("private template has no verification key")?;
+                let circuit = self.circuit(t)?;
                 ensure!(
                     public.len() == usize::from(t.public),
                     "incorrect template public inputs"
@@ -2364,7 +2382,7 @@ impl Execution<'_> {
                     public,
                     old,
                 };
-                proof::verify_call_in(key, call, proof::state_cells(outputs)?, &stark.0)?;
+                circuit.verify(call, proof::state_cells(outputs)?, &stark.0)?;
                 let owner = t.owner(i.sender);
                 for (value, cell) in outputs.iter().zip(slot_span(*s, t.cells)?) {
                     set_value(tree, &mut roots.state, slot_key(*id, owner, cell), value)?;

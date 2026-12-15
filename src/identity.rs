@@ -183,7 +183,7 @@ impl Credential {
             &(enrollment.birth, enrollment.commitment),
         )?;
         proof::verify_call(
-            proof::verification_key(&program(ENROLL)?)?,
+            &program(ENROLL)?,
             context,
             &public_values(enrollment.commitment, date),
             0,
@@ -231,7 +231,7 @@ impl Presentation {
         self.credential.verify(issuer, request.as_of)?;
         let context = digest("Shera v1 age presentation", &(&self.credential, request))?;
         proof::verify_call(
-            proof::verification_key(&program(AGE)?)?,
+            &program(AGE)?,
             context,
             &public_values(self.credential.statement.commitment, cutoff(request)?),
             0,

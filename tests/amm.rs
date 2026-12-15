@@ -31,7 +31,7 @@ impl Chain {
             sender,
             nonce: self.ledger.next_nonce(sender).unwrap(),
             expires: self.ledger.head().unwrap().height + 8,
-            gas_limit: 400_000,
+            gas_limit: 2_000_000,
             fee_cap: Amount(2 * GWEI),
             tip: Amount(0),
             action,

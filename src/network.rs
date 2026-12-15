@@ -242,7 +242,7 @@ impl ProposalCache {
     }
 }
 
-fn header_value(r: &Request, name: &str) -> Option<String> {
+fn header_value(r: &Request, name: &'static str) -> Option<String> {
     r.headers()
         .iter()
         .find(|h| h.field.equiv(name))

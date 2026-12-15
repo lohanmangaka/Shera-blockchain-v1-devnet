@@ -35,7 +35,14 @@ use crate::types::Id;
 
 pub const MAX_PROOF: usize = 512 * 1024;
 const LOG_BLOWUP: usize = 4;
+/// Queries of the standalone recursion experiment, which keeps its own configuration.
+#[cfg(feature = "recursion")]
 const QUERIES: usize = 43;
+/// Protocol proofs trade four queries for 16 bits of query grinding. That
+/// keeps about 172 bits of conjectured security (39 × 4 + 16), raises the
+/// proven bound from about 86 to 94 bits and shortens every proof.
+const PROTOCOL_QUERIES: usize = 39;
+const QUERY_GRINDING_BITS: usize = 16;
 const LOG_MIN_HEIGHT: usize = 7;
 const CONTEXT: usize = 8; // 32-byte digest encoded as eight injective field limbs
 
@@ -62,14 +69,16 @@ fn config(rng: &mut StdRng, domain: &[u8]) -> Config {
         0,
         StdRng::from_rng(rng),
     );
+    // Folding by eight and stopping at a four-coefficient polynomial
+    // removes FRI rounds, and with them Merkle paths from every query.
     let fri = FriParameters {
         log_blowup: LOG_BLOWUP,
-        log_final_poly_len: 0,
-        max_log_arity: 2,
-        num_queries: QUERIES,
+        log_final_poly_len: 2,
+        max_log_arity: 3,
+        num_queries: PROTOCOL_QUERIES,
         batch_proof_of_work_bits: 0,
         commit_proof_of_work_bits: 0,
-        query_proof_of_work_bits: 0,
+        query_proof_of_work_bits: QUERY_GRINDING_BITS,
         mmcs: ExtensionMmcs::new(merkle.clone()),
     };
     Config::new(

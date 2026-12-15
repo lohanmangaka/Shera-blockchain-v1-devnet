@@ -121,7 +121,7 @@ There are eight accumulators, `r0` through `r7`. Field values are below `1844674
 | `TEMPLATE_CALL id` | Inline an existing private template with shared registers, inputs and cells |
 | `HALT` | End the template source |
 
-Calls expand at compile time and are acyclic. An expanded program has at most 2,047 steps. Plonky3 supplies a hiding FRI commitment with BLAKE3, a cubic extension, a factor-16 domain expansion and 43 queries, without grinding. That is about 172 bits of conjectured security and about 86 bits provable. These are devnet parameters.
+Calls expand at compile time and are acyclic. An expanded program has at most 2,047 steps. Plonky3 supplies a hiding FRI commitment with BLAKE3, a cubic extension, a factor-16 domain expansion, folding by eight to a four-coefficient final polynomial, 39 queries and 16 bits of query grinding. That is about 172 bits of conjectured security and about 94 bits provable. These are devnet parameters.
 
 ### Contract VM
 

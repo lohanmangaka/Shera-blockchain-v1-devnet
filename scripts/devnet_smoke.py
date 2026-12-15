@@ -111,9 +111,16 @@ def smoke(binary, directory, light_binary=None):
         cli("--db-path", observer, "node", "sync", "--peer", peer)
         synced = json.loads(cli("--db-path", observer, "query", "block", 1))
         assert synced["header"] == expected
+        snapshot = directory / "snapshot.db"
+        snapped = json.loads(cli("--db-path", snapshot, "node", "snapshot",
+                                 "--genesis", net / "genesis.json", "--peer", peer))
+        assert snapped == expected, snapped
+        joined = json.loads(cli("--db-path", snapshot, "wallet", "balance", "--wallet", bob))
+        assert joined["SHERA"] == "4.25", joined
         print(f"Four validator databases and an observer agreed on {expected['state_root']}.")
         print(f"Round {block['final_round']} finalized two transfers with the initial proposer offline.")
         print("The light client verified both balances from certified roots.")
+        print("A snapshot node joined at the certified head with the same balances.")
     except Exception:
         for index in processes:
             try:

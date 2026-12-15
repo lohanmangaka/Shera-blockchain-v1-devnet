@@ -5,8 +5,8 @@ use std::{
     rc::Rc,
 };
 
-use anyhow::Result;
-use rusqlite::{Connection, params};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
 
 pub use crate::state_proof::Path;
 use crate::{
@@ -63,25 +63,30 @@ fn first_difference(a: Id, b: Id) -> u16 {
     256
 }
 fn get(db: &Connection, id: Id) -> Result<Node> {
+    get_optional(db, id)?.with_context(|| format!("missing trie node {id}"))
+}
+fn get_optional(db: &Connection, id: Id) -> Result<Option<Node>> {
     let mut stmt = db.prepare_cached(
         "SELECT representative, depth, left_id, right_id, value FROM trie WHERE id=?",
     )?;
-    Ok(stmt.query_row([id], |r| {
-        let first = r.get::<_, Id>(0)?;
-        Ok(if let Some(depth) = r.get::<_, Option<u8>>(1)? {
-            Node::Branch {
-                first,
-                depth,
-                left: r.get(2)?,
-                right: r.get(3)?,
-            }
-        } else {
-            Node::Leaf {
-                key: first,
-                value: r.get(4)?,
-            }
+    Ok(stmt
+        .query_row([id], |r| {
+            let first = r.get::<_, Id>(0)?;
+            Ok(if let Some(depth) = r.get::<_, Option<u8>>(1)? {
+                Node::Branch {
+                    first,
+                    depth,
+                    left: r.get(2)?,
+                    right: r.get(3)?,
+                }
+            } else {
+                Node::Leaf {
+                    key: first,
+                    value: r.get(4)?,
+                }
+            })
         })
-    })?)
+        .optional()?)
 }
 /// Block-local view. Only nodes reachable from the final roots need SQLite writes.
 pub(crate) struct Trie<'a> {
@@ -429,6 +434,100 @@ pub(crate) fn prove(db: &Connection, mut root: Id, key: Id) -> Result<Path> {
         terminal: None,
         siblings,
     })
+}
+
+/// A trie node as peers exchange it. Its identifier is recomputed from the content.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum NodeRecord {
+    Leaf { key: Id, value: Vec<u8> },
+    Branch { depth: u8, left: Id, right: Id },
+}
+impl NodeRecord {
+    pub fn id(&self) -> Id {
+        match self {
+            Self::Leaf { key, value } => leaf(*key, value),
+            Self::Branch { depth, left, right } => branch(*depth, *left, *right),
+        }
+    }
+}
+pub(crate) fn records(db: &Connection, ids: &[Id]) -> Result<Vec<Option<NodeRecord>>> {
+    ids.iter()
+        .map(|&id| {
+            Ok(get_optional(db, id)?.map(|node| match node {
+                Node::Leaf { key, value } => NodeRecord::Leaf { key, value },
+                Node::Branch {
+                    depth, left, right, ..
+                } => NodeRecord::Branch { depth, left, right },
+            }))
+        })
+        .collect()
+}
+/// Nodes requested per round trip during snapshot import.
+pub const IMPORT_BATCH: usize = 128;
+/// Download every node under the given roots from a peer, check each against
+/// its identifier and store them. Returns the number of nodes written.
+pub(crate) fn import(
+    db: &Connection,
+    roots: &[Id],
+    mut fetch: impl FnMut(&[Id]) -> Result<Vec<Option<NodeRecord>>>,
+) -> Result<usize> {
+    let mut nodes: HashMap<Id, NodeRecord> = HashMap::new();
+    let mut queued: HashSet<Id> = HashSet::new();
+    let mut wanted = Vec::new();
+    for &root in roots {
+        if root != EMPTY && queued.insert(root) {
+            wanted.push(root);
+        }
+    }
+    while !wanted.is_empty() {
+        let batch: Vec<Id> = wanted.split_off(wanted.len().saturating_sub(IMPORT_BATCH));
+        let records = fetch(&batch)?;
+        ensure!(
+            records.len() == batch.len(),
+            "peer returned a different number of trie nodes"
+        );
+        for (id, record) in batch.into_iter().zip(records) {
+            let record = record.with_context(|| format!("peer lacks trie node {id}"))?;
+            ensure!(
+                record.id() == id,
+                "peer returned a trie node with another digest"
+            );
+            if let NodeRecord::Branch { left, right, .. } = &record {
+                for child in [*left, *right] {
+                    ensure!(child != EMPTY, "trie branch has an empty child");
+                    if queued.insert(child) {
+                        wanted.push(child);
+                    }
+                }
+            }
+            nodes.insert(id, record);
+        }
+    }
+    // A branch stores the first key of its subtree, its leftmost leaf.
+    let leftmost = |mut id: Id| -> Result<Id> {
+        loop {
+            match nodes.get(&id).context("trie node missing after import")? {
+                NodeRecord::Leaf { key, .. } => return Ok(*key),
+                NodeRecord::Branch { left, .. } => id = *left,
+            }
+        }
+    };
+    let mut leaf_row =
+        db.prepare_cached("INSERT OR IGNORE INTO trie(id,representative,value) VALUES(?,?,?)")?;
+    let mut branch_row = db.prepare_cached(
+        "INSERT OR IGNORE INTO trie(id,representative,depth,left_id,right_id) VALUES(?,?,?,?,?)",
+    )?;
+    for (id, record) in &nodes {
+        match record {
+            NodeRecord::Leaf { key, value } => {
+                leaf_row.execute(params![id, key, value])?;
+            }
+            NodeRecord::Branch { depth, left, right } => {
+                branch_row.execute(params![id, leftmost(*left)?, depth, left, right])?;
+            }
+        }
+    }
+    Ok(nodes.len())
 }
 
 /// Every node reachable from the given roots. Shared subtrees are walked once.

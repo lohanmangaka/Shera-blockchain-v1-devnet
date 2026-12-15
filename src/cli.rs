@@ -457,6 +457,13 @@ enum NodeCommand {
         #[arg(long)]
         peer: String,
     },
+    /// Join at a peer's latest certified state without replaying history.
+    Snapshot {
+        #[arg(long)]
+        peer: String,
+        #[arg(long)]
+        genesis: PathBuf,
+    },
 }
 #[derive(Subcommand)]
 enum LightCommand {
@@ -1156,6 +1163,15 @@ pub fn run() -> Result<()> {
             }
             NodeCommand::Sync { peer } => {
                 let head = network::synchronize(&mut app.ledger()?, &network::agent(), &peer)?;
+                print_json(&head)
+            }
+            NodeCommand::Snapshot { peer, genesis } => {
+                ensure!(
+                    !app.db.try_exists()?,
+                    "snapshot sync creates a new database"
+                );
+                let genesis = read_json(&genesis, GENESIS_LIMIT)?;
+                let head = network::snapshot(&app.db, genesis, &network::agent(), &peer)?;
                 print_json(&head)
             }
         },

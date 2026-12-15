@@ -2,7 +2,7 @@
 //! exchange canonical postcard bodies, and every route also speaks JSON.
 pub use crate::light::LightClient;
 use crate::transport::{
-    CANONICAL, HANDOFFS_PER_PAGE, MAX_ROUND_BYTES, fetch, json_limit, read_body, read_canonical,
+    CANONICAL, MAX_HEADER_BYTES, MAX_ROUND_BYTES, fetch, json_limit, read_body, read_canonical,
     send_bytes, url,
 };
 pub use crate::transport::{agent, get, post, send};
@@ -23,11 +23,12 @@ use ureq::Agent;
 use crate::{
     auth::SigningKey,
     chain::{
-        Approval, Block, Genesis, Header, LockedBlock, MAX_BLOCK_BYTES, MAX_BLOCK_TXS,
-        MAX_CERT_BYTES, MAX_TX_BYTES, Phase, PrecommitRequest, PrevoteCertificate, RoundProposal,
-        SignedTx, ValidatorSet,
+        Approval, Block, CertifiedHeader, Genesis, Header, LockedBlock, MAX_BLOCK_BYTES,
+        MAX_BLOCK_TXS, MAX_CERT_BYTES, MAX_TX_BYTES, Phase, PrecommitRequest, PrevoteCertificate,
+        RoundProposal, SignedTx, Template, Token, ValidatorSet,
     },
     ledger::Ledger,
+    merkle::{IMPORT_BATCH, NodeRecord},
     types::{Id, encode, public},
 };
 
@@ -79,6 +80,32 @@ pub fn now() -> Result<u64> {
 pub fn synchronize(ledger: &mut Ledger, client: &Agent, peer: &str) -> Result<Header> {
     let target: Header = fetch(client, peer, "head", HEAD_BYTES)?;
     synchronize_to(ledger, client, peer, target)
+}
+/// Join a chain at a peer's latest certified header instead of replaying
+/// every block. A light client verifies the header from genesis through the
+/// committee handoffs. Every downloaded trie node is checked against the
+/// header's roots. The new node then follows later blocks as usual.
+pub fn snapshot(path: &Path, genesis: Genesis, client: &Agent, peer: &str) -> Result<Header> {
+    let mut light = LightClient::new(genesis.clone())?;
+    light.update(client, peer)?;
+    let target = light.header.clone();
+    ensure!(target.height > 0, "the peer has no blocks to start from");
+    let certified: CertifiedHeader = fetch(
+        client,
+        peer,
+        &format!("header/{}", target.height),
+        MAX_HEADER_BYTES,
+    )?;
+    ensure!(
+        certified.header == target,
+        "peer changed its certified head"
+    );
+    let mut ledger = Ledger::initialize(path, genesis)?;
+    ledger.import_state(&target, |ids| send(client, peer, "nodes", &ids))?;
+    let tokens: Vec<Token> = fetch(client, peer, "tokens", MAX_ROUND_BYTES)?;
+    let templates: Vec<Template> = fetch(client, peer, "templates", MAX_ROUND_BYTES)?;
+    ledger.adopt(&certified, &light.committee, &tokens, &templates)?;
+    Ok(target)
 }
 fn synchronize_to(
     ledger: &mut Ledger,
@@ -216,6 +243,13 @@ fn route(
         (&Method::Get, ["", "v1", "handoffs", after, count]) => {
             out.body(ledger.handoffs(after.parse()?, count.parse()?)?)
         }
+        (&Method::Post, ["", "v1", "nodes"]) => {
+            let ids: Vec<Id> = read_request(r, 40 * IMPORT_BATCH)?;
+            let records: Vec<Option<NodeRecord>> = ledger.trie_records(&ids)?;
+            out.body(records)
+        }
+        (&Method::Get, ["", "v1", "tokens"]) => out.body(ledger.tokens()?),
+        (&Method::Get, ["", "v1", "templates"]) => out.body(ledger.templates()?),
         (&Method::Post, ["", "v1", "receipts"]) => {
             let ids: Vec<Id> = read_request(r, 40 * MAX_BLOCK_TXS)?;
             out.body(ledger.receipts(&ids)?)

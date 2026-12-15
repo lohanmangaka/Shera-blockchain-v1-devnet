@@ -17,7 +17,7 @@ use crate::{
     chain::*,
     circuit::{self, Environment, Program, STATE_CELLS},
     contract::{self, Contract},
-    merkle::{self, Changes, Path as MerklePath, Trie},
+    merkle::{self, Changes, NodeRecord, Path as MerklePath, Trie},
     proof::{self, Call, PreparedCircuit},
     staking::{self, Bond, Exit, StakeRules},
     state_proof::{contract_account, contract_key, token_count_key, token_number_key},
@@ -236,17 +236,34 @@ fn save_template(tree: &Trie<'_>, root: &mut Id, t: &Template) -> Result<()> {
 pub fn bond_key(validator: Id) -> Id {
     hash("Shera v2 validator bond", &[&validator.0])
 }
+/// Holds the sorted keys of every bond with a positive amount. Elections
+/// read it from authenticated state, so a snapshot carries it.
+pub fn bond_index_key() -> Id {
+    hash("Shera v4 bond index", &[])
+}
 fn bond(tree: &Trie<'_>, root: Id, validator: Id) -> Result<Option<Bond>> {
     get_value(tree, root, bond_key(validator))
 }
+fn bond_index(tree: &Trie<'_>, root: Id) -> Result<Vec<Id>> {
+    Ok(get_value(tree, root, bond_index_key())?.unwrap_or_default())
+}
+fn bonds_in_state(tree: &Trie<'_>, root: Id) -> Result<Vec<Bond>> {
+    bond_index(tree, root)?
+        .into_iter()
+        .map(|id| bond(tree, root, id)?.context("bond index names a missing bond"))
+        .collect()
+}
 fn save_bond(tree: &Trie<'_>, root: &mut Id, key: Id, record: &Bond) -> Result<()> {
     set_value(tree, root, bond_key(key), record)?;
-    if record.amount.0 == 0 {
-        tree.remove("bond", key.to_string());
-    } else {
-        tree.record("bond", key.to_string(), record)?;
+    let mut index = bond_index(tree, *root)?;
+    match (record.amount.0 > 0, index.binary_search(&key)) {
+        (true, Err(at)) => index.insert(at, key),
+        (false, Ok(at)) => {
+            index.remove(at);
+        }
+        _ => return Ok(()),
     }
-    Ok(())
+    set_value(tree, root, bond_index_key(), &index)
 }
 fn settle_epoch(
     tree: &Trie<'_>,
@@ -260,7 +277,7 @@ fn settle_epoch(
         return Ok(None);
     };
     let target = height.checked_add(1).context("stake height exhausted")?;
-    let mut entries: Vec<Bond> = tree.list("bond")?;
+    let mut entries = bonds_in_state(tree, *state)?;
     for entry in &mut entries {
         if let Some(exit) = &mut entry.exit
             && exit.inactive_from == target
@@ -618,7 +635,7 @@ impl Ledger {
         bond(&Trie::new(&self.db), self.head()?.state_root, id)
     }
     pub fn bonds(&self) -> Result<Vec<Bond>> {
-        merkle::list(&self.db, "bond")
+        bonds_in_state(&Trie::new(&self.db), self.head()?.state_root)
     }
     pub fn block(&self, height: u64) -> Result<Option<Block>> {
         if height == 0 {
@@ -766,6 +783,89 @@ impl Ledger {
             caller,
             key,
         )
+    }
+    /// Trie nodes by identifier, for peers importing a snapshot.
+    pub fn trie_records(&self, ids: &[Id]) -> Result<Vec<Option<NodeRecord>>> {
+        ensure!(
+            ids.len() <= merkle::IMPORT_BATCH,
+            "too many trie nodes requested"
+        );
+        merkle::records(&self.db, ids)
+    }
+    /// Copy the state and registry tries under a certified header from a
+    /// peer into this fresh database. Call `adopt` with the header next.
+    pub fn import_state(
+        &mut self,
+        header: &Header,
+        fetch: impl FnMut(&[Id]) -> Result<Vec<Option<NodeRecord>>>,
+    ) -> Result<usize> {
+        ensure!(
+            self.head()?.height == 0,
+            "snapshot import needs a fresh database"
+        );
+        let db = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let written = merkle::import(&db, &[header.state_root, header.registry_root], fetch)?;
+        db.commit()?;
+        Ok(written)
+    }
+    /// Start from a certified header whose state this database now holds.
+    /// The caller verified the header, for example with a light client from
+    /// genesis. Token and template listings are checked against the tries.
+    pub fn adopt(
+        &mut self,
+        certified: &CertifiedHeader,
+        committee: &ValidatorSet,
+        tokens: &[Token],
+        templates: &[Template],
+    ) -> Result<()> {
+        let db = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let head: Header = metadata(&db, "head")?;
+        let target = &certified.header;
+        ensure!(
+            head.height == 0 && target.height > 0 && target.genesis == self.id,
+            "a snapshot extends a fresh database of the same chain"
+        );
+        ensure!(
+            committee.id()? == target.next_validators,
+            "committee does not follow the snapshot header"
+        );
+        let tree = Trie::new(&db);
+        // Reading any key walks from each root and fails on a missing node.
+        tree.lookup(target.state_root, Id::default())?;
+        tree.lookup(target.registry_root, Id::default())?;
+        for t in tokens {
+            ensure!(
+                get_value::<Token>(&tree, target.state_root, token_key(&t.symbol))?.as_ref()
+                    == Some(t),
+                "token listing differs from the snapshot state"
+            );
+            tree.record("token", t.symbol.clone(), t)?;
+        }
+        for t in templates {
+            ensure!(
+                get_value::<Template>(&tree, target.registry_root, t.id)?.as_ref() == Some(t),
+                "template listing differs from the snapshot registry"
+            );
+            tree.record("template", t.id.to_string(), t)?;
+        }
+        tree.flush([target.state_root, target.registry_root])?;
+        db.execute(
+            "INSERT INTO certificates(height,bytes,receipt_ids,handoff) VALUES(?,?,NULL,?)",
+            params![
+                i64::try_from(target.height)?,
+                encode(certified)?,
+                certified.next_committee.is_some()
+            ],
+        )?;
+        set_metadata(&db, "head", target)?;
+        set_metadata(&db, "committee", committee)?;
+        set_metadata(&db, "snapshot", &target.height)?;
+        db.commit()?;
+        Ok(())
     }
     /// A contract storage value, global when `owner` is None.
     pub fn contract_value(&self, contract: Id, owner: Option<Id>, key: u128) -> Result<u128> {
@@ -2213,7 +2313,7 @@ impl Execution<'_> {
                         amount.0 >= rules.minimum_bond.0,
                         "below minimum validator bond"
                     );
-                    let slots = tree.list::<Bond>("bond")?.len();
+                    let slots = bond_index(tree, roots.state)?.len();
                     ensure!(
                         slots < staking::MAX_STAKERS,
                         "validator candidate registry is full"
@@ -2249,7 +2349,7 @@ impl Execution<'_> {
                     "bond cannot exit"
                 );
                 let inactive_from = rules.next_committee_height(self.height)?;
-                let entries: Vec<Bond> = tree.list("bond")?;
+                let entries = bonds_in_state(tree, roots.state)?;
                 ensure!(
                     entries
                         .iter()

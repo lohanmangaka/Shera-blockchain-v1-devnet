@@ -656,3 +656,83 @@ fn stored_blocks_round_trip_reject_corruption_and_refuse_old_schemas() {
     assert!(Ledger::open(&old).is_err());
     assert!(Ledger::initialize(&old, genesis).is_err());
 }
+
+#[test]
+fn snapshot_import_joins_at_a_certified_head_and_follows_new_blocks() {
+    let tmp = tempdir().unwrap();
+    let (v, alice, bob) = (key(1), key(2), key(3));
+    let g = genesis(std::slice::from_ref(&v), &alice);
+    let mut a = Ledger::initialize(&tmp.path().join("a.db"), g.clone()).unwrap();
+    let token = prepare(
+        &a,
+        &alice,
+        Action::CreateToken {
+            name: "Gold".into(),
+            symbol: "GOLD".into(),
+            decimals: 0,
+            supply: Amount(1_000),
+        },
+    );
+    a.seal(&v, vec![token]).unwrap();
+    let deploy = prepare(
+        &a,
+        &alice,
+        Action::Deploy {
+            name: "escrow".into(),
+            version: 1,
+            kind: Kind::Contract,
+            source: ESCROW.into(),
+        },
+    );
+    let (_, r) = a.seal(&v, vec![deploy]).unwrap();
+    let escrow = r[0].output.unwrap();
+    let deposit = prepare(
+        &a,
+        &alice,
+        Action::Invoke {
+            contract: escrow,
+            args: vec![Amount(0)],
+            accounts: vec![],
+            deposits: vec![Deposit {
+                symbol: "GOLD".into(),
+                amount: Amount(250),
+            }],
+        },
+    );
+    let (_, r) = a.seal(&v, vec![deposit]).unwrap();
+    assert!(r[0].succeeded());
+    let head = a.head().unwrap();
+    let certified = CertifiedHeader::try_from(&a.block(head.height).unwrap().unwrap()).unwrap();
+
+    let mut b = Ledger::initialize(&tmp.path().join("b.db"), g).unwrap();
+    assert!(b.import_state(&head, |ids| a.trie_records(ids)).unwrap() > 0);
+    let committee = a.committee().unwrap();
+    let mut forged = a.tokens().unwrap();
+    forged[0].supply = Amount(1);
+    assert!(
+        b.adopt(&certified, &committee, &forged, &a.templates().unwrap())
+            .is_err()
+    );
+    b.adopt(
+        &certified,
+        &committee,
+        &a.tokens().unwrap(),
+        &a.templates().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(b.head().unwrap(), head);
+    assert_eq!(b.balance(wallet(&alice), "GOLD").unwrap(), 750);
+    assert_eq!(
+        b.contract_value(escrow, Some(wallet(&alice)), 1).unwrap(),
+        250
+    );
+    assert_eq!(b.tokens().unwrap(), a.tokens().unwrap());
+    assert!(b.import_state(&head, |ids| a.trie_records(ids)).is_err());
+
+    // The snapshot node replays the next block like any full node.
+    let tx = prepare(&a, &alice, send(wallet(&bob), 5, NATIVE));
+    let (block, _) = a.seal(&v, vec![tx]).unwrap();
+    b.accept(&block).unwrap();
+    assert_eq!(b.head().unwrap(), a.head().unwrap());
+    assert_eq!(b.balance(wallet(&bob), NATIVE).unwrap(), 5);
+}

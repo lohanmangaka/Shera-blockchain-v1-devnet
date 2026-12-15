@@ -86,6 +86,9 @@ pub(crate) enum Instruction {
     Emit(Operand),
     /// Run another contract: its identifier halves, then a deposit asset and amount.
     Call(Operand, Operand, Operand, Operand),
+    /// Read a private template's cell: the destination, a call account or
+    /// None for a shared template, the template's identifier halves and the slot.
+    Cell(u8, Option<u8>, Operand, Operand, Operand),
     Stop,
 }
 
@@ -269,6 +272,20 @@ pub fn compile(src: &str) -> Result<Contract> {
                     operand(asset)?,
                     operand(amount)?,
                 ),
+                ("ACELL", [d, i, high, low, slot]) => Instruction::Cell(
+                    register(d)?,
+                    Some(account_index(i)?),
+                    operand(high)?,
+                    operand(low)?,
+                    operand(slot)?,
+                ),
+                ("SCELL", [d, high, low, slot]) => Instruction::Cell(
+                    register(d)?,
+                    None,
+                    operand(high)?,
+                    operand(low)?,
+                    operand(slot)?,
+                ),
                 ("STOP", []) => Instruction::Stop,
                 _ => bail!("unknown instruction or invalid operands"),
             };
@@ -311,6 +328,10 @@ pub trait Host {
     fn load(&mut self, account: Option<usize>, key: u128) -> Result<u128>;
     fn store(&mut self, account: Option<usize>, key: u128, value: u128) -> Result<()>;
     fn pay(&mut self, asset: u128, amount: u128, account: usize) -> Result<()>;
+    /// Read cell `slot` that call account i holds under an account template,
+    /// or a shared template's cell when `account` is None. Contracts cannot
+    /// write cells. Only private calls with valid proofs change them.
+    fn cell(&mut self, template: Id, account: Option<usize>, slot: u64) -> Result<u64>;
     /// Run another contract with at most `gas`, after moving the deposit to it.
     fn call(
         &mut self,
@@ -326,6 +347,13 @@ pub fn id_from_words(high: u128, low: u128) -> Id {
     bytes[..16].copy_from_slice(&high.to_be_bytes());
     bytes[16..].copy_from_slice(&low.to_be_bytes());
     Id(bytes)
+}
+/// The big-endian halves of an identifier, as `CALL`, `ACELL` and `SCELL` take them.
+pub fn id_words(id: Id) -> [u128; 2] {
+    [
+        u128::from_be_bytes(id.0[..16].try_into().expect("16 bytes")),
+        u128::from_be_bytes(id.0[16..].try_into().expect("16 bytes")),
+    ]
 }
 
 /// The gas a call consumed and its result. A failed call keeps its gas.
@@ -394,7 +422,7 @@ fn execute(
         let cost = match instruction {
             Instruction::Binary(op, ..) => op.gas(),
             Instruction::MulDiv(..) => HEAVY_GAS,
-            Instruction::Load128(..) => LOAD_GAS,
+            Instruction::Load128(..) | Instruction::Cell(..) => LOAD_GAS,
             Instruction::Store128(..) => STORE_GAS,
             Instruction::Pay(..) => PAY_GAS,
             Instruction::Emit(..) => EMIT_GAS,
@@ -492,6 +520,13 @@ fn execute(
                     *register = results.get(i).copied().unwrap_or(0);
                 }
             }
+            Instruction::Cell(d, owner, high, low, slot) => {
+                let owner = owner.map(&account).transpose()?;
+                let template = id_from_words(read(&regs, high)?, read(&regs, low)?);
+                let slot = u64::try_from(read(&regs, slot)?)
+                    .map_err(|_| fail("template slot exceeds 64 bits"))?;
+                regs[usize::from(d)] = u128::from(host.cell(template, owner, slot)?);
+            }
             Instruction::Stop => break,
         }
         pc = next;
@@ -559,6 +594,7 @@ mod tests {
 
     struct Memory {
         values: BTreeMap<(Option<usize>, u128), u128>,
+        cells: BTreeMap<(Id, Option<usize>, u64), u64>,
         paid: Vec<(u128, u128, usize)>,
     }
     impl Host for Memory {
@@ -572,6 +608,9 @@ mod tests {
         fn pay(&mut self, asset: u128, amount: u128, account: usize) -> Result<()> {
             self.paid.push((asset, amount, account));
             Ok(())
+        }
+        fn cell(&mut self, template: Id, account: Option<usize>, slot: u64) -> Result<u64> {
+            Ok(*self.cells.get(&(template, account, slot)).unwrap_or(&0))
         }
         fn call(
             &mut self,
@@ -590,6 +629,7 @@ mod tests {
     fn memory() -> Memory {
         Memory {
             values: BTreeMap::new(),
+            cells: BTreeMap::new(),
             paid: Vec::new(),
         }
     }
@@ -723,6 +763,39 @@ mod tests {
         assert_eq!(out.gas_used, STEP_GAS + CALL_GAS + 10 + 2 * EMIT_GAS);
         assert_eq!(id_from_words(1, 2).0[15], 1);
         assert_eq!(id_from_words(1, 2).0[31], 2);
+    }
+
+    #[test]
+    fn private_template_cells_read_like_storage() {
+        let c = compile(
+            "ACELL r0 1 2 3 9\nSCELL r1 2 3 9\nSCELL r2 2 4 9\nEMIT r0\nEMIT r1\nEMIT r2\nHALT\n",
+        )
+        .unwrap();
+        let accounts = [Id([1; 32]), Id([4; 32])];
+        let template = id_from_words(2, 3);
+        assert_eq!(id_words(template), [2, 3]);
+        let mut host = memory();
+        host.cells.insert((template, Some(1), 9), 7);
+        host.cells.insert((template, None, 9), 11);
+        let out = run(&c, &env(&[], &[], &accounts), &mut host, 10_000);
+        // Another template's cell is missing and reads as 0.
+        assert_eq!(out.result.unwrap(), vec![7, 11, 0]);
+        assert_eq!(out.gas_used, 3 * LOAD_GAS + 3 * EMIT_GAS);
+        for src in [
+            "ACELL r0 2 2 3 9\nHALT\n",
+            "SCELL r0 2 3 18446744073709551616\nHALT\n",
+        ] {
+            let c = compile(src).unwrap();
+            let mut host = memory();
+            assert!(
+                run(&c, &env(&[], &[], &accounts), &mut host, 10_000)
+                    .result
+                    .is_err(),
+                "{src}"
+            );
+        }
+        assert!(compile("ACELL r0 4 2 3 9\nHALT\n").is_err());
+        assert!(compile("SCELL r0 2 3\nHALT\n").is_err());
     }
 
     #[test]

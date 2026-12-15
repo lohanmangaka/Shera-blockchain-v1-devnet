@@ -1887,6 +1887,18 @@ impl contract::Host for LedgerHost<'_> {
         });
         Ok(())
     }
+    fn cell(&mut self, template: Id, account: Option<usize>, slot: u64) -> Result<u64> {
+        // Private calls store an account template's cells under the caller
+        // and a shared template's under the zero address, which no signer
+        // has. An account read never consults the zero address, so each
+        // instruction finds only cells of its own template kind.
+        let owner = match account {
+            Some(i) if self.accounts[i] == Id::default() => return Ok(0),
+            Some(i) => self.accounts[i],
+            None => Id::default(),
+        };
+        Ok(get_value(self.tree, *self.state, slot_key(template, owner, slot))?.unwrap_or_default())
+    }
     fn call(
         &mut self,
         callee: Id,

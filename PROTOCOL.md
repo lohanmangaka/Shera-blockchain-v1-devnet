@@ -15,6 +15,7 @@ Protocol 4 targets phones and single-board computers as full validators. Validat
 | Certificate and trie pruning, snapshot sync, relays for validators behind NAT | Implemented |
 | Gas measured on an ARM64 phone | Initial weights kept, see EDGE_RESULTS.md |
 | Smaller private-call proofs | Implemented |
+| Contracts read private template cells | Implemented |
 | Slashing, rewards | Open |
 
 ## Encoding and identifiers
@@ -158,6 +159,8 @@ There are sixteen registers, `r0` through `r15`, starting at zero. Operands are 
 | `REQUIRE a` | Revert if a is zero |
 | `SLOAD d k`, `SSTORE k a` | Read or write the contract's key k. Missing keys read as 0 |
 | `ALOAD d i k`, `ASTORE i k a` | Read or write key k of call account i, numbered 0 to 3 |
+| `ACELL d i hi lo s` | Read cell s that call account i holds under the account template whose identifier halves are hi and lo |
+| `SCELL d hi lo s` | Read cell s of the shared template whose identifier halves are hi and lo |
 | `PAY asset amount i` | Move tokens from the contract account to call account i |
 | `EMIT a` | Append a value to the receipt events, or return it to a calling contract |
 | `CALL hi lo asset amount` | Run the contract whose identifier halves are hi and lo, after moving amount of asset from this contract to it. Registers r0 to r7 become its arguments and then hold its first eight emitted values |
@@ -178,7 +181,7 @@ The ledger moves each deposit from the sender to the contract account before exe
 | Each deposit | 2,500 |
 | Arithmetic, comparison, logic, jump, load, `STOP` | 2 |
 | `DIV`, `MOD`, `MULDIV`, `HASH` | 20 |
-| `SLOAD`, `ALOAD` | 400 |
+| `SLOAD`, `ALOAD`, `ACELL`, `SCELL` | 400 |
 | `SSTORE`, `ASTORE` | 2,500 |
 | `PAY` | 2,500 |
 | `EMIT` | 100 |
@@ -188,6 +191,10 @@ A call that runs out of gas fails and pays its full gas limit. `CALL` costs 2,50
 Calls nest at most four deep, and a contract cannot be called again while it is running, so reentrancy cannot occur. A callee sees the calling contract as account 0 and the caller's accounts after it, so the original sender is account 1. Its payouts to account 0 go to the calling contract. A callee that fails fails the whole transaction. `examples/router.shera` swaps through the pool contract this way.
 
 A constant-product pool in this VM stores reserves under the pool's key, takes the input token as a deposit, computes `MULDIV(997 × input, reserve_out, 1000 × reserve_in + 997 × input)`, checks the caller's minimum with `LE` and `REQUIRE`, updates the reserves and pays the output. Liquidity shares are per-account storage entries. See `examples/amm.shera`.
+
+Contracts can read the cells of private templates but cannot write them. Only an account can change its own cells of an account template, and only through a private call whose proof validators accept under that template's program. A contract can therefore treat an account's cell as what that account proved, while the private inputs behind it stay with the account. Any caller's valid proof can change a shared template's cells. Missing cells read as 0. Shared cells are stored under the zero address, which `ACELL` never reads, so each instruction finds only cells of its own template kind. Name a template with constants in the contract source. A template passed as an argument could be one that a caller wrote to accept anything. `shera template info` prints a template's identifier halves as `words`.
+
+For example, a template can fix the Poseidon2 digest of a claim code and write 1 for a caller who proves knowledge of the code. A contract can then pay the first account whose cell holds 1. The code never appears on chain, so nobody can copy it from a pending transaction.
 
 ## Wallet policies
 

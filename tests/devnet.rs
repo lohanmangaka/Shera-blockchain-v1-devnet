@@ -6,9 +6,11 @@ use crt_zkvm::{
         Action, Approval, Block, CertifiedHeader, Deposit, Genesis, Intent, Kind, Payout, Policy,
         PrecommitRequest, PrevoteCertificate, RoundProposal, SignedTx, Status, Validator,
     },
+    circuit,
+    contract::id_words,
     ledger::{self, Ledger},
     network::LightClient,
-    state_proof,
+    proof, state_proof,
     types::{Amount, GWEI, Id, NATIVE, SUPPLY, UNIT, address, decode, encode, public},
 };
 use tempfile::tempdir;
@@ -225,6 +227,149 @@ fn contract_escrow_moves_tokens_and_records_charged_failures() {
     }
     assert_eq!(observer.head().unwrap(), l.head().unwrap());
     assert_eq!(observer.receipt(r[0].hash).unwrap().unwrap(), r[0]);
+}
+
+#[test]
+fn contracts_read_the_cells_that_private_templates_prove() {
+    let tmp = tempdir().unwrap();
+    let (v, alice, bob, carol) = (key(1), key(2), key(3), key(4));
+    let g = genesis(std::slice::from_ref(&v), &alice);
+    let mut l = Ledger::initialize(&tmp.path().join("node.db"), g.clone()).unwrap();
+    let mut observer = Ledger::initialize(&tmp.path().join("observer.db"), g).unwrap();
+    let deploy = |name: &str, kind: Kind, source: String| Action::Deploy {
+        name: name.into(),
+        version: 1,
+        kind,
+        source,
+    };
+    let invoke = |contract: Id, args: &[u128], accounts: Vec<Id>| Action::Invoke {
+        contract,
+        args: args.iter().copied().map(Amount).collect(),
+        accounts,
+        deposits: vec![],
+    };
+    let prove = |l: &Ledger, from: &SigningKey, template: Id, public: Vec<u64>, witness: &[u64]| {
+        let call = Action::Call {
+            template,
+            slot: 0,
+            public,
+            outputs: Vec::new(),
+        };
+        l.prove_transaction(intent(l, wallet(from), call), &[from], witness, &[])
+    };
+
+    // Only the Poseidon2 digest of the claim code is public. A claimer
+    // proves knowledge of the code, and the proof sets the claimer's cell.
+    let code = 9_876_543_210;
+    let digest = proof::evaluate(
+        &circuit::compile(
+            "LOAD r0 priv0\nPOSEIDON\nWRITE r0\nHALT\n",
+            &|_| unreachable!(),
+        )
+        .unwrap(),
+        proof::Call::detached(Id::default(), &[], 0),
+        &[code],
+    )
+    .unwrap()[0];
+    let tx = prepare(
+        &l,
+        &alice,
+        Action::CreateToken {
+            name: "Gold".into(),
+            symbol: "GOLD".into(),
+            decimals: 0,
+            supply: Amount(1_000),
+        },
+    );
+    l.seal(&v, vec![tx]).unwrap();
+    let tx = prepare(
+        &l,
+        &alice,
+        deploy(
+            "claim_code",
+            Kind::Account,
+            format!("LOAD r0 priv0\nPOSEIDON\nASSERT r0 {digest}\nWRITE 1\nHALT\n"),
+        ),
+    );
+    let (_, r) = l.seal(&v, vec![tx]).unwrap();
+    let gate = r[0].output.unwrap();
+    // The contract names the template by constants, so a caller cannot
+    // substitute a template that accepts anything. It pays one claim.
+    let [high, low] = id_words(gate);
+    let source = format!(
+        "SLOAD r0 0\nEQ r0 r0 0\nREQUIRE r0\nACELL r1 0 {high} {low} 0\nREQUIRE r1\nSSTORE 0 1\nPAY 1 100 0\nEMIT r1\nHALT\n"
+    );
+    let tx = prepare(&l, &alice, deploy("claim", Kind::Contract, source));
+    let (_, r) = l.seal(&v, vec![tx]).unwrap();
+    let claim = r[0].output.unwrap();
+    let holder = state_proof::contract_account(claim);
+    let tx = prepare(&l, &alice, send(holder, 100, "GOLD"));
+    l.seal(&v, vec![tx]).unwrap();
+    for to in [&bob, &carol] {
+        let tx = prepare(&l, &alice, send(wallet(to), UNIT, NATIVE));
+        l.seal(&v, vec![tx]).unwrap();
+    }
+
+    // Before any proof the cell reads as 0 and the claim fails.
+    let tx = prepare(&l, &bob, invoke(claim, &[], vec![]));
+    let (_, r) = l.seal(&v, vec![tx]).unwrap();
+    assert!(
+        matches!(&r[0].status, Status::Failed(reason) if reason.contains("requirement failed")),
+        "{:?}",
+        r[0].status
+    );
+    // A wrong code cannot produce a proof. The right one sets only bob's cell.
+    assert!(prove(&l, &bob, gate, vec![], &[code + 1]).is_err());
+    let tx = prove(&l, &bob, gate, vec![], &[code]).unwrap();
+    let (_, r) = l.seal(&v, vec![tx]).unwrap();
+    assert!(r[0].succeeded(), "{:?}", r[0].status);
+    assert_eq!(l.slot(gate, wallet(&bob), 0).unwrap(), 1);
+    assert_eq!(l.slot(gate, wallet(&carol), 0).unwrap(), 0);
+    let tx = prepare(&l, &bob, invoke(claim, &[], vec![]));
+    let (_, r) = l.seal(&v, vec![tx]).unwrap();
+    assert!(r[0].succeeded(), "{:?}", r[0].status);
+    assert_eq!(r[0].events, vec![Amount(1)]);
+    assert_eq!(l.balance(wallet(&bob), "GOLD").unwrap(), 100);
+    assert_eq!(l.balance(holder, "GOLD").unwrap(), 0);
+    let tx = prepare(&l, &bob, invoke(claim, &[], vec![]));
+    let (_, r) = l.seal(&v, vec![tx]).unwrap();
+    assert!(!r[0].succeeded());
+
+    // A shared template keeps one set of cells that any caller's proof updates.
+    let tx = prepare(
+        &l,
+        &alice,
+        deploy(
+            "tally",
+            Kind::Shared,
+            "READ r0\nACCUMULATE r0 pub0\nWRITE r0\nHALT\n".into(),
+        ),
+    );
+    let (_, r) = l.seal(&v, vec![tx]).unwrap();
+    let tally = r[0].output.unwrap();
+    let tx = prove(&l, &carol, tally, vec![5], &[]).unwrap();
+    let (_, r) = l.seal(&v, vec![tx]).unwrap();
+    assert!(r[0].succeeded(), "{:?}", r[0].status);
+
+    // Each instruction finds only cells of its own template kind, even when
+    // a caller names the zero address that holds shared cells as an account.
+    let source = "ACELL r0 0 arg0 arg1 0\nACELL r1 1 arg0 arg1 0\nSCELL r2 arg0 arg1 0\nEMIT r0\nEMIT r1\nEMIT r2\nHALT\n";
+    let tx = prepare(&l, &alice, deploy("probe", Kind::Contract, source.into()));
+    let (_, r) = l.seal(&v, vec![tx]).unwrap();
+    let probe = r[0].output.unwrap();
+    let read = |l: &mut Ledger, template: Id, other: Id| -> Vec<u128> {
+        let tx = prepare(l, &bob, invoke(probe, &id_words(template), vec![other]));
+        let (_, r) = l.seal(&v, vec![tx]).unwrap();
+        assert!(r[0].succeeded(), "{:?}", r[0].status);
+        r[0].events.iter().map(|value| value.0).collect()
+    };
+    assert_eq!(read(&mut l, gate, wallet(&carol)), vec![1, 0, 0]);
+    assert_eq!(read(&mut l, tally, Id::default()), vec![0, 0, 5]);
+
+    for height in 1..=l.head().unwrap().height {
+        observer.accept(&l.block(height).unwrap().unwrap()).unwrap();
+    }
+    assert_eq!(observer.head().unwrap(), l.head().unwrap());
 }
 
 #[test]

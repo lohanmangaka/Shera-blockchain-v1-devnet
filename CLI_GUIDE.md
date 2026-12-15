@@ -72,6 +72,17 @@ shera invoke-batch "$escrow" calls.json --from default --out signed-calls.json
 
 Replace `--out signed-calls.json` with `--peer 127.0.0.1:30303` to submit immediately. Arguments and amounts are decimal strings in JSON.
 
+A contract can read the cells that private templates prove, but cannot write them. `template info` prints a template's identifier as the two numbers a contract uses. This contract reads the counter from the private template section above:
+
+```bash
+read -r high low < <(shera template info "$template" | jq -r '.words | join(" ")')
+printf 'ACELL r0 0 %s %s 0\nEMIT r0\nHALT\n' "$high" "$low" > reader.shera
+reader=$(shera deploy --code reader.shera --kind contract | jq -r .output)
+shera invoke "$reader" --dry-run
+```
+
+The receipt's event is 12, the sender's cell 0. `SCELL` reads a shared template's cell instead. Write the numbers into the contract source rather than passing them as arguments, so that a caller cannot point the contract at a template that accepts anything.
+
 ### Standalone proof
 
 ```bash

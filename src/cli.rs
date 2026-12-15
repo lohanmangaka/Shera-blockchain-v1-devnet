@@ -1124,7 +1124,12 @@ pub fn run() -> Result<()> {
         }
         Command::Template { command } => match command {
             TemplateCommand::List => print_json(&app.ledger()?.templates()?),
-            TemplateCommand::Info { id } => print_json(&app.ledger()?.template(id)?),
+            TemplateCommand::Info { id } => {
+                let mut info = serde_json::to_value(app.ledger()?.template(id)?)?;
+                // Contracts name a template by these halves in CALL, ACELL and SCELL.
+                info["words"] = serde_json::to_value(crt_zkvm::contract::id_words(id).map(Amount))?;
+                print_json(&info)
+            }
             TemplateCommand::State { id, wallet, slot } => {
                 print_json(&app.ledger()?.slot(id, app.keys.resolve(&wallet)?, slot)?)
             }

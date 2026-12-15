@@ -307,26 +307,36 @@ where
 }
 
 /// The execution AIR with the program as public periodic columns. Nothing
-/// about the program is committed or opened in a proof.
+/// about the program is committed or opened in a proof. A program column
+/// that is zero on every row, such as the selector of an unused input, is a
+/// constant in the constraints and costs neither prover nor verifier work.
 struct ProgramAir {
     columns: Vec<Vec<F>>,
+    /// Position of each program column among the periodic columns.
+    layout: [Option<usize>; PRE_WIDTH],
 }
 impl ProgramAir {
-    /// The columns and the digest that binds them into the transcript.
+    /// The columns and the digest that binds the full program into the transcript.
     fn new(program: &Program) -> (Self, Id) {
         let table = program_table(program);
+        let height = program.height();
         let mut digest = blake3::Hasher::new_derive_key("Shera v4 private program");
-        digest.update(&(program.height() as u64).to_le_bytes());
-        let mut columns: Vec<Vec<F>> = (0..PRE_WIDTH)
-            .map(|_| Vec::with_capacity(program.height()))
-            .collect();
-        for row in table.values.chunks(PRE_WIDTH) {
-            for (column, value) in columns.iter_mut().zip(row) {
-                column.push(*value);
-                digest.update(&value.as_canonical_u64().to_le_bytes());
+        digest.update(&(height as u64).to_le_bytes());
+        for value in &table.values {
+            digest.update(&value.as_canonical_u64().to_le_bytes());
+        }
+        let mut layout = [None; PRE_WIDTH];
+        let mut columns = Vec::new();
+        for (index, slot) in layout.iter_mut().enumerate() {
+            let column: Vec<F> = (0..height)
+                .map(|row| table.values[row * PRE_WIDTH + index])
+                .collect();
+            if column.iter().any(|value| *value != F::ZERO) {
+                *slot = Some(columns.len());
+                columns.push(column);
             }
         }
-        (Self { columns }, Id(*digest.finalize().as_bytes()))
+        (Self { columns, layout }, Id(*digest.finalize().as_bytes()))
     }
 }
 impl BaseAir<F> for ProgramAir {
@@ -337,7 +347,7 @@ impl BaseAir<F> for ProgramAir {
         CALL_PIS
     }
     fn num_periodic_columns(&self) -> usize {
-        PRE_WIDTH
+        self.columns.len()
     }
     fn periodic_columns(&self) -> Cow<'_, [Vec<F>]> {
         Cow::Borrowed(&self.columns)
@@ -348,7 +358,15 @@ where
     B::Expr: p3_field::Algebra<F>,
 {
     fn eval(&self, b: &mut B) {
-        let p: Vec<B::Expr> = b.periodic_values().iter().map(|&v| v.into()).collect();
+        let values = b.periodic_values();
+        let p: Vec<B::Expr> = self
+            .layout
+            .iter()
+            .map(|slot| match slot {
+                Some(index) => values[*index].into(),
+                None => B::Expr::ZERO,
+            })
+            .collect();
         constrain(b, &p);
     }
 }

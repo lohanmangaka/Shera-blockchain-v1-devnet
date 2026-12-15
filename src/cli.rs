@@ -226,6 +226,10 @@ struct DevnetArgs {
     /// Milliseconds without transactions before a proposer finalizes an empty block.
     #[arg(long, default_value_t = network::DEFAULT_IDLE_MILLIS)]
     idle_ms: u64,
+    /// Make the last N validators reachable only through the first, as
+    /// phones behind carrier NAT would be.
+    #[arg(long, default_value_t = 0)]
+    relayed: usize,
 }
 #[derive(Subcommand)]
 enum StakeCommand {
@@ -452,6 +456,13 @@ enum NodeCommand {
         /// Milliseconds without transactions before a proposer finalizes an empty block.
         #[arg(long)]
         idle_ms: Option<u64>,
+        /// Receive this validator's traffic through a relay hub, for a node
+        /// that cannot accept connections. Announce the hub as its address.
+        #[arg(long)]
+        relay: Option<String>,
+        /// Serve relay mailboxes for validators that connect outward.
+        #[arg(long)]
+        relay_hub: bool,
     },
     Sync {
         #[arg(long)]
@@ -643,6 +654,8 @@ struct NetworkConfig {
     listen: SocketAddr,
     peers: Vec<String>,
     idle_millis: u64,
+    relay: Option<String>,
+    relay_hub: bool,
 }
 impl Default for NetworkConfig {
     fn default() -> Self {
@@ -650,6 +663,8 @@ impl Default for NetworkConfig {
             listen: SocketAddr::from(([127, 0, 0, 1], 30303)),
             peers: Vec::new(),
             idle_millis: network::DEFAULT_IDLE_MILLIS,
+            relay: None,
+            relay_hub: false,
         }
     }
 }
@@ -1144,6 +1159,8 @@ pub fn run() -> Result<()> {
                 validator,
                 observer,
                 idle_ms,
+                relay,
+                relay_hub,
             } => {
                 peer.extend(app.config.network.peers.clone());
                 peer.sort();
@@ -1159,6 +1176,10 @@ pub fn run() -> Result<()> {
                     peer,
                     key,
                     idle_ms.unwrap_or(app.config.network.idle_millis),
+                    network::Relay {
+                        hub: relay_hub || app.config.network.relay_hub,
+                        upstream: relay.or_else(|| app.config.network.relay.clone()),
+                    },
                 )
             }
             NodeCommand::Sync { peer } => {
@@ -1356,6 +1377,7 @@ fn devnet(args: DevnetArgs) -> Result<()> {
         fixed_committee,
         retain_blocks,
         idle_ms,
+        relayed,
     } = args;
     let dir = &directory;
     let interval = if let Some(seconds) = block_seconds {
@@ -1369,6 +1391,10 @@ fn devnet(args: DevnetArgs) -> Result<()> {
     ensure!(
         (1..=crt_zkvm::chain::MAX_VALIDATORS).contains(&count),
         "invalid validator count"
+    );
+    ensure!(
+        relayed < count,
+        "the first validator must be reachable to relay"
     );
     ensure!(
         (50..=3_600_000).contains(&interval),
@@ -1406,23 +1432,27 @@ fn devnet(args: DevnetArgs) -> Result<()> {
     };
     let mut nodes = Vec::new();
     let mut pubs = Vec::new();
+    let hub = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port);
     for i in 0..count {
         let root = dir.join(format!("node-{i}"));
         fs::create_dir(&root)?;
         let db = root.join("shera.db");
         let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port + i as u16);
         let key = Keys::for_db(&db).create(VALIDATOR)?;
-        pubs.push(Validator::new(key.verifying_key().clone(), initial).with_peer(Some(bind)));
+        // A relayed validator announces the hub and never receives connections.
+        let announced = if i >= count - relayed { hub } else { bind };
+        pubs.push(Validator::new(key.verifying_key().clone(), initial).with_peer(Some(announced)));
         nodes.push((root, db, bind));
     }
     let genesis = client.genesis(chain_id, pubs)?;
     write_json(&dir.join("genesis.json"), &genesis)?;
-    for (root, db, bind) in &nodes {
+    for (index, (root, db, bind)) in nodes.iter().enumerate() {
+        let is_relayed = index >= count - relayed;
         let peers = nodes
             .iter()
-            .map(|n| n.2)
-            .filter(|p| p != bind)
-            .map(|a| a.to_string())
+            .enumerate()
+            .filter(|(i, n)| n.2 != *bind && *i < count - relayed)
+            .map(|(_, n)| n.2.to_string())
             .collect();
         let config = Config {
             storage: StorageConfig {
@@ -1433,6 +1463,8 @@ fn devnet(args: DevnetArgs) -> Result<()> {
                 listen: *bind,
                 peers,
                 idle_millis: idle_ms,
+                relay: is_relayed.then(|| hub.to_string()),
+                relay_hub: relayed > 0 && index == 0,
             },
             ..Default::default()
         };

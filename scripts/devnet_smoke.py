@@ -225,6 +225,60 @@ def stake_smoke(binary, directory, light_binary=None, validators=4):
                 process.wait(timeout=5)
 
 
+def relay_smoke(binary, directory):
+    """A validator that cannot accept connections leads and votes through a hub."""
+    directory.mkdir()
+    base = free_ports(4)
+    net = directory / "relay-network"
+    hub = f"127.0.0.1:{base}"
+    env = {key: value for key, value in os.environ.items() if not key.startswith("SHERA_")}
+    processes = []
+
+    def cli(*args):
+        return subprocess.check_output([binary, *map(str, args)], cwd=directory, env=env, text=True, timeout=45).strip()
+
+    def client(*args):
+        return cli("--config", net / "config.toml", *args)
+
+    cli("devnet", net, "--base-port", base, "--validators", 4, "--fixed-committee", "--block-ms", 400,
+        "--relayed", 1)
+    genesis = json.loads((net / "genesis.json").read_text())
+    relayed = genesis["validators"][3]["key"]
+    assert genesis["validators"][3]["peer"] == hub, genesis["validators"][3]
+    try:
+        for index in range(4):
+            with (directory / f"relay-validator-{index}.log").open("wb") as log:
+                processes.append(subprocess.Popen(
+                    [binary, "--config", net / f"node-{index}/config.toml", "node", "serve"],
+                    cwd=directory, env=env, stdout=log, stderr=subprocess.STDOUT,
+                ))
+        alice = json.loads(client("wallet", "create", "--name", "alice"))["address"]
+        # Four consecutive heights rotate through every leader, including the relayed one.
+        for _ in range(4):
+            tx = client("faucet", "--address", alice, "--amount", "1", "--peer", hub)
+            wait_for(lambda: read(hub, f"receipt/{tx}"), timeout=90)
+        head = read(hub, "head")
+        blocks = [read(hub, f"block/{height}") for height in range(1, head["height"] + 1)]
+        assert any(b["header"]["producer"] == relayed for b in blocks), "the relayed validator never led"
+        assert any(any(v["key"] == relayed for v in b["certificate"]) for b in blocks), "no relayed vote"
+        own = f"127.0.0.1:{base + 3}"
+        assert wait_for(lambda: read(own, f"block/{head['height']}"))["header"] == head
+        print("A validator reachable only through a relay hub led a block and voted.")
+    except Exception:
+        for path in directory.glob("relay-*.log"):
+            print(f"{path.name}\n{path.read_text()}", file=sys.stderr)
+        raise
+    finally:
+        for process in processes:
+            process.terminate()
+        for process in processes:
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/release/shera").resolve(strict=True)
     light_binary = Path(sys.argv[2]).resolve(strict=True) if len(sys.argv) > 2 else None
@@ -232,3 +286,4 @@ if __name__ == "__main__":
         smoke(binary, Path(tmp), light_binary)
         for validators in (4, 1):
             stake_smoke(binary, Path(tmp) / f"stake-{validators}", light_binary, validators)
+        relay_smoke(binary, Path(tmp) / "relay")

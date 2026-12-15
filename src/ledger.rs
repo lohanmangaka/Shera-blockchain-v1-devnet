@@ -1091,24 +1091,41 @@ impl Ledger {
             .height
             .checked_add(lifetime.clamp(1, MAX_LIFETIME))
             .context("expiry overflow")?;
-        let mut nonces: HashMap<Id, u64> = HashMap::new();
+        // Read each sender once: its policy, next nonce and key registration.
+        struct Signer {
+            nonce: u64,
+            include_key: bool,
+        }
+        let mut signers: HashMap<Id, Signer> = HashMap::new();
         let mut batch = Vec::with_capacity(calls.len());
         let mut signing = Vec::with_capacity(calls.len());
         for call in calls {
             let key = keys.get(call.signer).context("unknown signer index")?;
-            let sender = address(public(key));
-            if let Some(policy) = &self.account(sender)?.policy {
-                ensure!(
-                    policy.threshold == 1
-                        && policy.template.is_none()
-                        && policy.keys.binary_search(&public(key)).is_ok(),
-                    "batch signer cannot satisfy wallet policy"
-                );
-            }
-            let nonce = match nonces.entry(sender) {
+            let key_id = public(key);
+            let sender = address(key_id);
+            let signer = match signers.entry(sender) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(self.next_nonce(sender)?)
+                    let state = account(&tree, head.state_root, sender)?;
+                    if let Some(policy) = &state.policy {
+                        ensure!(
+                            policy.threshold == 1
+                                && policy.template.is_none()
+                                && policy.keys.binary_search(&key_id).is_ok(),
+                            "batch signer cannot satisfy wallet policy"
+                        );
+                    }
+                    let pending: Option<i64> = self.db.query_row(
+                        "SELECT MAX(nonce) FROM pending WHERE sender=?",
+                        [sender],
+                        |r| r.get(0),
+                    )?;
+                    let nonce = match pending {
+                        Some(n) => state.nonce.max(u64::try_from(n)? + 1),
+                        None => state.nonce,
+                    };
+                    let include_key = registered_key(&tree, head.state_root, key_id)?.is_none();
+                    entry.insert(Signer { nonce, include_key })
                 }
             };
             let action = Action::Invoke {
@@ -1122,7 +1139,7 @@ impl Ledger {
                 intent: Intent {
                     chain: self.id,
                     sender,
-                    nonce: *nonce,
+                    nonce: signer.nonce,
                     expires,
                     gas_limit,
                     fee_cap,
@@ -1133,9 +1150,8 @@ impl Ledger {
                 action_proof: ActionProof::None,
                 policy_proof: None,
             });
-            *nonce += 1;
-            let registered = registered_key(&tree, head.state_root, public(key))?.is_some();
-            signing.push((key, !registered));
+            signer.nonce += 1;
+            signing.push((key, signer.include_key));
         }
         drop(tree);
         sign_ordered_batch(&mut batch, &signing, body_budget())?;

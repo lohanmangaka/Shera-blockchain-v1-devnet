@@ -25,7 +25,7 @@ use crate::{
 pub const VERSION: u16 = 4;
 pub const BLOCK_GAS_LIMIT: u64 = 30_000_000;
 pub const TARGET_GAS: u64 = BLOCK_GAS_LIMIT / 2;
-pub const MAX_BLOCK_TXS: usize = 1024;
+pub const MAX_BLOCK_TXS: usize = 2048;
 /// Canonical bytes of a finalized block, including its certificate.
 pub const MAX_BLOCK_BYTES: usize = 4 * 1024 * 1024;
 /// A transaction expires at most this many heights after the current head.

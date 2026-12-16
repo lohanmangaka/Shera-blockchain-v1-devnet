@@ -59,7 +59,9 @@ const RELAY_ANSWER: Duration = Duration::from_secs(4);
 /// Largest body of forwarded transactions in one request.
 const GOSSIP_BYTES: usize = 1024 * 1024;
 /// Forwarded identifiers kept before pruning those no longer pending.
-const GOSSIP_MEMORY: usize = 8192;
+const GOSSIP_MEMORY: usize = 32_768;
+/// Wait before offering a peer what its full pending pool refused.
+const GOSSIP_REFUSED_PAUSE: Duration = Duration::from_secs(1);
 /// Longest wait before forwarding to a peer that keeps failing again.
 const GOSSIP_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -427,13 +429,15 @@ impl Gossip {
             .filter_map(|(id, tx)| tx.map(|tx| (id, tx)))
             .collect();
         let targets: Vec<Peer> = plan.iter().map(|(peer, _)| peer.clone()).collect();
-        let delivered: BTreeSet<Peer> = ask_peers(&targets, |peer| {
+        // Each outcome lists the transactions the peer's full pool refused.
+        let deliver = |peer: &Peer| -> Result<Vec<Id>> {
             let ids = &plan
                 .iter()
                 .find(|(p, _)| p == peer)
                 .context("unplanned gossip peer")?
                 .1;
             let txs: Vec<&SignedTx> = ids.iter().filter_map(|id| bodies.get(id)).collect();
+            let mut refused = Vec::new();
             let mut start = 0;
             while start < txs.len() {
                 let mut end = start;
@@ -446,30 +450,52 @@ impl Gossip {
                     bytes += size;
                     end += 1;
                 }
-                peer.send::<u64>(client, "gossip", &encode(&txs[start..end])?)?;
+                let positions: Vec<u32> =
+                    peer.send(client, "gossip", &encode(&txs[start..end])?)?;
+                for p in positions {
+                    if let Some(tx) = txs.get(start + p as usize) {
+                        refused.push(tx.intent.id()?);
+                    }
+                }
                 start = end;
             }
-            Ok(peer.clone())
-        })
-        .into_iter()
-        .collect();
+            Ok(refused)
+        };
+        let outcomes: BTreeMap<Peer, Result<Vec<Id>>> =
+            ask_peers(&targets, |peer| Ok((peer.clone(), deliver(peer))))
+                .into_iter()
+                .collect();
         let mut state = self.lock()?;
         for (peer, ids) in plan {
-            if delivered.contains(&peer) {
-                state.retry.remove(&peer);
-                continue;
-            }
+            let (forget, delay) = match outcomes.get(&peer) {
+                Some(Ok(refused)) if refused.is_empty() => {
+                    state.retry.remove(&peer);
+                    continue;
+                }
+                // The peer's pool was full. Offer these again after a pause.
+                Some(Ok(refused)) => (refused.clone(), GOSSIP_REFUSED_PAUSE),
+                failed => {
+                    let delay = state
+                        .retry
+                        .get(&peer)
+                        .map_or(Duration::from_secs(1), |(_, d)| {
+                            (*d * 2).min(GOSSIP_BACKOFF)
+                        });
+                    if let Some(Err(e)) = failed {
+                        eprintln!(
+                            "gossip to {}: {e:#}; retrying in {} ms",
+                            peer.address,
+                            delay.as_millis()
+                        );
+                    }
+                    (ids, delay)
+                }
+            };
             if let Some(sent) = state.sent.get_mut(&peer) {
-                for id in &ids {
+                for id in &forget {
                     sent.remove(id);
                 }
             }
-            let delay = state
-                .retry
-                .get(&peer)
-                .map_or(Duration::from_secs(1), |(_, d)| {
-                    (*d * 2).min(GOSSIP_BACKOFF)
-                });
             state.retry.insert(peer, (now + delay, delay));
         }
         Ok(())
@@ -669,8 +695,13 @@ fn route(ledger: &mut Ledger, cx: &Serving<'_>, r: &Incoming) -> Result<Vec<u8>>
         (true, ["", "v1", "gossip"]) => {
             let txs: Vec<SignedTx> = r.parse()?;
             cx.gossip.received(&txs)?;
-            ledger.import_pending(&txs)?;
-            out.body(txs.len() as u64)
+            // The sender offers what a full pool refused again later.
+            let refused: Vec<u32> = ledger
+                .import_pending(&txs)?
+                .into_iter()
+                .map(|i| i as u32)
+                .collect();
+            out.body(refused)
         }
         (true, ["", "v1", "prevote-ids"]) => {
             let k = cx.key.context("node has no validator key")?;

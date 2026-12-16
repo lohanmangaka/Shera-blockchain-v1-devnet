@@ -307,7 +307,8 @@ impl PublicKey {
         }
         self.verify(msg, signature)?;
         if let Ok(mut set) = cache.lock() {
-            if set.len() >= 4096 {
+            // About two full pending pools, so admission results survive until replay.
+            if set.len() >= 16_384 {
                 set.clear();
             }
             set.insert(entry);

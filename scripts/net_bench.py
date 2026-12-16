@@ -540,6 +540,10 @@ def bench(args):
             "mean_transactions_per_busy_block": round(statistics.fmean(b["tx_count"] for b in busy), 1)
             if busy else 0,
             "final_height": target,
+            # Height, seconds after the first submission when first seen,
+            # transactions, round and the producer's validator index.
+            "block_log": [[h, round(seen[h][0] - start, 3), seen[h][1]["tx_count"], seen[h][1]["round"],
+                           keys.get(seen[h][1]["producer"])] for h in heights],
             "validator_stats": validators,
         }
         return result

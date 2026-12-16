@@ -1480,6 +1480,28 @@ impl Ledger {
         ensure!(!txs.is_empty(), "empty submission batch");
         self.admit(txs, false)
     }
+    /// Identifiers of every pending transaction, oldest first.
+    pub fn pending_ids(&self) -> Result<Vec<Id>> {
+        let mut statement = self
+            .db
+            .prepare_cached("SELECT id FROM pending ORDER BY seq")?;
+        let ids = statement
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<Id>>>()?;
+        Ok(ids)
+    }
+    /// Pending transactions by intent identifier, in the order asked.
+    pub fn pending_by_ids(&self, ids: &[Id]) -> Result<Vec<Option<SignedTx>>> {
+        let mut lookup = self
+            .db
+            .prepare_cached("SELECT bytes FROM pending WHERE id=?")?;
+        let mut found = Vec::with_capacity(ids.len());
+        for id in ids {
+            let bytes: Option<Vec<u8>> = lookup.query_row([*id], |r| r.get(0)).optional()?;
+            found.push(bytes.map(|b| decode(&b)).transpose()?);
+        }
+        Ok(found)
+    }
     pub(crate) fn import_pending(&mut self, txs: &[SignedTx]) -> Result<()> {
         self.admit(txs, true)?;
         Ok(())

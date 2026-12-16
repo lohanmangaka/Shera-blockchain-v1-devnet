@@ -2,6 +2,11 @@
 //! RPC. Nodes exchange canonical postcard bodies, and every route also
 //! speaks JSON.
 //!
+//! A node forwards each transaction a client submits to it to every peer
+//! once. A proposer therefore names its transactions by identifier, and
+//! each validator rebuilds the block from its own pending pool. Only a
+//! validator that lacks some of them receives the whole proposal.
+//!
 //! A validator behind carrier NAT cannot accept connections. It announces a
 //! relay hub's address and keeps an outbound long poll open to the hub.
 //! Requests for a committee member name it in a header, and the hub passes
@@ -13,7 +18,7 @@ use crate::transport::{
 };
 pub use crate::transport::{agent, get, post, send};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     io::Read,
     net::SocketAddr,
     path::Path,
@@ -33,7 +38,7 @@ use crate::{
     chain::{
         Approval, Block, CertifiedHeader, Genesis, Header, LockedBlock, MAX_BLOCK_BYTES,
         MAX_BLOCK_TXS, MAX_CERT_BYTES, MAX_TX_BYTES, Phase, PrecommitRequest, PrevoteCertificate,
-        RoundProposal, SignedTx, Template, Token, ValidatorSet,
+        RoundProposal, SignedTx, Template, Token, ValidatorSet, encoded_len,
     },
     ledger::Ledger,
     merkle::{IMPORT_BATCH, NodeRecord},
@@ -51,6 +56,12 @@ const MAX_RELAY_SESSIONS: usize = 16;
 const RELAY_POLL: Duration = Duration::from_secs(10);
 /// Shorter than a requester's five second timeout, so the hub answers first.
 const RELAY_ANSWER: Duration = Duration::from_secs(4);
+/// Largest body of forwarded transactions in one request.
+const GOSSIP_BYTES: usize = 1024 * 1024;
+/// Forwarded identifiers kept before pruning those no longer pending.
+const GOSSIP_MEMORY: usize = 8192;
+/// Longest wait before forwarding to a peer that keeps failing again.
+const GOSSIP_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Round zero lasts eight block intervals, between 2 and 12 seconds. Each
 /// later round doubles until it is sixteen times as long. An offline leader
@@ -123,7 +134,7 @@ impl Peer {
             request = request.header(VALIDATOR_HEADER, v.to_string());
         }
         let limit = match path {
-            "prevote" | "precommit" | "precommit-ref" => 8192,
+            "prevote" | "prevote-ids" | "precommit" | "precommit-ref" => 8192,
             "commit" | "commit-ref" => 128,
             _ => MAX_ROUND_BYTES,
         };
@@ -211,6 +222,212 @@ struct CertificateMessage {
     proposal: ProposalRef,
     votes: Vec<Approval>,
 }
+/// A proposal that names its transactions by intent identifier.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompactProposal {
+    round: u32,
+    /// The proposed block with an empty transaction list.
+    block: Block,
+    ids: Vec<Id>,
+    justification: Option<PrevoteCertificate>,
+    approval: Approval,
+}
+impl CompactProposal {
+    fn new(p: &RoundProposal) -> Result<Self> {
+        let b = &p.block;
+        Ok(Self {
+            round: p.round,
+            block: Block {
+                header: b.header.clone(),
+                transactions: Vec::new(),
+                proposal: b.proposal.clone(),
+                certificate: b.certificate.clone(),
+                final_round: b.final_round,
+                next_committee: b.next_committee.clone(),
+            },
+            ids: b
+                .transactions
+                .iter()
+                .map(|tx| tx.intent.id())
+                .collect::<Result<_>>()?,
+            justification: p.justification.clone(),
+            approval: p.approval.clone(),
+        })
+    }
+}
+/// A validator's answer to a compact proposal.
+#[derive(Serialize, Deserialize)]
+enum CompactReply {
+    Prevote(Approval),
+    /// Positions of proposed transactions missing from the pending pool.
+    Missing(Vec<u32>),
+}
+/// What this node has forwarded, and to whom.
+#[derive(Default)]
+struct GossipState {
+    /// Pending transactions received from a peer. They are not forwarded.
+    received: HashSet<Id>,
+    /// Transactions sent to each peer, including sends in flight.
+    sent: BTreeMap<Peer, HashSet<Id>>,
+    /// When to try a peer again after a failed send, and the current delay.
+    retry: BTreeMap<Peer, (Instant, Duration)>,
+}
+/// Forwards transactions that entered this node's pending pool from
+/// anywhere but a peer: client submissions and local wallets. Each
+/// transaction crosses one hop to every peer. A peer that misses a send
+/// gets it on a later flush, after a delay that doubles while it fails.
+#[derive(Default)]
+struct Gossip {
+    state: Mutex<GossipState>,
+    wake: Condvar,
+}
+impl Gossip {
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, GossipState>> {
+        self.state
+            .lock()
+            .map_err(|_| anyhow!("gossip state poisoned"))
+    }
+    /// Remember transactions from a peer before admitting them, so they
+    /// are not forwarded again.
+    fn received(&self, txs: &[SignedTx]) -> Result<()> {
+        let ids = txs
+            .iter()
+            .map(|tx| tx.intent.id())
+            .collect::<Result<Vec<_>>>()?;
+        self.lock()?.received.extend(ids);
+        Ok(())
+    }
+    fn notify(&self) {
+        self.wake.notify_one();
+    }
+    fn wait(&self, limit: Duration) {
+        if let Ok(state) = self.state.lock() {
+            let _ = self.wake.wait_timeout(state, limit);
+        }
+    }
+    /// Send each peer the pending transactions it lacks from this node. A
+    /// proposer calls this before it proposes, so its peers hold what it
+    /// names.
+    fn flush(&self, ledger: &Ledger, client: &Agent, peers: &[Peer]) -> Result<()> {
+        let now = Instant::now();
+        let plan: Vec<(Peer, Vec<Id>)> = {
+            let mut state = self.lock()?;
+            let pending = ledger.pending_ids()?;
+            let state = &mut *state;
+            if state.received.len() > GOSSIP_MEMORY
+                || state.sent.values().any(|ids| ids.len() > GOSSIP_MEMORY)
+            {
+                let live: HashSet<Id> = pending.iter().copied().collect();
+                state.received.retain(|id| live.contains(id));
+                for ids in state.sent.values_mut() {
+                    ids.retain(|id| live.contains(id));
+                }
+            }
+            state.sent.retain(|peer, _| peers.contains(peer));
+            state.retry.retain(|peer, _| peers.contains(peer));
+            let own: Vec<Id> = pending
+                .into_iter()
+                .filter(|id| !state.received.contains(id))
+                .collect();
+            let mut plan = Vec::new();
+            for peer in peers {
+                if state.retry.get(peer).is_some_and(|(at, _)| now < *at) {
+                    continue;
+                }
+                let sent = state.sent.entry(peer.clone()).or_default();
+                let fresh: Vec<Id> = own
+                    .iter()
+                    .copied()
+                    .filter(|id| !sent.contains(id))
+                    .collect();
+                if !fresh.is_empty() {
+                    // Marked before sending, so a concurrent flush skips them.
+                    sent.extend(fresh.iter().copied());
+                    plan.push((peer.clone(), fresh));
+                }
+            }
+            plan
+        };
+        if plan.is_empty() {
+            return Ok(());
+        }
+        let wanted: Vec<Id> = plan
+            .iter()
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let bodies: HashMap<Id, SignedTx> = wanted
+            .iter()
+            .copied()
+            .zip(ledger.pending_by_ids(&wanted)?)
+            .filter_map(|(id, tx)| tx.map(|tx| (id, tx)))
+            .collect();
+        let targets: Vec<Peer> = plan.iter().map(|(peer, _)| peer.clone()).collect();
+        let delivered: BTreeSet<Peer> = ask_peers(&targets, |peer| {
+            let ids = &plan
+                .iter()
+                .find(|(p, _)| p == peer)
+                .context("unplanned gossip peer")?
+                .1;
+            let txs: Vec<&SignedTx> = ids.iter().filter_map(|id| bodies.get(id)).collect();
+            let mut start = 0;
+            while start < txs.len() {
+                let mut end = start;
+                let mut bytes = 0;
+                while end < txs.len() {
+                    let size = encoded_len(txs[end])?;
+                    if end > start && bytes + size > GOSSIP_BYTES {
+                        break;
+                    }
+                    bytes += size;
+                    end += 1;
+                }
+                peer.send::<u64>(client, "gossip", &encode(&txs[start..end])?)?;
+                start = end;
+            }
+            Ok(peer.clone())
+        })
+        .into_iter()
+        .collect();
+        let mut state = self.lock()?;
+        for (peer, ids) in plan {
+            if delivered.contains(&peer) {
+                state.retry.remove(&peer);
+                continue;
+            }
+            if let Some(sent) = state.sent.get_mut(&peer) {
+                for id in &ids {
+                    sent.remove(id);
+                }
+            }
+            let delay = state
+                .retry
+                .get(&peer)
+                .map_or(Duration::from_secs(1), |(_, d)| {
+                    (*d * 2).min(GOSSIP_BACKOFF)
+                });
+            state.retry.insert(peer, (now + delay, delay));
+        }
+        Ok(())
+    }
+}
+/// Forward new pending transactions to the current peers. A submission
+/// wakes this thread at once. Transactions a local wallet wrote to the
+/// database leave within a quarter second.
+fn gossip(ledger: Ledger, state: Arc<Gossip>, configured: Vec<String>, me: Option<Id>) {
+    let client = agent();
+    loop {
+        state.wait(Duration::from_millis(250));
+        let sent = ledger
+            .committee()
+            .and_then(|set| state.flush(&ledger, &client, &active_peers(&configured, &set, me)));
+        if let Err(e) = sent {
+            eprintln!("gossip: {e:#}");
+        }
+    }
+}
 /// Verified proposals are sent once. Later phases name the exact cached header and round.
 #[derive(Default)]
 struct ProposalCache(Mutex<Option<(ProposalRef, Arc<RoundProposal>)>>);
@@ -277,8 +494,8 @@ struct Incoming {
 fn body_limit(url: &str) -> usize {
     match url.split('/').nth(2).unwrap_or("") {
         "submit" => MAX_TX_BYTES,
-        "submit-batch" => MAX_BLOCK_BYTES,
-        "prevote" | "precommit" | "commit" | "relay" => MAX_ROUND_BYTES,
+        "submit-batch" | "gossip" => MAX_BLOCK_BYTES,
+        "prevote" | "prevote-ids" | "precommit" | "commit" | "relay" => MAX_ROUND_BYTES,
         "precommit-ref" | "commit-ref" => MAX_CERT_BYTES,
         "receipts" => 40 * MAX_BLOCK_TXS,
         "nodes" => 40 * IMPORT_BATCH,
@@ -322,6 +539,7 @@ struct Serving<'a> {
     cache: &'a ProposalCache,
     wake: Option<&'a thread::Thread>,
     hub: Option<&'a Hub>,
+    gossip: &'a Gossip,
 }
 fn route(ledger: &mut Ledger, cx: &Serving<'_>, r: &Incoming) -> Result<Vec<u8>> {
     let out = Reply {
@@ -366,6 +584,7 @@ fn route(ledger: &mut Ledger, cx: &Serving<'_>, r: &Incoming) -> Result<Vec<u8>>
         (true, ["", "v1", "submit"]) => {
             let t: SignedTx = r.parse()?;
             let id = ledger.enqueue(&t)?;
+            cx.gossip.notify();
             if let Some(leader) = cx.wake {
                 leader.unpark();
             }
@@ -374,12 +593,59 @@ fn route(ledger: &mut Ledger, cx: &Serving<'_>, r: &Incoming) -> Result<Vec<u8>>
         (true, ["", "v1", "submit-batch"]) => {
             let txs: Vec<SignedTx> = r.parse()?;
             let ids = ledger.enqueue_batch(&txs)?;
+            cx.gossip.notify();
             if !ids.is_empty()
                 && let Some(leader) = cx.wake
             {
                 leader.unpark();
             }
             out.body(ids)
+        }
+        // Transactions another node received from clients. They are not forwarded again.
+        (true, ["", "v1", "gossip"]) => {
+            let txs: Vec<SignedTx> = r.parse()?;
+            cx.gossip.received(&txs)?;
+            ledger.import_pending(&txs)?;
+            out.body(txs.len() as u64)
+        }
+        (true, ["", "v1", "prevote-ids"]) => {
+            let k = cx.key.context("node has no validator key")?;
+            let compact: CompactProposal = r.parse()?;
+            // Gossip sent just before the proposal may still be arriving.
+            let mut found = ledger.pending_by_ids(&compact.ids)?;
+            for _ in 0..4 {
+                if found.iter().all(Option::is_some) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+                found = ledger.pending_by_ids(&compact.ids)?;
+            }
+            let missing: Vec<u32> = found
+                .iter()
+                .enumerate()
+                .filter(|(_, tx)| tx.is_none())
+                .map(|(i, _)| i as u32)
+                .collect();
+            if !missing.is_empty() {
+                return out.body(CompactReply::Missing(missing));
+            }
+            let mut block = compact.block;
+            block.transactions = found.into_iter().flatten().collect();
+            // A different copy of a transaction changes the commitment.
+            if block.check_body().is_err() {
+                let all = (0..block.transactions.len() as u32).collect();
+                return out.body(CompactReply::Missing(all));
+            }
+            let proposal = RoundProposal {
+                round: compact.round,
+                block,
+                justification: compact.justification,
+                approval: compact.approval,
+            };
+            check_clock(ledger, &proposal)?;
+            let vote = ledger.prevote(k, &proposal)?;
+            cx.cache.remember(proposal)?;
+            out.body(CompactReply::Prevote(vote))
         }
         (false, ["", "v1", "lock"]) => out.body(ledger.locked()?),
         (true, ["", "v1", "prevote"]) => {
@@ -633,6 +899,7 @@ fn worker(
     cache: Arc<ProposalCache>,
     wake: Option<thread::Thread>,
     hub: Option<Arc<Hub>>,
+    gossip: Arc<Gossip>,
 ) {
     let me = key.as_deref().map(public);
     for mut request in server.incoming_requests() {
@@ -667,6 +934,7 @@ fn worker(
             cache: &cache,
             wake: wake.as_ref(),
             hub: hub.as_deref(),
+            gossip: &gossip,
         };
         match route(&mut ledger, &cx, &incoming) {
             Ok(value) => respond(request, 200, incoming.accept, value),
@@ -675,7 +943,13 @@ fn worker(
     }
 }
 /// Keep a long poll open to a hub and answer the requests it passes on.
-fn relay_client(hub: String, mut ledger: Ledger, key: Arc<SigningKey>, cache: Arc<ProposalCache>) {
+fn relay_client(
+    hub: String,
+    mut ledger: Ledger,
+    key: Arc<SigningKey>,
+    cache: Arc<ProposalCache>,
+    gossip: Arc<Gossip>,
+) {
     let client: Agent = Agent::config_builder()
         .timeout_global(Some(RELAY_POLL + Duration::from_secs(10)))
         .max_redirects(0)
@@ -705,6 +979,7 @@ fn relay_client(hub: String, mut ledger: Ledger, key: Arc<SigningKey>, cache: Ar
                     cache: &cache,
                     wake: None,
                     hub: None,
+                    gossip: &gossip,
                 };
                 let reply = match route(&mut ledger, &cx, &envelope.request) {
                     Ok(body) => RelayReply {
@@ -767,6 +1042,7 @@ pub fn serve(
     let key = key.map(Arc::new);
     let cache = Arc::new(ProposalCache::default());
     let hub = relay.hub.then(Arc::<Hub>::default);
+    let gossip_state = Arc::new(Gossip::default());
     let isolated = key.is_some()
         && peers.is_empty()
         && ledger.genesis().staking.is_none()
@@ -774,16 +1050,31 @@ pub fn serve(
     for worker_db in workers {
         let wake = isolated.then(thread::current);
         let (server, key, cache, hub) = (server.clone(), key.clone(), cache.clone(), hub.clone());
-        thread::spawn(move || worker(server, worker_db, key, cache, wake, hub));
+        let gossip_state = gossip_state.clone();
+        thread::spawn(move || worker(server, worker_db, key, cache, wake, hub, gossip_state));
     }
     if let (Some(upstream), Some(key)) = (relay.upstream, key.clone()) {
-        let (relay_db, cache) = (ledger.open_worker(db)?, cache.clone());
-        thread::spawn(move || relay_client(upstream, relay_db, key, cache));
+        let (relay_db, cache, state) =
+            (ledger.open_worker(db)?, cache.clone(), gossip_state.clone());
+        thread::spawn(move || relay_client(upstream, relay_db, key, cache, state));
+    }
+    if !isolated {
+        let (gossip_db, state, configured) =
+            (ledger.open_worker(db)?, gossip_state.clone(), peers.clone());
+        let me = key.as_deref().map(public);
+        thread::spawn(move || gossip(gossip_db, state, configured, me));
     }
     let client = agent();
     let mut last_error = None;
     loop {
-        if let Err(e) = tick(&mut ledger, &client, &peers, key.as_deref(), idle_millis) {
+        if let Err(e) = tick(
+            &mut ledger,
+            &client,
+            &peers,
+            key.as_deref(),
+            idle_millis,
+            &gossip_state,
+        ) {
             let current = format!("{e:#}");
             if last_error.as_ref() != Some(&current) {
                 eprintln!("{current}");
@@ -809,6 +1100,7 @@ fn tick(
     configured: &[String],
     key: Option<&SigningKey>,
     idle_millis: u64,
+    gossip: &Gossip,
 ) -> Result<()> {
     let me = key.map(public);
     let initial_peers = active_peers(configured, &ledger.committee()?, me);
@@ -836,20 +1128,14 @@ fn tick(
     if current.leader(head.next_height()?, round) != public(key) {
         return Ok(());
     }
-    // A response can be an entire block. Bound simultaneous large
+    // A lock response can be an entire block. Bound simultaneous large
     // responses independently of committee size. Only a peer on our
-    // parent can have a usable pending transaction or lock for this round.
+    // parent can have a usable lock for this round. Pending transactions
+    // arrive by gossip, so the proposer does not collect them.
     let ready: Vec<Peer> = offers
         .into_iter()
         .filter_map(|(peer, tip)| (tip == head && peers.contains(&peer)).then_some(peer))
         .collect();
-    for pair in ready.chunks(2) {
-        for txs in ask_peers(pair, |peer| {
-            peer.fetch::<Vec<SignedTx>>(client, "pending", MAX_ROUND_BYTES)
-        }) {
-            ledger.import_pending(&txs)?;
-        }
-    }
     if current.members.len() == 1 && ledger.genesis().staking.is_none() {
         if !ledger.has_pending()? {
             return Ok(());
@@ -896,14 +1182,17 @@ fn tick(
     if ledger.head()? != head || active_round(&head, ledger.genesis(), now()?) != Some(round) {
         return Ok(());
     }
+    // Peers must hold every client transaction this node will name.
+    gossip.flush(ledger, client, peers)?;
     let proposal = ledger.propose(key, round, time, carry)?;
     let header = &proposal.block.header;
     let reference = ProposalRef::new(&proposal)?;
-    let payload = if peers.is_empty() {
+    let compact = if peers.is_empty() {
         Vec::new()
     } else {
-        encode(&proposal)?
+        encode(&CompactProposal::new(&proposal)?)?
     };
+    let full = OnceLock::new();
     let mine = ledger.prevote(key, &proposal)?;
     let prevotes = collect_votes(
         &current,
@@ -911,7 +1200,17 @@ fn tick(
         round,
         Phase::Prevote,
         mine,
-        ask_peers(peers, |peer| peer.send(client, "prevote", &payload)),
+        ask_peers(peers, |peer| {
+            match peer.send::<CompactReply>(client, "prevote-ids", &compact)? {
+                CompactReply::Prevote(vote) => Ok(vote),
+                // A validator without some transactions gets the whole proposal.
+                CompactReply::Missing(_) => {
+                    let bytes = full
+                        .get_or_init(|| encode(&proposal).expect("encoding a bounded proposal"));
+                    peer.send(client, "prevote", bytes)
+                }
+            }
+        }),
     )?;
     let compact = CertificateMessage {
         proposal: reference,

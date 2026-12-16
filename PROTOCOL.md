@@ -29,7 +29,7 @@ A digest is `BLAKE3-derive-key(domain)` over the little-endian 64-bit length and
 
 Human interfaces use JSON. In JSON an identifier is lowercase `0x` hex, an amount is a decimal string, signatures and public keys are unpadded base64 and proofs are hex. Enums use the variant name as the key, for example `{"Send": {...}}`. JSON never enters a hash.
 
-Block size is measured in canonical bytes. A block holds at most 4 MiB, 2,048 transactions and 30 million gas.
+Block size is measured in canonical bytes. A block holds at most 4 MiB, 2,048 transactions and 36 million gas.
 
 ## Genesis, blocks and finality
 
@@ -78,7 +78,7 @@ Receipt { hash, height, sender, status, gas_used, fee, burned, output, events, p
 
 ## Fees and gas
 
-The block limit is 30 million gas with a 15 million target. The base fee moves toward the target by at most one eighth per block, with a minimum of one gwei. The base fee burns. The proposer receives the priority fee, limited by the fee cap. Registering a template or token costs one SHERA, 80 percent burned and the rest paid to the maintenance address.
+The block limit is 36 million gas with an 18 million target. On the test phone a full-target block of ML-DSA-44 swaps takes a median half second of validator processing, and one of FN-DSA-512 swaps about 0.3 seconds. The base fee moves toward the target by at most one eighth per block, with a minimum of one gwei. The base fee burns. The proposer receives the priority fee, limited by the fee cap. Registering a template or token costs one SHERA, 80 percent burned and the rest paid to the maintenance address.
 
 | Action | Gas |
 | --- | --- |

@@ -39,6 +39,8 @@ def main():
     parser.add_argument("--retain-blocks", type=int, help="Number of recent block bodies and receipts to keep")
     parser.add_argument("--block-ms", type=int, default=250)
     parser.add_argument("--state-dir", type=Path, required=True)
+    parser.add_argument("--scheme", choices=("fn-dsa-512", "ml-dsa-44"), default="fn-dsa-512",
+                        help="signature scheme of the validator and every wallet")
     args = parser.parse_args()
     count = args.swaps_per_block
     if args.blocks < 1 or not 1 <= count <= 1024 or args.block_ms < 50:
@@ -74,7 +76,7 @@ def main():
 
     retention = [] if args.retain_blocks is None else ["--retain-blocks", args.retain_blocks]
     cli("devnet", network, "--validators", 1, "--fixed-committee", "--base-port", port,
-        "--block-ms", args.block_ms, "--chain-id", "shera-amm-bench", *retention)
+        "--block-ms", args.block_ms, "--chain-id", "shera-amm-bench", "--scheme", args.scheme, *retention)
     with log.open("wb") as output:
         server = subprocess.Popen([binary, "--config", network / "node-0/config.toml", "node", "serve"],
                                   cwd=directory, env=env, stdout=output, stderr=subprocess.STDOUT)
@@ -117,7 +119,8 @@ def main():
         balances = []
         for index in range(args.traders):
             name = f"trader-{index:03d}"
-            address = json.loads(cli(*client, "wallet", "create", "--name", name).stdout)["address"]
+            address = json.loads(cli(*client, "wallet", "create", "--name", name,
+                                     "--scheme", args.scheme).stdout)["address"]
             submit_one("faucet", "--address", address, "--amount", 1000)
             for symbol in SYMBOLS:
                 submit_one("send", "--to", address, "--amount", funding, "--token", symbol)
@@ -212,7 +215,8 @@ def main():
             total = count * len(outcomes)
             report = {
                 "system": os.uname().machine, "protocol": head["protocol"], "contract": amm,
-                "mode": "contract_amm", "traders": args.traders, "block_ms": args.block_ms,
+                "mode": "contract_amm", "scheme": args.scheme, "traders": args.traders,
+                "block_ms": args.block_ms,
                 "balances_verified": False,
                 "blocks_requested": args.blocks, "swaps_per_block": count,
                 "blocks_completed": len(outcomes), "swaps_finalized": total,

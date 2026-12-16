@@ -23,7 +23,9 @@ use crate::{
 };
 
 pub const VERSION: u16 = 4;
-pub const BLOCK_GAS_LIMIT: u64 = 30_000_000;
+/// A full-target block of ML-DSA-44 swaps takes a median half second of
+/// validator processing on a Kirin 710 phone. See EDGE_RESULTS.md.
+pub const BLOCK_GAS_LIMIT: u64 = 36_000_000;
 pub const TARGET_GAS: u64 = BLOCK_GAS_LIMIT / 2;
 pub const MAX_BLOCK_TXS: usize = 2048;
 /// Canonical bytes of a finalized block, including its certificate.

@@ -1,6 +1,6 @@
 # Shera Blockchain
 
-Shera is a Rust devnet for contracts on edge hardware such as phones. Contracts run on every validator in a small 128-bit integer VM, hold tokens and pay them out. Private templates let a caller prove a state change with a Goldilocks STARK without revealing its inputs. Each transaction carries its own ML-DSA authorization and stays valid until its expiry height.
+Shera is a Rust devnet for contracts on edge hardware such as phones. Contracts run on every validator in a small 128-bit integer VM, hold tokens and pay them out. Private templates let a caller prove a state change with a Goldilocks STARK without revealing its inputs. Each transaction carries its own post-quantum signature, FN-DSA-512 or ML-DSA-44, and stays valid until its expiry height.
 
 ## Run Shera
 
@@ -25,11 +25,11 @@ shera bench --samples 7 --batch-size 512
 
 Measure batch admission and finality across four local validator processes with `cargo run --release --locked --example finality_bench -- --transfers 512` after building the node. The workload reports the time from the first slot to all four nodes observing the certified header.
 
-The ARM64 job in [Shera checks](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/actions/workflows/checks.yml) publishes a `shera-linux-arm64` artifact on pushes. Extract `shera-linux-arm64.tar.gz` to run the prebuilt `shera` node and `shera-light` verifier on ARM64 Linux with glibc.
+The ARM64 job in [Shera checks](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/actions/workflows/checks.yml) publishes a `shera-linux-arm64` artifact for every run. Extract `shera-linux-arm64.tar.gz` to run the prebuilt `shera` node and `shera-light` verifier on ARM64 Linux with glibc.
 
 To measure a single validator and compare full block replay with light sync, run `python3 scripts/edge_profile.py target/release/shera target/release/shera-light` on Linux with GNU `time` installed.
 
-For a reproducible phone workload, see the [50-block measurements](EDGE_RESULTS.md). They report wallet preparation time, admission, finality, memory and storage.
+For a reproducible phone workload, see the [50-block measurements](EDGE_RESULTS.md). They report wallet preparation time, admission, finality, memory and storage. The same page shows four validators on simulated links: with 4G links they finalized 235 transfers per second in a median 1.2 seconds, and with unshaped links 1,970 per second in 0.44 seconds.
 
 ## How it works
 
@@ -38,8 +38,8 @@ For a reproducible phone workload, see the [50-block measurements](EDGE_RESULTS.
 - **STARKs.** Plonky3 provides hiding FRI commitments over Goldilocks. Full validators verify template proofs using the authenticated key and public statement. They check transaction signatures, nonces, gas and state changes separately. Token transfers use checked integer arithmetic and carry no proof.
 - **Ledger.** SQLite WAL stores canonical postcard bodies and receipts, separate certified headers and immutable Merkle tries. Repeated writes to one balance produce a single final leaf for the block. SHERA begins with 100 million coins and 18 decimal places. Checked integer balances support custom assets. Base fees burn SHERA, proposers receive tips and template registrations fund the maintenance account.
 - **Finality.** A weighted validator set runs two voting phases. In a staked devnet, any funded wallet can bond a validator key and enter the next epoch election. A precommit certificate requires more than two thirds of voting power. Validators persist votes and locks and can retry with a different proposer in a later round, which starts after about two seconds on a fast network.
-- **Edge networking.** Nodes exchange canonical binary bodies. An idle chain finalizes a heartbeat block once a minute instead of one every slot. Light clients skip to committee handoffs. A new node can join from a verified snapshot, a node with a history window keeps its database bounded, and a validator behind carrier NAT can take part through a relay hub.
-- **Wallets and credentials.** ML-DSA-44 authenticates wallets, validators and credential issuers. A wallet can adopt a threshold key policy and a circuit-based spending rule. A holder can prove an issuer-attested age threshold while keeping the birth date and salt out of the presentation.
+- **Edge networking.** Nodes exchange canonical binary bodies. Each node forwards the transactions it receives to every peer once, and a proposal names its transactions by identifier, so each validator receives each transaction about once. An idle chain finalizes a heartbeat block once a minute instead of one every slot. Light clients skip to committee handoffs. A new node can join from a verified snapshot, a node with a history window keeps its database bounded, and a validator behind carrier NAT can take part through a relay hub.
+- **Wallets and credentials.** FN-DSA-512 or ML-DSA-44 authenticates wallets, validators and credential issuers. New keys use FN-DSA-512, whose 666-byte signatures make a transfer about 825 bytes. A wallet can adopt a threshold key policy and a circuit-based spending rule. A holder can prove an issuer-attested age threshold while keeping the birth date and salt out of the presentation.
 
 ## Edge verification
 
@@ -59,7 +59,7 @@ Use the [CLI guide](CLI_GUIDE.md) to create a shared genesis and one database pe
 
 Before a deployment, run the four-validator smoke test with both release binaries. It exercises proposer failover, independent replay, light sync, stake enrollment and a committee change. Check the node logs, the certified height on every peer, free space including the SQLite WAL, and the age of any light checkpoint. The [protocol notes](PROTOCOL.md) describe the trust assumptions and storage formats.
 
-This is an experimental devnet for test assets. The signature scheme is [ML-DSA-44](https://csrc.nist.gov/pubs/fips/204/final). Independent security review of the implementation, circuit soundness and consensus remains open.
+This is an experimental devnet for test assets. The signature schemes are [ML-DSA-44](https://csrc.nist.gov/pubs/fips/204/final) and FN-DSA-512, whose NIST standard, FIPS 206, is not yet published. The node pins one FN-DSA implementation, so its keys stay valid on this chain whatever the final standard says. Independent security review of the implementation, circuit soundness and consensus remains open.
 
 ## Development scope
 

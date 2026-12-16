@@ -16,17 +16,20 @@ Protocol 4 targets phones and single-board computers as full validators. Validat
 | Gas measured on an ARM64 phone | Initial weights kept, see EDGE_RESULTS.md |
 | Smaller private-call proofs | Implemented |
 | Contracts read private template cells | Implemented |
+| Transaction gossip and proposals by transaction identifier | Implemented |
+| FN-DSA-512 signatures beside ML-DSA-44 | Implemented, pending FIPS 206 |
+| Four validators on simulated Wi-Fi and 4G links | Measured in CI, see EDGE_RESULTS.md |
 | Slashing, rewards | Open |
 
 ## Encoding and identifiers
 
-Every consensus structure is encoded with [postcard](https://postcard.jamesmunk.ooo/) 1.x in its Rust field order. Integers are unsigned LEB128 varints, including `u128` amounts. A 32-byte identifier is 32 raw bytes. Signatures, public keys and proofs are length-prefixed byte strings. Options carry a one-byte tag. Enums carry their variant index as a varint followed by their fields. Maps are ordered by key.
+Every consensus structure is encoded with [postcard](https://postcard.jamesmunk.ooo/) 1.x in its Rust field order. Integers are unsigned LEB128 varints, including `u128` amounts. A 32-byte identifier is 32 raw bytes. Signatures, public keys and proofs are length-prefixed byte strings. The length of a key or signature names its scheme: an ML-DSA-44 key is 1,312 bytes and its signature 2,420, and an FN-DSA-512 key is 897 bytes and its signature 666. No other lengths decode. Options carry a one-byte tag. Enums carry their variant index as a varint followed by their fields. Maps are ordered by key.
 
 A digest is `BLAKE3-derive-key(domain)` over the little-endian 64-bit length and the postcard bytes of the value. Each structure has its own domain string, such as `Shera v4 block header` or `Shera v4 transaction intent`.
 
 Human interfaces use JSON. In JSON an identifier is lowercase `0x` hex, an amount is a decimal string, signatures and public keys are unpadded base64 and proofs are hex. Enums use the variant name as the key, for example `{"Send": {...}}`. JSON never enters a hash.
 
-Block size is measured in canonical bytes. A block holds at most 4 MiB, 1,024 transactions and 30 million gas.
+Block size is measured in canonical bytes. A block holds at most 4 MiB, 2,048 transactions and 30 million gas.
 
 ## Genesis, blocks and finality
 
@@ -38,6 +41,8 @@ A proposal needs prevotes from more than two thirds of voting power, and a preco
 
 A proposer with no pending transaction and no lock waits for an idle interval, 60 seconds by default, before it finalizes an empty heartbeat block. Staking epochs therefore advance on an idle chain without a header every slot.
 
+A node forwards each transaction that enters its pending pool from a client or a local wallet to every peer once. It never forwards a transaction it received from a peer. It retries a peer that missed a send after a delay that doubles up to 30 seconds, and offers again, after a second, what a peer's full pool refused. A proposer takes pending transactions in order of their depth in each sender's queue, so a sender's nonces run in order even when gossip delivered them out of order. It first sends anything still queued, then sends its proposal with the block's transactions replaced by their intent identifiers. Each validator rebuilds the block from its own pending pool. A validator that lacks a transaction, or holds a different copy of one, answers with the missing positions and receives the full proposal. Later phases name the cached proposal, so each validator receives each transaction about once.
+
 ## Transactions
 
 ```text
@@ -45,11 +50,11 @@ Intent { chain, sender, nonce, expires, gas_limit, fee_cap, tip, action }
 SignedTx { intent, approvals, action_proof, policy_proof }
 ```
 
-`chain` is the genesis digest. `expires` is the last height that may include the transaction. A node admits a transaction when the chain matches, its nonce is within 1,024 of the account nonce, `expires` is at least the next height and at most 1,024 heights ahead, the fee cap covers the next base fee and the signatures verify. Admitted transactions stay pending across blocks. A node drops a pending transaction once it is included, its nonce is used or it expires.
+`chain` is the genesis digest. `expires` is the last height that may include the transaction. A node admits a transaction when the chain matches, its nonce is within 2,048 of the account nonce, `expires` is at least the next height and at most 1,024 heights ahead, the fee cap covers the next base fee and the signatures verify. Admitted transactions stay pending across blocks. A node drops a pending transaction once it is included, its nonce is used or it expires. A pending pool holds up to 8,192 transactions and 32 MiB. When it is full it still admits a sender's next transaction, or one that fills a gap below the sender's queued transactions, up to a quarter more, so queued transactions can always run and the pool drains.
 
 A transaction does not name a parent block or state root. A wallet can sign offline and submit to any node until expiry. The nonce prevents replay, and the chain identifier prevents replay on another network.
 
-The authorization message is the digest of the intent digest, the action proof and the policy proof hash. Every approval signs it with ML-DSA-44. A wallet without a policy has one key whose fingerprint derives its address. A wallet policy lists up to eight keys, a threshold and an optional private template that must accept the intent.
+The authorization message is the digest of the intent digest, the action proof and the policy proof hash. Every approval signs it with ML-DSA-44 (FIPS 204) or FN-DSA-512 (Falcon). A key's fingerprint hashes its bytes under a domain for its scheme, so the two schemes never share an identifier. An FN-DSA-512 signature cuts a transfer from about 2,580 to about 825 bytes. NIST has not yet published FIPS 206, so the node pins one FN-DSA implementation and a final standard would arrive as a third scheme rather than a change to this one. Wallets and validators can use either scheme on the same chain. Validators sign consensus votes with the same key types. A wallet without a policy has one key whose fingerprint derives its address. A wallet policy lists up to eight keys, a threshold and an optional private template that must accept the intent.
 
 ### Validity and failure
 

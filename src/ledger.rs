@@ -62,6 +62,18 @@ const PRUNE_INTERVAL: u64 = 1024;
 const PENDING_LIMIT: i64 = 8192;
 const PENDING_BYTES: i64 = 32 * 1024 * 1024;
 
+/// How a wallet signs a batch.
+#[derive(Clone, Copy, Debug)]
+pub struct BatchOptions {
+    /// Heights until the transactions expire.
+    pub lifetime: u64,
+    /// Most transactions in the batch. A batch of at most one block must
+    /// also fit one block's bytes.
+    pub limit: usize,
+    /// Fee cap per gas. `None` uses twice the next base fee.
+    pub fee_cap: Option<Amount>,
+}
+
 /// One contract call in a signed batch. The caller supplies wallet indices,
 /// never wallet names or secret key paths.
 #[derive(Deserialize)]
@@ -1083,8 +1095,7 @@ impl Ledger {
         keys: &[SigningKey],
         calls: Vec<ContractCall>,
         gas_limit: u64,
-        lifetime: u64,
-        limit: usize,
+        options: BatchOptions,
     ) -> Result<Vec<SignedTx>> {
         let actions = calls
             .into_iter()
@@ -1098,7 +1109,7 @@ impl Ledger {
                 (call.signer, action, gas_limit)
             })
             .collect();
-        self.sign_actions(keys, actions, lifetime, limit)
+        self.sign_actions(keys, actions, options)
     }
     /// Sign actions from several local keys, each a signer index, an action
     /// and a gas limit. Nonces continue from each sender's account and
@@ -1109,17 +1120,24 @@ impl Ledger {
         &self,
         keys: &[SigningKey],
         actions: Vec<(usize, Action, u64)>,
-        lifetime: u64,
-        limit: usize,
+        options: BatchOptions,
     ) -> Result<Vec<SignedTx>> {
+        let BatchOptions {
+            lifetime,
+            limit,
+            fee_cap,
+        } = options;
         ensure!((1..=limit).contains(&actions.len()), "invalid batch size");
         let head = self.head()?;
         let tree = Trie::new(&self.db);
-        let fee_cap = Amount(
-            head.child_fee()?
-                .checked_mul(2)
-                .context("fee cap overflow")?,
-        );
+        let fee_cap = match fee_cap {
+            Some(cap) => cap,
+            None => Amount(
+                head.child_fee()?
+                    .checked_mul(2)
+                    .context("fee cap overflow")?,
+            ),
+        };
         let expires = head
             .height
             .checked_add(lifetime.clamp(1, MAX_LIFETIME))
@@ -1729,8 +1747,14 @@ fn remember_vote(db: &Connection, height: i64, round: u32, phase: Phase, hash: I
     )?;
     Ok(())
 }
+/// Pending transactions for a proposal. Each sender's transactions come in
+/// nonce order, and senders take turns by queue depth, so one pass in block
+/// order includes a run of nonces that gossip delivered out of order.
 fn pending(db: &Connection) -> Result<Vec<SignedTx>> {
-    let mut statement = db.prepare("SELECT bytes FROM pending ORDER BY seq")?;
+    let mut statement = db.prepare(
+        "SELECT p.bytes FROM pending p ORDER BY \
+         p.nonce - (SELECT MIN(q.nonce) FROM pending q WHERE q.sender = p.sender), p.seq",
+    )?;
     let mut rows = statement.query([])?;
     let mut txs = Vec::new();
     let mut bytes = 0;

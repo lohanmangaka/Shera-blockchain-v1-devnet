@@ -297,6 +297,10 @@ struct BatchArgs {
     /// Export each transaction as hex of its canonical bytes instead of JSON.
     #[arg(long, requires = "out")]
     encoded: bool,
+    /// Maximum gas price in gwei for every transaction. Defaults to twice
+    /// the next base fee. A sender pays only the base fee and any tip.
+    #[arg(long)]
+    gas_price: Option<String>,
 }
 
 /// One transfer in a send-batch file. The amount is in whole token units.
@@ -323,6 +327,17 @@ impl BatchArgs {
         } else {
             MAX_BLOCK_TXS
         }
+    }
+    fn options(&self, lifetime: u64) -> Result<ledger::BatchOptions> {
+        Ok(ledger::BatchOptions {
+            lifetime,
+            limit: self.limit(),
+            fee_cap: self
+                .gas_price
+                .as_deref()
+                .map(|price| parse_units(price, 9).map(Amount))
+                .transpose()?,
+        })
     }
     fn keys(&self, app: &App) -> Result<Vec<SigningKey>> {
         if self.from.is_empty() {
@@ -1180,8 +1195,7 @@ pub fn run() -> Result<()> {
                 &batch.keys(&app)?,
                 calls,
                 gas_limit,
-                expires_in,
-                batch.limit(),
+                batch.options(expires_in)?,
             )?;
             batch.deliver(txs)
         }
@@ -1208,7 +1222,7 @@ pub fn run() -> Result<()> {
                 actions.push((t.signer, action, gas));
             }
             let txs =
-                ledger.sign_actions(&batch.keys(&app)?, actions, expires_in, batch.limit())?;
+                ledger.sign_actions(&batch.keys(&app)?, actions, batch.options(expires_in)?)?;
             batch.deliver(txs)
         }
         Command::Template { command } => match command {

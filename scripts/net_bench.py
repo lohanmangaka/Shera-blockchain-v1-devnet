@@ -305,8 +305,10 @@ def bench(args):
         transfers = [{"signer": j % args.senders, "to": sink, "amount": "0.000001"} for j in range(total)]
         signed_path = state / "signed.json"
         signing_started = time.monotonic()
+        # A high fee cap keeps a rising base fee from pricing out the load, so
+        # runs measure capacity up to the gas limit. Senders pay only the base fee.
         ids = sign_transfers("load", transfers, names, "--out", signed_path, "--encoded",
-                             "--expires-in", 1000)
+                             "--expires-in", 1000, "--gas-price", 100000)
         signing_seconds = time.monotonic() - signing_started
         encoded = [bytes.fromhex(h) for h in json.loads(signed_path.read_text())]
         if len(encoded) != total or len(ids) != total:

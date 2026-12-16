@@ -403,14 +403,13 @@ fn pending_transactions_survive_blocks_until_included_used_or_expired() {
     assert_eq!(pending[0].intent.nonce, 1);
     assert!(l.enqueue(&short).is_err());
 
-    // Nonce 1 arrived first. The proposer skips it until nonce 0 is final.
+    // Nonce 1 arrived first. The proposer orders a sender's transactions by
+    // nonce, so one block includes both.
     l.enqueue(&signed(&l, 0, head + 10, 5)).unwrap();
     let first = finalize(&mut l, &v);
-    assert_eq!(first.transactions.len(), 1);
+    assert_eq!(first.transactions.len(), 2);
     assert_eq!(first.transactions[0].intent.nonce, 0);
-    assert_eq!(l.pending().unwrap().len(), 1);
-    let second = finalize(&mut l, &v);
-    assert_eq!(second.transactions[0].intent.nonce, 1);
+    assert_eq!(first.transactions[1].intent.nonce, 1);
     assert!(l.pending().unwrap().is_empty());
     assert_eq!(l.balance(wallet(&bob), NATIVE).unwrap(), 7);
 }
@@ -427,13 +426,22 @@ fn an_exported_batch_spans_blocks_with_consecutive_nonces() {
             .collect()
     };
     let signers = std::slice::from_ref(&alice);
+    let options = |limit| ledger::BatchOptions {
+        lifetime: 64,
+        limit,
+        fee_cap: None,
+    };
     // A batch for one submission holds at most one block of transactions.
     assert!(
-        l.sign_actions(signers, transfers(MAX_BLOCK_TXS + 1), 64, MAX_BLOCK_TXS)
-            .is_err()
+        l.sign_actions(
+            signers,
+            transfers(MAX_BLOCK_TXS + 1),
+            options(MAX_BLOCK_TXS)
+        )
+        .is_err()
     );
     let batch = l
-        .sign_actions(signers, transfers(1_100), 64, 100_000)
+        .sign_actions(signers, transfers(1_100), options(100_000))
         .unwrap();
     assert_eq!(batch.len(), 1_100);
     assert!(

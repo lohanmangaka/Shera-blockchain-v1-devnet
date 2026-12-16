@@ -1071,15 +1071,35 @@ impl Ledger {
         calls: Vec<ContractCall>,
         gas_limit: u64,
         lifetime: u64,
+        limit: usize,
     ) -> Result<Vec<SignedTx>> {
-        ensure!(
-            (1..=MAX_BLOCK_TXS).contains(&calls.len()),
-            "invalid batch size"
-        );
-        ensure!(
-            gas_limit <= BLOCK_GAS_LIMIT,
-            "gas limit exceeds the block limit"
-        );
+        let actions = calls
+            .into_iter()
+            .map(|call| {
+                let action = Action::Invoke {
+                    contract,
+                    args: call.args,
+                    accounts: call.accounts,
+                    deposits: call.deposits,
+                };
+                (call.signer, action, gas_limit)
+            })
+            .collect();
+        self.sign_actions(keys, actions, lifetime, limit)
+    }
+    /// Sign actions from several local keys, each a signer index, an action
+    /// and a gas limit. Nonces continue from each sender's account and
+    /// pending transactions. A batch of at most one block must also fit one
+    /// block's bytes. A larger limit is for exports that are submitted in
+    /// parts.
+    pub fn sign_actions(
+        &self,
+        keys: &[SigningKey],
+        actions: Vec<(usize, Action, u64)>,
+        lifetime: u64,
+        limit: usize,
+    ) -> Result<Vec<SignedTx>> {
+        ensure!((1..=limit).contains(&actions.len()), "invalid batch size");
         let head = self.head()?;
         let tree = Trie::new(&self.db);
         let fee_cap = Amount(
@@ -1097,10 +1117,14 @@ impl Ledger {
             include_key: bool,
         }
         let mut signers: HashMap<Id, Signer> = HashMap::new();
-        let mut batch = Vec::with_capacity(calls.len());
-        let mut signing = Vec::with_capacity(calls.len());
-        for call in calls {
-            let key = keys.get(call.signer).context("unknown signer index")?;
+        let mut batch = Vec::with_capacity(actions.len());
+        let mut signing = Vec::with_capacity(actions.len());
+        for (index, action, gas_limit) in actions {
+            ensure!(
+                gas_limit <= BLOCK_GAS_LIMIT,
+                "gas limit exceeds the block limit"
+            );
+            let key = keys.get(index).context("unknown signer index")?;
             let key_id = public(key);
             let sender = address(key_id);
             let signer = match signers.entry(sender) {
@@ -1128,12 +1152,6 @@ impl Ledger {
                     entry.insert(Signer { nonce, include_key })
                 }
             };
-            let action = Action::Invoke {
-                contract,
-                args: call.args,
-                accounts: call.accounts,
-                deposits: call.deposits,
-            };
             action.validate_shape()?;
             batch.push(SignedTx {
                 intent: Intent {
@@ -1154,7 +1172,12 @@ impl Ledger {
             signing.push((key, signer.include_key));
         }
         drop(tree);
-        sign_ordered_batch(&mut batch, &signing, body_budget())?;
+        let budget = if limit > MAX_BLOCK_TXS {
+            usize::MAX
+        } else {
+            body_budget()
+        };
+        sign_ordered_batch(&mut batch, &signing, budget)?;
         Ok(batch)
     }
 
@@ -1608,8 +1631,7 @@ fn sign_ordered_batch(
 }
 
 fn parallel_batch(count: usize) -> bool {
-    (32..=MAX_BLOCK_TXS).contains(&count)
-        && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+    count >= 32 && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
 }
 
 fn vote_at(db: &Connection, height: i64, round: u32, phase: Phase) -> Result<Option<Id>> {

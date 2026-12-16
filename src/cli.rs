@@ -13,8 +13,9 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use crt_zkvm::{
     auth::SigningKey,
     chain::{
-        Action, Approval, BLOCK_GAS_LIMIT, Deposit, Genesis, Intent, Kind, MAX_LIFETIME,
-        MAX_TX_BYTES, PROOF_GAS, Policy, Receipt, RoundProposal, SignedTx, Status, Validator,
+        Action, Approval, BLOCK_GAS_LIMIT, Deposit, Genesis, Intent, Kind, MAX_BLOCK_TXS,
+        MAX_LIFETIME, MAX_TX_BYTES, PROOF_GAS, Policy, Receipt, RoundProposal, SignedTx, Status,
+        Validator,
     },
     circuit::{self, MAX_SOURCE},
     contract,
@@ -24,8 +25,8 @@ use crt_zkvm::{
     proof::{self, MAX_PROOF, VerificationKey},
     staking::{self, DEFAULT_WITHDRAWAL_MS, StakeRules},
     types::{
-        Amount, Id, NATIVE, SUPPLY, UNIT, address, decode, format_units, parse_units, public,
-        read_json, read_limited, valid_name,
+        Amount, Id, NATIVE, SUPPLY, UNIT, address, decode, encode, format_units, parse_units,
+        public, read_json, read_limited, valid_name,
     },
     wallet::{self, DEFAULT, FAUCET, Keys, TREASURY, VALIDATOR},
 };
@@ -33,6 +34,10 @@ use serde::{Deserialize, Serialize};
 
 const SMALL: usize = 256 * 1024;
 const GENESIS_LIMIT: usize = 1024 * 1024;
+/// Batch files of calls or transfers.
+const BATCH_FILE: usize = 32 * 1024 * 1024;
+/// An exported batch is submitted in parts, so it may span many blocks.
+const MAX_EXPORT_TXS: usize = 100_000;
 const PROOF_JSON: usize = MAX_PROOF * 2 + 8192;
 
 #[derive(Parser)]
@@ -149,6 +154,14 @@ enum Command {
         #[command(flatten)]
         batch: BatchArgs,
     },
+    /// Sign many transfers from several wallets and submit or export them.
+    SendBatch {
+        /// Heights until the signed transfers expire.
+        #[arg(long, default_value_t = 128)]
+        expires_in: u64,
+        #[command(flatten)]
+        batch: BatchArgs,
+    },
     /// Inspect the circuit registry.
     Template {
         #[command(subcommand)]
@@ -230,6 +243,10 @@ struct DevnetArgs {
     /// phones behind carrier NAT would be.
     #[arg(long, default_value_t = 0)]
     relayed: usize,
+    /// Listen address of every validator, or one per validator in order.
+    /// Ports still count up from the base port. Defaults to 127.0.0.1.
+    #[arg(long)]
+    host: Vec<Ipv4Addr>,
 }
 #[derive(Subcommand)]
 enum StakeCommand {
@@ -262,7 +279,7 @@ enum StakeCommand {
 
 #[derive(Args)]
 struct BatchArgs {
-    /// JSON array of contract calls. Signer indexes the --from list.
+    /// JSON array of contract calls or transfers. Signer indexes the --from list.
     file: PathBuf,
     #[arg(long)]
     from: Vec<String>,
@@ -270,9 +287,36 @@ struct BatchArgs {
     out: Option<PathBuf>,
     #[arg(long)]
     peer: Option<String>,
+    /// Export each transaction as hex of its canonical bytes instead of JSON.
+    #[arg(long, requires = "out")]
+    encoded: bool,
+}
+
+/// One transfer in a send-batch file. The amount is in whole token units.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Transfer {
+    #[serde(default)]
+    signer: usize,
+    to: String,
+    amount: String,
+    #[serde(default = "native_symbol")]
+    token: String,
+}
+fn native_symbol() -> String {
+    NATIVE.to_owned()
 }
 
 impl BatchArgs {
+    /// A submission holds at most one block. An export can hold more, with
+    /// consecutive nonces, for a client that submits it in parts.
+    fn limit(&self) -> usize {
+        if self.out.is_some() {
+            MAX_EXPORT_TXS
+        } else {
+            MAX_BLOCK_TXS
+        }
+    }
     fn keys(&self, app: &App) -> Result<Vec<SigningKey>> {
         if self.from.is_empty() {
             return Ok(vec![app.keys.load(DEFAULT)?]);
@@ -285,7 +329,15 @@ impl BatchArgs {
             .map(|tx| tx.intent.id())
             .collect::<Result<Vec<_>>>()?;
         if let Some(path) = self.out {
-            write_json(&path, &batch)?;
+            if self.encoded {
+                let encoded = batch
+                    .iter()
+                    .map(|tx| encode(tx).map(hex::encode))
+                    .collect::<Result<Vec<_>>>()?;
+                write_json(&path, &encoded)?;
+            } else {
+                write_json(&path, &batch)?;
+            }
         } else {
             let peer = self.peer.context("missing submission peer")?;
             let accepted =
@@ -1112,14 +1164,41 @@ pub fn run() -> Result<()> {
             expires_in,
             batch,
         } => {
-            let calls: Vec<ContractCall> = read_json(&batch.file, GENESIS_LIMIT)?;
+            let calls: Vec<ContractCall> = read_json(&batch.file, BATCH_FILE)?;
             let txs = app.ledger()?.sign_contract_calls(
                 contract,
                 &batch.keys(&app)?,
                 calls,
                 gas_limit,
                 expires_in,
+                batch.limit(),
             )?;
+            batch.deliver(txs)
+        }
+        Command::SendBatch { expires_in, batch } => {
+            let transfers: Vec<Transfer> = read_json(&batch.file, BATCH_FILE)?;
+            let ledger = app.ledger()?;
+            let mut decimals = BTreeMap::new();
+            let mut actions = Vec::with_capacity(transfers.len());
+            for t in transfers {
+                let places = match decimals.get(&t.token) {
+                    Some(&places) => places,
+                    None => {
+                        let places = ledger.token(&t.token)?.decimals;
+                        decimals.insert(t.token.clone(), places);
+                        places
+                    }
+                };
+                let action = Action::Send {
+                    to: app.keys.resolve(&t.to)?,
+                    amount: Amount(parse_units(&t.amount, places)?),
+                    symbol: t.token,
+                };
+                let gas = action.gas(None, false)?;
+                actions.push((t.signer, action, gas));
+            }
+            let txs =
+                ledger.sign_actions(&batch.keys(&app)?, actions, expires_in, batch.limit())?;
             batch.deliver(txs)
         }
         Command::Template { command } => match command {
@@ -1383,6 +1462,7 @@ fn devnet(args: DevnetArgs) -> Result<()> {
         retain_blocks,
         idle_ms,
         relayed,
+        host,
     } = args;
     let dir = &directory;
     let interval = if let Some(seconds) = block_seconds {
@@ -1401,6 +1481,18 @@ fn devnet(args: DevnetArgs) -> Result<()> {
         relayed < count,
         "the first validator must be reachable to relay"
     );
+    ensure!(
+        host.len() <= 1 || host.len() == count,
+        "give one --host for every validator or one per validator"
+    );
+    let host_of = |i: usize| {
+        IpAddr::V4(
+            host.get(i)
+                .or(host.first())
+                .copied()
+                .unwrap_or(Ipv4Addr::LOCALHOST),
+        )
+    };
     ensure!(
         (50..=3_600_000).contains(&interval),
         "block interval must be between 50 and 3600000 milliseconds"
@@ -1437,12 +1529,12 @@ fn devnet(args: DevnetArgs) -> Result<()> {
     };
     let mut nodes = Vec::new();
     let mut pubs = Vec::new();
-    let hub = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port);
+    let hub = SocketAddr::new(host_of(0), base_port);
     for i in 0..count {
         let root = dir.join(format!("node-{i}"));
         fs::create_dir(&root)?;
         let db = root.join("shera.db");
-        let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port + i as u16);
+        let bind = SocketAddr::new(host_of(i), base_port + i as u16);
         let key = Keys::for_db(&db).create(VALIDATOR)?;
         // A relayed validator announces the hub and never receives connections.
         let announced = if i >= count - relayed { hub } else { bind };
@@ -1680,7 +1772,7 @@ fn identity_command(app: &App, command: IdentityCommand) -> Result<()> {
 fn bench(samples: usize, batch_size: usize) -> Result<()> {
     ensure!((1..=100).contains(&samples), "samples must be in 1..=100");
     ensure!(
-        (1..=crt_zkvm::chain::MAX_BLOCK_TXS).contains(&batch_size),
+        (1..=MAX_BLOCK_TXS).contains(&batch_size),
         "batch size outside protocol bounds"
     );
     let src = "READ r0\nLOAD r1 priv0\nRANGE_CHECK r1 16\nADD r0 r0 r1\nWRITE r0\nHALT\n";

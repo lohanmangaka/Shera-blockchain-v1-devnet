@@ -30,14 +30,47 @@ jobs:
           python3 scripts/amm_bench.py target/release/shera --blocks 3 --swaps-per-block 48 --block-ms 100 --state-dir target/amm-smoke
           python3 scripts/amm_bench.py target/release/shera --blocks 3 --swaps-per-block 33 --block-ms 100 --retain-blocks 2 --state-dir target/amm-retain
       - name: Package ARM64 executables
-        if: matrix.runner == 'ubuntu-24.04-arm' && github.event_name == 'push'
+        if: matrix.runner == 'ubuntu-24.04-arm'
         run: tar -czf shera-linux-arm64.tar.gz -C target/release shera shera-light
       - uses: actions/upload-artifact@v4
-        if: matrix.runner == 'ubuntu-24.04-arm' && github.event_name == 'push'
+        if: matrix.runner == 'ubuntu-24.04-arm'
         with:
           name: shera-linux-arm64
           path: shera-linux-arm64.tar.gz
           if-no-files-found: error
+  network:
+    # Four validators in separate network namespaces, each behind a link
+    # shaped like a wired network, Wi-Fi or a 4G phone.
+    needs: validate
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: shera-linux-arm64
+      - run: tar -xzf shera-linux-arm64.tar.gz
+      - name: Load the link emulator
+        run: |
+          sudo modprobe sch_netem || {
+            sudo apt-get update -q
+            sudo apt-get install -yq "linux-modules-extra-$(uname -r)"
+            sudo modprobe sch_netem
+          }
+      - name: Measure validators on simulated links
+        run: |
+          mkdir -p net-results
+          for run in lan:500 lan:1000 wifi:250 wifi:500 4g:100 4g:250; do
+            profile="${run%%:*}" tps="${run##*:}"
+            sudo python3 scripts/net_bench.py ./shera --validators 4 --profile "$profile" --tps "$tps" \
+              --seconds 20 --block-ms 500 --out "net-results/$profile-$tps.json" > /dev/null
+          done
+          python3 scripts/net_bench.py --summarize net-results/*.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: network-results
+          path: net-results
+          if-no-files-found: ignore
   recursion:
     runs-on: ubuntu-latest
     steps:

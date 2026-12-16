@@ -15,7 +15,7 @@ use crt_zkvm::{
     chain::{
         Action, Approval, BLOCK_GAS_LIMIT, Deposit, Genesis, Intent, Kind, MAX_BLOCK_TXS,
         MAX_LIFETIME, MAX_TX_BYTES, PROOF_GAS, Policy, Receipt, RoundProposal, SignedTx, Status,
-        Validator,
+        Validator, scheme_gas,
     },
     circuit::{self, MAX_SOURCE},
     contract,
@@ -919,7 +919,10 @@ impl App {
         let policy = info.policy.as_ref().is_some_and(|p| p.template.is_some());
         intent.gas_limit = match tx.gas_limit {
             Some(limit) => limit,
-            None => estimate_gas(&ledger, &intent, policy)?,
+            // Each ML-DSA-44 signer adds the cost of its signature.
+            None => (estimate_gas(&ledger, &intent, policy)?
+                + keys.iter().map(|k| scheme_gas(k.scheme())).sum::<u64>())
+            .min(BLOCK_GAS_LIMIT),
         };
         let signers: Vec<_> = keys.iter().collect();
         let envelope = ledger.prove_transaction(intent, &signers, &witness, &policy_witness)?;
@@ -1861,7 +1864,7 @@ fn bench(samples: usize, batch_size: usize, scheme: Scheme) -> Result<()> {
                     sender: sender_addr,
                     nonce: nonce + i as u64,
                     expires,
-                    gas_limit: 21_000,
+                    gas_limit: 21_000 + scheme_gas(scheme),
                     fee_cap,
                     tip: Amount(0),
                     action: Action::Send {

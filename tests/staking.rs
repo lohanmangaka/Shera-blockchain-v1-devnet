@@ -4,7 +4,7 @@ use crt_zkvm::{
     auth::SigningKey,
     chain::{
         Action, Block, CertifiedHeader, Genesis, Intent, Phase, PrecommitRequest,
-        PrevoteCertificate, VERSION, Validator,
+        PrevoteCertificate, VERSION, Validator, scheme_gas,
     },
     ledger::Ledger,
     light::LightClient,
@@ -57,7 +57,7 @@ fn queue(ledger: &mut Ledger, owner: &SigningKey, action: Action) -> Id {
         sender,
         nonce: ledger.next_nonce(sender).unwrap(),
         expires: ledger.head().unwrap().height + 64,
-        gas_limit: 41_000,
+        gas_limit: 41_000 + scheme_gas(owner.scheme()),
         fee_cap: Amount(GWEI),
         tip: Amount(0),
         action,

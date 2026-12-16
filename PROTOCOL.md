@@ -13,7 +13,7 @@ Protocol 4 targets phones and single-board computers as full validators. Validat
 | Calls between contracts | Implemented |
 | Header skipping for light clients, adaptive rounds, canonical wire | Implemented |
 | Certificate and trie pruning, snapshot sync, relays for validators behind NAT | Implemented |
-| Gas measured on an ARM64 phone | Initial weights kept, see EDGE_RESULTS.md |
+| Gas measured on an ARM64 phone | 30 million target, 22,000 extra per ML-DSA-44 signature, see EDGE_RESULTS.md |
 | Smaller private-call proofs | Implemented |
 | Contracts read private template cells | Implemented |
 | Transaction gossip and proposals by transaction identifier | Implemented |
@@ -29,7 +29,7 @@ A digest is `BLAKE3-derive-key(domain)` over the little-endian 64-bit length and
 
 Human interfaces use JSON. In JSON an identifier is lowercase `0x` hex, an amount is a decimal string, signatures and public keys are unpadded base64 and proofs are hex. Enums use the variant name as the key, for example `{"Send": {...}}`. JSON never enters a hash.
 
-Block size is measured in canonical bytes. A block holds at most 4 MiB, 2,048 transactions and 36 million gas.
+Block size is measured in canonical bytes. A block holds at most 4 MiB, 2,048 transactions and 60 million gas.
 
 ## Genesis, blocks and finality
 
@@ -62,7 +62,7 @@ A proposer can include a transaction only if it is valid at that position in the
 
 - the chain identifier, nonce and expiry are correct,
 - the approvals satisfy the sender's policy and any policy proof verifies,
-- the gas limit covers the action's intrinsic gas and fits the block,
+- the gas limit covers the action's intrinsic gas, including 22,000 for each ML-DSA-44 signature, and fits the block,
 - the fee cap is at least the block base fee, and
 - the sender's SHERA covers `fee_cap × gas_limit` plus any SHERA the action moves or burns.
 
@@ -78,7 +78,7 @@ Receipt { hash, height, sender, status, gas_used, fee, burned, output, events, p
 
 ## Fees and gas
 
-The block limit is 36 million gas with an 18 million target. On the test phone a full-target block of ML-DSA-44 swaps takes a median half second of validator processing, and one of FN-DSA-512 swaps about 0.3 seconds. The base fee moves toward the target by at most one eighth per block, with a minimum of one gwei. The base fee burns. The proposer receives the priority fee, limited by the fee cap. Registering a template or token costs one SHERA, 80 percent burned and the rest paid to the maintenance address.
+The block limit is 60 million gas with a 30 million target. On the test phone a full-target block takes about half a second of validator processing, whether it holds 936 FN-DSA-512 swaps or 555 ML-DSA-44 swaps. The base fee moves toward the target by at most one eighth per block, with a minimum of one gwei. The base fee burns. The proposer receives the priority fee, limited by the fee cap. Registering a template or token costs one SHERA, 80 percent burned and the rest paid to the maintenance address.
 
 | Action | Gas |
 | --- | --- |
@@ -89,6 +89,7 @@ The block limit is 36 million gas with an 18 million target. On the test phone a
 | Private call | 26,700 plus 20,800 per state cell plus 10 per expanded step |
 | Contract call | 21,000 plus metered execution |
 | Wallet policy proof | 5,000 extra |
+| Each ML-DSA-44 signature | 22,000 extra |
 
 Contract execution is metered per instruction and storage operation (see below). On an ARM64 phone a contract swap costs 1.5 to 1.8 times the validator time of a transfer, and the schedule charges 1.53 times as much.
 

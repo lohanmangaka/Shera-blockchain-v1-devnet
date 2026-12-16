@@ -15,6 +15,7 @@ use crt_zkvm::{
     auth::SigningKey,
     chain::{
         Action, Block, CertifiedHeader, Genesis, Header, Intent, MAX_BLOCK_TXS, VERSION, Validator,
+        scheme_gas,
     },
     ledger::Ledger,
     network::{self, agent, get, post},
@@ -106,7 +107,7 @@ fn main() -> Result<()> {
             sender: sender_address,
             nonce: i,
             expires: head.height + 256,
-            gas_limit: 21_000,
+            gas_limit: 21_000 + scheme_gas(sender.scheme()),
             fee_cap: Amount(head.child_fee()?),
             tip: Amount(0),
             action: Action::Send {

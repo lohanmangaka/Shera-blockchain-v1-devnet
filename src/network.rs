@@ -134,7 +134,7 @@ impl Peer {
             request = request.header(VALIDATOR_HEADER, v.to_string());
         }
         let limit = match path {
-            "prevote" | "prevote-ids" | "precommit" | "precommit-ref" => 8192,
+            "prevote" | "prevote-ids" | "prevote-fill" | "precommit" | "precommit-ref" => 8192,
             "commit" | "commit-ref" => 128,
             _ => MAX_ROUND_BYTES,
         };
@@ -223,7 +223,7 @@ struct CertificateMessage {
     votes: Vec<Approval>,
 }
 /// A proposal that names its transactions by intent identifier.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CompactProposal {
     round: u32,
@@ -255,6 +255,68 @@ impl CompactProposal {
             approval: p.approval.clone(),
         })
     }
+}
+/// A compact proposal with the transactions one validator lacked.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FilledProposal {
+    compact: CompactProposal,
+    /// Position in the block and body of each missing transaction.
+    fill: Vec<(u32, SignedTx)>,
+}
+/// The leader's encoding of a [`FilledProposal`], without copies.
+#[derive(Serialize)]
+struct FillRef<'a> {
+    compact: &'a CompactProposal,
+    fill: Vec<(u32, &'a SignedTx)>,
+}
+/// Rebuild a compact proposal from the pending pool and the transactions
+/// sent with it, or name the positions still missing.
+fn rebuild(
+    ledger: &Ledger,
+    compact: CompactProposal,
+    fill: Vec<(u32, SignedTx)>,
+) -> Result<std::result::Result<RoundProposal, Vec<u32>>> {
+    let mut found = ledger.pending_by_ids(&compact.ids)?;
+    for (position, tx) in fill {
+        if let Some(slot) = found.get_mut(position as usize) {
+            *slot = Some(tx);
+        }
+    }
+    // Gossip sent just before the proposal may still be arriving.
+    for _ in 0..4 {
+        if found.iter().all(Option::is_some) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+        let again = ledger.pending_by_ids(&compact.ids)?;
+        for (slot, tx) in found.iter_mut().zip(again) {
+            if slot.is_none() {
+                *slot = tx;
+            }
+        }
+    }
+    let missing: Vec<u32> = found
+        .iter()
+        .enumerate()
+        .filter(|(_, tx)| tx.is_none())
+        .map(|(i, _)| i as u32)
+        .collect();
+    if !missing.is_empty() {
+        return Ok(Err(missing));
+    }
+    let mut block = compact.block;
+    block.transactions = found.into_iter().flatten().collect();
+    // A different copy of a transaction changes the commitment.
+    if block.check_body().is_err() {
+        return Ok(Err((0..block.transactions.len() as u32).collect()));
+    }
+    Ok(Ok(RoundProposal {
+        round: compact.round,
+        block,
+        justification: compact.justification,
+        approval: compact.approval,
+    }))
 }
 /// A validator's answer to a compact proposal.
 #[derive(Serialize, Deserialize)]
@@ -495,7 +557,9 @@ fn body_limit(url: &str) -> usize {
     match url.split('/').nth(2).unwrap_or("") {
         "submit" => MAX_TX_BYTES,
         "submit-batch" | "gossip" => MAX_BLOCK_BYTES,
-        "prevote" | "prevote-ids" | "precommit" | "commit" | "relay" => MAX_ROUND_BYTES,
+        "prevote" | "prevote-ids" | "prevote-fill" | "precommit" | "commit" | "relay" => {
+            MAX_ROUND_BYTES
+        }
         "precommit-ref" | "commit-ref" => MAX_CERT_BYTES,
         "receipts" => 40 * MAX_BLOCK_TXS,
         "nodes" => 40 * IMPORT_BATCH,
@@ -610,42 +674,12 @@ fn route(ledger: &mut Ledger, cx: &Serving<'_>, r: &Incoming) -> Result<Vec<u8>>
         }
         (true, ["", "v1", "prevote-ids"]) => {
             let k = cx.key.context("node has no validator key")?;
-            let compact: CompactProposal = r.parse()?;
-            // Gossip sent just before the proposal may still be arriving.
-            let mut found = ledger.pending_by_ids(&compact.ids)?;
-            for _ in 0..4 {
-                if found.iter().all(Option::is_some) {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(50));
-                found = ledger.pending_by_ids(&compact.ids)?;
-            }
-            let missing: Vec<u32> = found
-                .iter()
-                .enumerate()
-                .filter(|(_, tx)| tx.is_none())
-                .map(|(i, _)| i as u32)
-                .collect();
-            if !missing.is_empty() {
-                return out.body(CompactReply::Missing(missing));
-            }
-            let mut block = compact.block;
-            block.transactions = found.into_iter().flatten().collect();
-            // A different copy of a transaction changes the commitment.
-            if block.check_body().is_err() {
-                let all = (0..block.transactions.len() as u32).collect();
-                return out.body(CompactReply::Missing(all));
-            }
-            let proposal = RoundProposal {
-                round: compact.round,
-                block,
-                justification: compact.justification,
-                approval: compact.approval,
-            };
-            check_clock(ledger, &proposal)?;
-            let vote = ledger.prevote(k, &proposal)?;
-            cx.cache.remember(proposal)?;
-            out.body(CompactReply::Prevote(vote))
+            prevote_compact(ledger, cx, k, r.parse()?, Vec::new(), out)
+        }
+        (true, ["", "v1", "prevote-fill"]) => {
+            let k = cx.key.context("node has no validator key")?;
+            let filled: FilledProposal = r.parse()?;
+            prevote_compact(ledger, cx, k, filled.compact, filled.fill, out)
         }
         (false, ["", "v1", "lock"]) => out.body(ledger.locked()?),
         (true, ["", "v1", "prevote"]) => {
@@ -700,6 +734,25 @@ fn route(ledger: &mut Ledger, cx: &Serving<'_>, r: &Incoming) -> Result<Vec<u8>>
         }
         _ => bail!("unknown RPC route"),
     }
+}
+
+/// Prevote on a compact proposal, or name the transactions this validator lacks.
+fn prevote_compact(
+    ledger: &mut Ledger,
+    cx: &Serving<'_>,
+    key: &SigningKey,
+    compact: CompactProposal,
+    fill: Vec<(u32, SignedTx)>,
+    out: Reply,
+) -> Result<Vec<u8>> {
+    let proposal = match rebuild(ledger, compact, fill)? {
+        Ok(proposal) => proposal,
+        Err(missing) => return out.body(CompactReply::Missing(missing)),
+    };
+    check_clock(ledger, &proposal)?;
+    let vote = ledger.prevote(key, &proposal)?;
+    cx.cache.remember(proposal)?;
+    out.body(CompactReply::Prevote(vote))
 }
 
 /// A signed request to receive another validator's traffic at a hub.
@@ -1187,12 +1240,17 @@ fn tick(
     let proposal = ledger.propose(key, round, time, carry)?;
     let header = &proposal.block.header;
     let reference = ProposalRef::new(&proposal)?;
+    let compact_proposal = CompactProposal::new(&proposal)?;
     let compact = if peers.is_empty() {
         Vec::new()
     } else {
-        encode(&CompactProposal::new(&proposal)?)?
+        encode(&compact_proposal)?
     };
     let full = OnceLock::new();
+    let whole = |peer: &Peer| -> Result<Approval> {
+        let bytes = full.get_or_init(|| encode(&proposal).expect("encoding a bounded proposal"));
+        peer.send(client, "prevote", bytes)
+    };
     let mine = ledger.prevote(key, &proposal)?;
     let prevotes = collect_votes(
         &current,
@@ -1201,14 +1259,26 @@ fn tick(
         Phase::Prevote,
         mine,
         ask_peers(peers, |peer| {
-            match peer.send::<CompactReply>(client, "prevote-ids", &compact)? {
+            let positions = match peer.send::<CompactReply>(client, "prevote-ids", &compact)? {
+                CompactReply::Prevote(vote) => return Ok(vote),
+                CompactReply::Missing(positions) => positions,
+            };
+            // Send only what this validator lacks, or everything when it lacks most.
+            let txs = &proposal.block.transactions;
+            if positions.len() * 2 > txs.len() {
+                return whole(peer);
+            }
+            let fill = positions
+                .iter()
+                .filter_map(|&p| txs.get(p as usize).map(|tx| (p, tx)))
+                .collect();
+            let filled = encode(&FillRef {
+                compact: &compact_proposal,
+                fill,
+            })?;
+            match peer.send::<CompactReply>(client, "prevote-fill", &filled)? {
                 CompactReply::Prevote(vote) => Ok(vote),
-                // A validator without some transactions gets the whole proposal.
-                CompactReply::Missing(_) => {
-                    let bytes = full
-                        .get_or_init(|| encode(&proposal).expect("encoding a bounded proposal"));
-                    peer.send(client, "prevote", bytes)
-                }
+                CompactReply::Missing(_) => whole(peer),
             }
         }),
     )?;

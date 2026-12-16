@@ -39,10 +39,14 @@ jobs:
           path: shera-linux-arm64.tar.gz
           if-no-files-found: error
   network:
-    # Four validators in separate network namespaces, each behind a link
-    # shaped like a wired network, Wi-Fi or a 4G phone.
+    # Each run puts four validators in separate network namespaces, behind
+    # links shaped like a wired network, Wi-Fi or a 4G phone.
     needs: validate
     runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [lan-500, lan-1000, wifi-250, wifi-500, 4g-100, 4g-250]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -56,21 +60,34 @@ jobs:
             sudo apt-get install -yq "linux-modules-extra-$(uname -r)"
             sudo modprobe sch_netem
           }
-      - name: Measure validators on simulated links
+      - name: Measure ${{ matrix.run }}
+        env:
+          RUN: ${{ matrix.run }}
         run: |
-          mkdir -p net-results
-          for run in lan:500 lan:1000 wifi:250 wifi:500 4g:100 4g:250; do
-            profile="${run%%:*}" tps="${run##*:}"
-            sudo python3 scripts/net_bench.py ./shera --validators 4 --profile "$profile" --tps "$tps" \
-              --seconds 20 --block-ms 500 --out "net-results/$profile-$tps.json" > /dev/null
-          done
-          python3 scripts/net_bench.py --summarize net-results/*.json | tee -a "$GITHUB_STEP_SUMMARY"
+          sudo python3 scripts/net_bench.py ./shera --validators 4 --profile "${RUN%-*}" \
+            --tps "${RUN##*-}" --seconds 20 --block-ms 500 --out "net-$RUN.json" > /dev/null
       - uses: actions/upload-artifact@v4
         if: always()
         with:
+          name: network-${{ matrix.run }}
+          path: net-${{ matrix.run }}.json
+          if-no-files-found: ignore
+  network-summary:
+    needs: network
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: network-*
+          merge-multiple: true
+          path: net-results
+      - run: python3 scripts/net_bench.py --summarize net-results/*.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
           name: network-results
           path: net-results
-          if-no-files-found: ignore
   recursion:
     runs-on: ubuntu-latest
     steps:

@@ -53,10 +53,26 @@ CREATE INDEX IF NOT EXISTS pending_expiry ON pending(expires);";
 const DB_VERSION: i64 = 6;
 
 const KEY_CACHE: usize = 64;
+/// Threads that check a batch's signatures before ordered execution.
+const MAX_VERIFY_THREADS: usize = 8;
 /// Nodes with a body window sweep unreachable trie nodes this often.
 const PRUNE_INTERVAL: u64 = 1024;
-const PENDING_LIMIT: i64 = 2048;
+/// About four full blocks. A full pool still takes transactions that let
+/// queued ones run, up to a quarter more.
+const PENDING_LIMIT: i64 = 8192;
 const PENDING_BYTES: i64 = 32 * 1024 * 1024;
+
+/// How a wallet signs a batch.
+#[derive(Clone, Copy, Debug)]
+pub struct BatchOptions {
+    /// Heights until the transactions expire.
+    pub lifetime: u64,
+    /// Most transactions in the batch. A batch of at most one block must
+    /// also fit one block's bytes.
+    pub limit: usize,
+    /// Fee cap per gas. `None` uses twice the next base fee.
+    pub fee_cap: Option<Amount>,
+}
 
 /// One contract call in a signed batch. The caller supplies wallet indices,
 /// never wallet names or secret key paths.
@@ -112,6 +128,15 @@ impl Roots {
 }
 /// A database failure stops the node. Every other action error is a
 /// deterministic failure that the block records and charges.
+/// The pending pool had no room. A peer can offer the transaction again later.
+#[derive(Debug)]
+struct PoolFull;
+impl std::fmt::Display for PoolFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("pending pool is full")
+    }
+}
+impl std::error::Error for PoolFull {}
 fn is_fatal(e: &anyhow::Error) -> bool {
     e.chain().any(|cause| cause.is::<rusqlite::Error>())
 }
@@ -1070,23 +1095,49 @@ impl Ledger {
         keys: &[SigningKey],
         calls: Vec<ContractCall>,
         gas_limit: u64,
-        lifetime: u64,
+        options: BatchOptions,
     ) -> Result<Vec<SignedTx>> {
-        ensure!(
-            (1..=MAX_BLOCK_TXS).contains(&calls.len()),
-            "invalid batch size"
-        );
-        ensure!(
-            gas_limit <= BLOCK_GAS_LIMIT,
-            "gas limit exceeds the block limit"
-        );
+        let actions = calls
+            .into_iter()
+            .map(|call| {
+                let action = Action::Invoke {
+                    contract,
+                    args: call.args,
+                    accounts: call.accounts,
+                    deposits: call.deposits,
+                };
+                (call.signer, action, gas_limit)
+            })
+            .collect();
+        self.sign_actions(keys, actions, options)
+    }
+    /// Sign actions from several local keys, each a signer index, an action
+    /// and a gas limit. Nonces continue from each sender's account and
+    /// pending transactions. A batch of at most one block must also fit one
+    /// block's bytes. A larger limit is for exports that are submitted in
+    /// parts.
+    pub fn sign_actions(
+        &self,
+        keys: &[SigningKey],
+        actions: Vec<(usize, Action, u64)>,
+        options: BatchOptions,
+    ) -> Result<Vec<SignedTx>> {
+        let BatchOptions {
+            lifetime,
+            limit,
+            fee_cap,
+        } = options;
+        ensure!((1..=limit).contains(&actions.len()), "invalid batch size");
         let head = self.head()?;
         let tree = Trie::new(&self.db);
-        let fee_cap = Amount(
-            head.child_fee()?
-                .checked_mul(2)
-                .context("fee cap overflow")?,
-        );
+        let fee_cap = match fee_cap {
+            Some(cap) => cap,
+            None => Amount(
+                head.child_fee()?
+                    .checked_mul(2)
+                    .context("fee cap overflow")?,
+            ),
+        };
         let expires = head
             .height
             .checked_add(lifetime.clamp(1, MAX_LIFETIME))
@@ -1097,10 +1148,14 @@ impl Ledger {
             include_key: bool,
         }
         let mut signers: HashMap<Id, Signer> = HashMap::new();
-        let mut batch = Vec::with_capacity(calls.len());
-        let mut signing = Vec::with_capacity(calls.len());
-        for call in calls {
-            let key = keys.get(call.signer).context("unknown signer index")?;
+        let mut batch = Vec::with_capacity(actions.len());
+        let mut signing = Vec::with_capacity(actions.len());
+        for (index, action, gas_limit) in actions {
+            ensure!(
+                gas_limit <= BLOCK_GAS_LIMIT,
+                "gas limit exceeds the block limit"
+            );
+            let key = keys.get(index).context("unknown signer index")?;
             let key_id = public(key);
             let sender = address(key_id);
             let signer = match signers.entry(sender) {
@@ -1128,12 +1183,6 @@ impl Ledger {
                     entry.insert(Signer { nonce, include_key })
                 }
             };
-            let action = Action::Invoke {
-                contract,
-                args: call.args,
-                accounts: call.accounts,
-                deposits: call.deposits,
-            };
             action.validate_shape()?;
             batch.push(SignedTx {
                 intent: Intent {
@@ -1154,7 +1203,12 @@ impl Ledger {
             signing.push((key, signer.include_key));
         }
         drop(tree);
-        sign_ordered_batch(&mut batch, &signing, body_budget())?;
+        let budget = if limit > MAX_BLOCK_TXS {
+            usize::MAX
+        } else {
+            body_budget()
+        };
+        sign_ordered_batch(&mut batch, &signing, budget)?;
         Ok(batch)
     }
 
@@ -1455,24 +1509,50 @@ impl Ledger {
     }
     pub fn enqueue_batch(&mut self, txs: &[SignedTx]) -> Result<Vec<Id>> {
         ensure!(!txs.is_empty(), "empty submission batch");
-        self.admit(txs, false)
+        Ok(self.admit(txs, false)?.0)
     }
-    pub(crate) fn import_pending(&mut self, txs: &[SignedTx]) -> Result<()> {
-        self.admit(txs, true)?;
-        Ok(())
+    /// Identifiers of every pending transaction, oldest first.
+    pub fn pending_ids(&self) -> Result<Vec<Id>> {
+        let mut statement = self
+            .db
+            .prepare_cached("SELECT id FROM pending ORDER BY seq")?;
+        let ids = statement
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<Id>>>()?;
+        Ok(ids)
     }
-    fn admit(&mut self, txs: &[SignedTx], skip_invalid: bool) -> Result<Vec<Id>> {
+    /// Pending transactions by intent identifier, in the order asked.
+    pub fn pending_by_ids(&self, ids: &[Id]) -> Result<Vec<Option<SignedTx>>> {
+        let mut lookup = self
+            .db
+            .prepare_cached("SELECT bytes FROM pending WHERE id=?")?;
+        let mut found = Vec::with_capacity(ids.len());
+        for id in ids {
+            let bytes: Option<Vec<u8>> = lookup.query_row([*id], |r| r.get(0)).optional()?;
+            found.push(bytes.map(|b| decode(&b)).transpose()?);
+        }
+        Ok(found)
+    }
+    /// Admit transactions from a peer, skipping invalid ones. Returns the
+    /// positions the full pool had no room for.
+    pub(crate) fn import_pending(&mut self, txs: &[SignedTx]) -> Result<Vec<usize>> {
+        Ok(self.admit(txs, true)?.1)
+    }
+    /// The identifiers admitted or already pending, and with `skip_invalid`
+    /// the positions refused only because the pool was full.
+    fn admit(&mut self, txs: &[SignedTx], skip_invalid: bool) -> Result<(Vec<Id>, Vec<usize>)> {
         ensure!(
             txs.len() <= PENDING_LIMIT as usize,
             "too many pending transactions"
         );
         if txs.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let db = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut ids = Vec::with_capacity(txs.len());
+        let mut refused = Vec::new();
         {
             let head: Header = metadata(&db, "head")?;
             let next = head.next_height()?;
@@ -1492,13 +1572,14 @@ impl Ledger {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let mut lookup = db.prepare_cached("SELECT bytes FROM pending WHERE id=?")?;
+            let mut queued_above = db.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM pending WHERE sender=? AND nonce>?)",
+            )?;
             let mut insert = db.prepare_cached(
                 "INSERT INTO pending(id,sender,nonce,expires,bytes) VALUES(?,?,?,?,?)",
             )?;
-            if !skip_invalid && count == 0 {
-                ex.verify_batch_signatures(txs)?;
-            }
-            for tx in txs {
+            ex.verify_batch_signatures(txs, !skip_invalid)?;
+            for (index, tx) in txs.iter().enumerate() {
                 let checked = (|| -> Result<_> {
                     let i = &tx.intent;
                     ensure!(i.chain == self.id, "transaction names another chain");
@@ -1527,10 +1608,25 @@ impl Ledger {
                     if prior.is_some() {
                         return Ok((id, None));
                     }
-                    ensure!(
-                        count < PENDING_LIMIT && len + bytes.len() as i64 <= PENDING_BYTES,
-                        "pending pool is full"
-                    );
+                    // A full pool still takes a sender's next transaction, or one
+                    // that fills a gap below its queued transactions. Without them
+                    // the queued ones could never run and the pool would not drain.
+                    let unblocks = i.nonce == acct.nonce
+                        || queued_above
+                            .query_row(params![i.sender, i64::try_from(i.nonce)?], |r| {
+                                r.get::<_, bool>(0)
+                            })?;
+                    let (most, most_bytes) = if unblocks {
+                        (
+                            PENDING_LIMIT + PENDING_LIMIT / 4,
+                            PENDING_BYTES + PENDING_BYTES / 4,
+                        )
+                    } else {
+                        (PENDING_LIMIT, PENDING_BYTES)
+                    };
+                    if count >= most || len + bytes.len() as i64 > most_bytes {
+                        return Err(PoolFull.into());
+                    }
                     Ok((id, Some(bytes)))
                 })();
                 match checked {
@@ -1548,13 +1644,17 @@ impl Ledger {
                         }
                         ids.push(id);
                     }
-                    Err(e) if skip_invalid && !is_fatal(&e) => {}
+                    Err(e) if skip_invalid && !is_fatal(&e) => {
+                        if e.is::<PoolFull>() {
+                            refused.push(index);
+                        }
+                    }
                     Err(e) => return Err(e),
                 }
             }
         }
         db.commit()?;
-        Ok(ids)
+        Ok((ids, refused))
     }
 }
 // Keep the caller as a worker and use at most one additional core. Each
@@ -1608,8 +1708,7 @@ fn sign_ordered_batch(
 }
 
 fn parallel_batch(count: usize) -> bool {
-    (32..=MAX_BLOCK_TXS).contains(&count)
-        && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+    count >= 32 && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
 }
 
 fn vote_at(db: &Connection, height: i64, round: u32, phase: Phase) -> Result<Option<Id>> {
@@ -1648,8 +1747,14 @@ fn remember_vote(db: &Connection, height: i64, round: u32, phase: Phase, hash: I
     )?;
     Ok(())
 }
+/// Pending transactions for a proposal. Each sender's transactions come in
+/// nonce order, and senders take turns by queue depth, so one pass in block
+/// order includes a run of nonces that gossip delivered out of order.
 fn pending(db: &Connection) -> Result<Vec<SignedTx>> {
-    let mut statement = db.prepare("SELECT bytes FROM pending ORDER BY seq")?;
+    let mut statement = db.prepare(
+        "SELECT p.bytes FROM pending p ORDER BY \
+         p.nonce - (SELECT MIN(q.nonce) FROM pending q WHERE q.sender = p.sender), p.seq",
+    )?;
     let mut rows = statement.query([])?;
     let mut txs = Vec::new();
     let mut bytes = 0;
@@ -2047,54 +2152,72 @@ impl Execution<'_> {
         }
         Ok(key)
     }
-    // A batch of compact wallet references can be checked before ordered
-    // execution. Only positive signature results are reused. Both admission
-    // and replay still check authorization against the relevant account.
-    fn verify_batch_signatures(&self, txs: &[SignedTx]) -> Result<()> {
-        if !parallel_batch(txs.len()) {
+    // A batch's signatures can be checked on every core before ordered
+    // execution. Only positive results are reused, through the wallet
+    // verification cache. Admission and replay still check authorization
+    // against the relevant account. With `strict`, a bad signature rejects
+    // the batch here. Otherwise the ordered checks skip it later.
+    fn verify_batch_signatures(&self, txs: &[SignedTx], strict: bool) -> Result<()> {
+        let threads =
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_VERIFY_THREADS));
+        if txs.len() < 32 || threads < 2 {
             return Ok(());
         }
-        let mut keys = HashMap::new();
+        // Transactions outside the single-signature path are left to the ordered checks.
+        let mut keys: HashMap<Id, Option<PublicKey>> = HashMap::new();
+        let mut work = Vec::with_capacity(txs.len());
         for tx in txs {
             let [approval] = tx.approvals.as_slice() else {
-                return Ok(());
+                continue;
             };
             if tx.intent.chain != self.chain
-                || approval.public_key.is_some()
                 || tx.policy_proof.is_some()
                 || tx.action_proof != ActionProof::None
             {
-                return Ok(());
+                continue;
             }
-            if keys.len() == KEY_CACHE && !keys.contains_key(&approval.key) {
-                return Ok(());
-            }
-            if let std::collections::hash_map::Entry::Vacant(entry) = keys.entry(approval.key) {
-                let Some(key) = self.parent_key(approval.key)? else {
-                    return Ok(());
-                };
-                entry.insert(key);
+            let key = match &approval.public_key {
+                Some(key) => (key.id() == approval.key).then(|| key.clone()),
+                None => match keys.entry(approval.key) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(self.parent_key(approval.key)?).clone()
+                    }
+                },
+            };
+            if let Some(key) = key {
+                work.push((key, tx.authorization()?, &approval.signature));
             }
         }
-        let verify = |chunk: &[SignedTx]| -> Result<()> {
-            for tx in chunk {
-                let approval = &tx.approvals[0];
-                keys[&approval.key].verify_wallet(tx.authorization()?, &approval.signature)?;
+        if work.len() < 32 {
+            return Ok(());
+        }
+        let share = work.len().div_ceil(threads);
+        std::thread::scope(|scope| -> Result<()> {
+            let workers: Vec<_> = work
+                .chunks(share)
+                .map(|part| {
+                    std::thread::Builder::new().spawn_scoped(scope, move || -> Result<()> {
+                        for (key, message, signature) in part {
+                            let checked = key.verify_wallet(*message, signature);
+                            if strict {
+                                checked?;
+                            }
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            for worker in workers {
+                // A worker that could not start leaves its share to the ordered checks.
+                let Ok(worker) = worker else {
+                    continue;
+                };
+                worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("verification worker failed"))??;
             }
             Ok(())
-        };
-        let (first, last) = txs.split_at(txs.len() / 2);
-        std::thread::scope(|scope| -> Result<()> {
-            let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, || verify(last))
-            else {
-                // The ordinary sequential checks remain authoritative.
-                return Ok(());
-            };
-            let local = verify(first);
-            worker
-                .join()
-                .map_err(|_| anyhow::anyhow!("verification worker failed"))??;
-            local
         })
     }
     /// Consensus enters here. An error means the transaction is invalid at
@@ -2647,7 +2770,7 @@ fn validate_transition(
         block.header.producer,
         block.header.time,
     )?;
-    ex.verify_batch_signatures(&block.transactions)?;
+    ex.verify_batch_signatures(&block.transactions, true)?;
     let mut gas = 0;
     let mut receipts = Vec::new();
     for tx in &block.transactions {

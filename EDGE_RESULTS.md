@@ -1,6 +1,86 @@
 # Shera on an ARM64 phone
 
-These measurements predate protocol 4. Rows labeled wallet settlement used the protocol 3 native pool, which protocol 4 removes. Contract pools replace it. The public template rows measured a field template that updated four shared cells without moving tokens.
+The sections from December 13, 2026 and earlier predate protocol 4. Rows labeled wallet settlement used the protocol 3 native pool, which protocol 4 removes. Contract pools replace it. The public template rows measured a field template that updated four shared cells without moving tokens.
+
+## December 16, 2026 · four validators on simulated phone links
+
+Every earlier result on this page used one validator. These runs put four validators on one GitHub Actions ARM64 runner, each in its own Linux network namespace, behind a link that `tc netem` shapes ([`scripts/net_bench.py`](scripts/net_bench.py)):
+
+- **Wired**: no shaping.
+- **Wi-Fi**: 10 ms each way, 20 Mbit/s up and 50 Mbit/s down.
+- **4G**: 35 ms each way, 8 Mbit/s up and 25 Mbit/s down, with 0.1 percent of packets lost.
+
+A message between two validators crosses both validators' links, so its delay is twice the link delay. The script signs transfers from 32 senders in advance and submits them in 100 ms chunks to the validators in turn for 20 seconds. It retries a refused chunk for up to 20 seconds and then waits up to 60 seconds for the backlog. Blocks have a 500 ms minimum slot. Finality time runs from the start of the submission a validator accepted to the moment a client polling the first validator saw the transfer's block. The runner's four cores run all four validators and the client. From the Missing only column on, each case ran on its own runner, and repeated cases varied by up to about 20 percent.
+
+Each column below is one commit on the `edge-scale` branch:
+
+- **Pull** (`b62a2d6`): the leader downloads every peer's pending pool at each block, then sends the full block to every validator. Wallets sign with ML-DSA-44.
+- **Gossip** (`967a732`): each node forwards the transactions it receives to every peer once, and proposals name transactions by identifier.
+- **Missing only** (`576a9cb`): a validator missing some proposed transactions receives just those.
+- **FN-DSA** (`594926c`): wallets and validators sign with FN-DSA-512, so a transfer is 825 bytes instead of 2,579.
+- **All cores** (`d04090b`): signature checks use every core, full pools still admit transactions that let queued ones run, gossip offers refused transactions again, and blocks may hold 2,048 transactions.
+- **Nonce order** (`8725d1d`): proposers take each sender's transactions in nonce order, and the benchmark signs with a fee cap high enough that a rising base fee does not price out its load.
+
+Each cell gives finalized transfers per second and the median finality time:
+
+| Link | Offered TPS | Pull | Gossip | Missing only | FN-DSA | All cores | Nonce order |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wired | 500 | 94 · 30.55 s | 492 · 0.37 s | 487 · 0.39 s | 492 · 0.36 s | 493 · 0.36 s | 492 · 0.37 s |
+| Wired | 1,000 | 148 · 30.07 s | 985 · 0.54 s | 822 · 0.53 s | 942 · 0.41 s | 947 · 0.40 s | 966 · 0.38 s |
+| Wired | 2,000 |  |  |  |  | 982 · 2.39 s | 1,970 · 0.44 s |
+| Wi-Fi | 250 | 13 · 36.85 s | 233 · 0.96 s | 231 · 1.07 s | 238 · 0.56 s | 246 · 0.53 s | 248 · 0.50 s |
+| Wi-Fi | 500 | 12 · 21.36 s | 72 · 37.74 s | 73 · 35.69 s | 472 · 0.69 s | 491 · 0.73 s | 486 · 0.61 s |
+| Wi-Fi | 1,000 |  |  |  |  | 186 · 27.38 s | 942 · 0.91 s |
+| 4G | 100 | 4 · 35.23 s | 87 · 2.47 s | 90 · 1.82 s | 97 · 0.88 s | 95 · 0.86 s | 95 · 0.92 s |
+| 4G | 250 | 2 · 50.95 s | 28 · 28.32 s | 27 · 31.72 s | 51 · 16.46 s | 95 · 14.59 s | 235 · 1.19 s |
+| 4G | 500 |  |  |  |  | 70 · 44.59 s | 266 · 3.49 s |
+
+Each cell below gives the kilobytes (1,000 bytes) that each validator received and sent per finalized transfer, excluding the submissions themselves:
+
+| Link | Offered TPS | Pull | Gossip | Missing only | FN-DSA | All cores | Nonce order |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wired | 500 | 62.1 / 60.3 | 2.4 / 2.4 | 2.3 / 2.3 | 0.8 / 0.8 | 0.8 / 0.8 | 0.8 / 0.8 |
+| Wired | 1,000 | 42.2 / 36.7 | 2.8 / 2.8 | 2.8 / 2.8 | 0.8 / 0.8 | 0.8 / 0.8 | 0.8 / 0.8 |
+| Wired | 2,000 |  |  |  |  | 1.2 / 1.0 | 0.9 / 0.9 |
+| Wi-Fi | 250 | 64.5 / 59.7 | 2.3 / 2.4 | 2.5 / 2.5 | 0.9 / 0.9 | 0.8 / 0.9 | 0.9 / 0.9 |
+| Wi-Fi | 500 | 98.0 / 65.0 | 7.8 / 5.2 | 7.6 / 5.3 | 0.8 / 0.8 | 0.8 / 0.8 | 0.8 / 0.8 |
+| Wi-Fi | 1,000 |  |  |  |  | 2.0 / 1.2 | 0.8 / 0.8 |
+| 4G | 100 | 50.1 / 50.9 | 2.5 / 2.6 | 2.5 / 2.5 | 1.0 / 1.0 | 0.9 / 1.0 | 1.0 / 1.0 |
+| 4G | 250 | 121.8 / 112.8 | 7.4 / 5.7 | 7.7 / 5.6 | 1.5 / 1.4 | 0.9 / 1.0 | 0.8 / 0.8 |
+| 4G | 500 |  |  |  |  | 1.8 / 1.5 | 1.1 / 1.1 |
+
+What each change did:
+
+- **Gossip** removed the pending pull, which was about 95 percent of all traffic. Wherever the links had room, data per transfer fell from 40 to 120 KB to about one copy of the transfer and finality fell from about 30 seconds to under a second. Peak validator memory fell from up to 116 MiB to under 90 MiB.
+- **FN-DSA** cut a transfer from 2,579 to 825 bytes. Wi-Fi at 500 TPS went from 72 to 472 finalized per second, and peak memory fell to 18 to 37 MiB in those runs.
+- **All cores** let full pools drain. 4G at 250 TPS finalized every transfer for the first time.
+- **Nonce order** fixed small blocks. Gossip often delivers a sender's later transactions first, and a proposer that walked its pool in arrival order left them for the next block. Wired at 2,000 TPS now finalizes 1,970 per second in 0.44 seconds, Wi-Fi at 1,000 TPS finalizes 942, and 4G at 250 TPS finalizes 235 in 1.2 seconds.
+
+4G at 500 TPS sits at the edge of the uplink. Uploads reached the 8 Mbit/s link limit in bursts, and two runs of the same commit finalized 266 and 452 per second, with medians of 3.5 and 2.5 seconds. The repeat run (`1fad6e4`, in [`benchmarks/network/6-nonce-order-repeat`](benchmarks/network/6-nonce-order-repeat)) otherwise reproduced the last column within 4 percent: 1,913 per second wired at 2,000 TPS, 978 on Wi-Fi at 1,000 TPS and 235 on 4G at 250 TPS, all with every transfer finalized. Peak validator memory in the last column was 18 to 60 MiB, the most at 2,000 TPS.
+
+At 2,000 TPS a block carried about 1,081 transfers, about 22.7 million gas, at 1.8 blocks per second. That was above the 15 million gas target of these runs, so a real network's base fee would rise until demand fell to about 1,300 transfers per second. The phone measurements below raise the target to 18 million gas, about 1,540 transfers per second at that block rate.
+
+These runs share one machine. They show what the protocol does under each link's delay, bandwidth and loss, not how fast a phone's processor checks a block. On the runner's ARM64 cores a 256-transfer FN-DSA block replayed in 8.1 ms against 11.1 ms for ML-DSA-44, and its canonical size was 214 KB against 666 KB. The result files are in [`benchmarks/network`](benchmarks/network).
+
+### The same phone after these changes
+
+The Kirin 710 phone from the earlier sections ran `shera bench --samples 3 --batch-size 500` from build `1fad6e4` at the lowest priority, once per scheme. The benchmark process saw three of its eight cores. Each figure is the median of three 500-transfer blocks:
+
+| Scheme | Bytes per transfer | Seal | Replay | Prevote check | Commit after prevote |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ML-DSA-44 | 2,592 | 101 ms | 118 ms | 95 ms | 47 ms |
+| FN-DSA-512 | 831 | 94 ms | 83 ms | 52 ms | 28 ms |
+
+Before this branch the phone replayed the same 500 ML-DSA-44 transfers in 169 ms. Checking signatures on several cores brought that to 118 ms, and FN-DSA-512 to 83 ms, about 0.17 ms per transfer instead of 0.33. The output is in [`phone-bench-ml-dsa-44.json`](benchmarks/phone-bench-ml-dsa-44.json) and [`phone-bench-fn-dsa-512.json`](benchmarks/phone-bench-fn-dsa-512.json).
+
+Swaps also run contract code, so the phone then ran `scripts/amm_bench.py` for 30 blocks of 468 swaps per scheme, with one validator, the wallet and the harness on the device, a 500 ms minimum slot and four retained bodies. The FN-DSA-512 run came first and the ML-DSA-44 run directly after it. Every fill, balance and token supply matched the integer reference:
+
+| Scheme | Bytes per swap | Validator CPU per block, median / p90 | Per swap | Median finality | Peak validator memory |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FN-DSA-512 | 828 | 250 / 329 ms | 0.53 ms | 307 ms | 21 MiB |
+| ML-DSA-44 | 2,582 | 420 / 460 ms | 0.90 ms | 744 ms | 47 MiB |
+
+Before this branch a swap cost the validator about 1.10 ms, so the 15 million gas target, 470 swaps, took about half a second. Both schemes still pay the same gas, so a block full of ML-DSA-44 swaps sets the limit. At 0.90 ms per swap, an 18 million gas block of 562 swaps takes about 0.51 seconds, the same budget as before. The target is now 18 million gas and the limit 36 million. A full-target block of FN-DSA-512 swaps takes about 0.3 seconds. Charging ML-DSA-44 signatures for their extra cost would let the target rise to about 30 million. The per-block data is in [`phone-swaps-fn-dsa-512.json`](benchmarks/phone-swaps-fn-dsa-512.json) and [`phone-swaps-ml-dsa-44.json`](benchmarks/phone-swaps-ml-dsa-44.json).
 
 ## December 15, 2026 · protocol 4 contract pool
 

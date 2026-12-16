@@ -46,6 +46,8 @@ clap = { version = "4.5", features = ["derive", "env"], optional = true }
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"], optional = true }
 base64 = "0.22"
 ml-dsa = { version = "=0.1.3", default-features = false, features = ["alloc", "zeroize"] }
+# Pinned: releases before 1.0 may change keys and signatures until FIPS 206 is final.
+fn-dsa = "=0.4.0"
 num-bigint = { version = "0.5.1", optional = true }
 zeroize = "1.8"
 hex = "0.4"

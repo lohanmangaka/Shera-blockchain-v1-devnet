@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use crt_zkvm::auth::SigningKey;
 use crt_zkvm::{
     chain::{
-        Action, Approval, Block, CertifiedHeader, Deposit, Genesis, Intent, Kind, Payout, Policy,
-        PrecommitRequest, PrevoteCertificate, RoundProposal, SignedTx, Status, Validator,
+        Action, Approval, Block, CertifiedHeader, Deposit, Genesis, Intent, Kind, MAX_BLOCK_TXS,
+        Payout, Policy, PrecommitRequest, PrevoteCertificate, RoundProposal, SignedTx, Status,
+        Validator,
     },
     circuit,
     contract::id_words,
@@ -402,16 +403,59 @@ fn pending_transactions_survive_blocks_until_included_used_or_expired() {
     assert_eq!(pending[0].intent.nonce, 1);
     assert!(l.enqueue(&short).is_err());
 
-    // Nonce 1 arrived first. The proposer skips it until nonce 0 is final.
+    // Nonce 1 arrived first. The proposer orders a sender's transactions by
+    // nonce, so one block includes both.
     l.enqueue(&signed(&l, 0, head + 10, 5)).unwrap();
     let first = finalize(&mut l, &v);
-    assert_eq!(first.transactions.len(), 1);
+    assert_eq!(first.transactions.len(), 2);
     assert_eq!(first.transactions[0].intent.nonce, 0);
-    assert_eq!(l.pending().unwrap().len(), 1);
-    let second = finalize(&mut l, &v);
-    assert_eq!(second.transactions[0].intent.nonce, 1);
+    assert_eq!(first.transactions[1].intent.nonce, 1);
     assert!(l.pending().unwrap().is_empty());
     assert_eq!(l.balance(wallet(&bob), NATIVE).unwrap(), 7);
+}
+
+#[test]
+fn an_exported_batch_spans_blocks_with_consecutive_nonces() {
+    let tmp = tempdir().unwrap();
+    let (v, alice, bob) = (key(1), key(2), key(3));
+    let g = genesis(std::slice::from_ref(&v), &alice);
+    let mut l = Ledger::initialize(&tmp.path().join("node.db"), g).unwrap();
+    let transfers = |count: usize| -> Vec<(usize, Action, u64)> {
+        (0..count)
+            .map(|_| (0, send(wallet(&bob), 1, NATIVE), 21_000))
+            .collect()
+    };
+    let signers = std::slice::from_ref(&alice);
+    let options = |limit| ledger::BatchOptions {
+        lifetime: 64,
+        limit,
+        fee_cap: None,
+    };
+    // A batch for one submission holds at most one block of transactions.
+    assert!(
+        l.sign_actions(
+            signers,
+            transfers(MAX_BLOCK_TXS + 1),
+            options(MAX_BLOCK_TXS)
+        )
+        .is_err()
+    );
+    let batch = l
+        .sign_actions(signers, transfers(1_100), options(100_000))
+        .unwrap();
+    assert_eq!(batch.len(), 1_100);
+    assert!(
+        batch
+            .iter()
+            .enumerate()
+            .all(|(i, tx)| tx.intent.nonce == i as u64)
+    );
+    // Submitted in parts, the export finalizes in order.
+    l.enqueue_batch(&batch[..600]).unwrap();
+    assert_eq!(finalize(&mut l, &v).transactions.len(), 600);
+    l.enqueue_batch(&batch[600..]).unwrap();
+    assert_eq!(finalize(&mut l, &v).transactions.len(), 500);
+    assert_eq!(l.balance(wallet(&bob), NATIVE).unwrap(), 1_100);
 }
 
 #[test]

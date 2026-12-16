@@ -15,13 +15,13 @@ shera send --from alice --to default --amount 12.5
 shera query status
 ```
 
-A recipient can be a local wallet name or a 32-byte hex address. The wallet directory defaults to the database filename plus `.keys`. `shera wallet public-key` prints the ML-DSA-44 verification key. `shera wallet key-id` prints its 32-byte fingerprint for policies and issuer trust, and `shera wallet address` prints the account address. Use `shera wallet export --name alice --out alice.key` and `shera wallet import --name alice --file alice.key` when moving keys. On Unix the CLI creates secret files with mode `0600`.
+A recipient can be a local wallet name or a 32-byte hex address. The wallet directory defaults to the database filename plus `.keys`. New wallets sign with FN-DSA-512, whose signatures are 666 bytes. `shera wallet create --scheme ml-dsa-44` makes a FIPS 204 ML-DSA-44 wallet instead, with 2,420-byte signatures. Both kinds verify on the same chain, and wallet files from earlier releases load as ML-DSA-44. `shera wallet public-key` prints the verification key. `shera wallet key-id` prints its 32-byte fingerprint for policies and issuer trust, and `shera wallet address` prints the account address. Use `shera wallet export --name alice --out alice.key` and `shera wallet import --name alice --file alice.key` when moving keys. On Unix the CLI creates secret files with mode `0600`.
 
 For a smaller local history, pass `--retain-blocks 128` to `shera init` or `shera devnet` at genesis. The node still verifies every block. It retains the latest 128 bodies and receipts along with genesis, header certificates and historical Merkle nodes. Old bodies and receipts expire automatically. Keep at least one archival peer for full synchronization from earlier heights. Omitting the flag creates an archive.
 
 New databases use schema 5. Existing schema 4 nodes continue to read and write JSON records. To obtain compact storage for an existing chain, initialize a separate observer with the same genesis and sync it from an archive. Verify the certified head and balances before retiring an old observer. Keep the original voting database with its validator key to preserve outstanding votes and locks. Older binaries cannot open a schema 5 database.
 
-For batch settlement, send a JSON array of up to 1,024 transaction IDs to `POST /v1/receipts`. The response is an array in request order from one SQLite snapshot. A missing or expired receipt gives `null` at its position. A receipt query is a convenience for a trusted node. Use certified state proofs to check balances independently.
+For batch settlement, send a JSON array of up to 2,048 transaction IDs to `POST /v1/receipts`. The response is an array in request order from one SQLite snapshot. A missing or expired receipt gives `null` at its position. A receipt query is a convenience for a trusted node. Use certified state proofs to check balances independently.
 
 ```bash
 shera token create --name "Alice Token" --symbol ALC --decimals 6 --supply 1000 --from alice
@@ -71,6 +71,15 @@ shera invoke-batch "$escrow" calls.json --from default --out signed-calls.json
 ```
 
 Replace `--out signed-calls.json` with `--peer 127.0.0.1:30303` to submit immediately. Arguments and amounts are decimal strings in JSON.
+
+`send-batch` signs transfers the same way. Each item has `to`, a wallet name or address, `amount` in whole units, and optional `signer` and `token`, which default to 0 and SHERA:
+
+```bash
+printf '%s\n' '[{"to":"alice","amount":"1.5"},{"signer":1,"to":"default","amount":"2","token":"ALC"}]' > transfers.json
+shera send-batch transfers.json --from default --from alice --peer 127.0.0.1:30303
+```
+
+Both batch commands accept `--gas-price` in gwei as the fee cap of every transaction. Without it each transaction caps its fee at twice the next base fee, which a run of full blocks can overtake. A batch sent with `--peer` holds at most one block of 2,048 transactions. An export with `--out` can hold up to 100,000, with each sender's nonces in order, for a client that submits it in parts. `--encoded` writes each transaction as hex of its canonical bytes. A client can then post any run of them to `/v1/submit-batch` as one canonical body: the count as a LEB128 varint followed by the transactions, with content type `application/x-shera`.
 
 A contract can read the cells that private templates prove, but cannot write them. `template info` prints a template's identifier as the two numbers a contract uses. This contract reads the counter from the private template section above:
 
@@ -131,7 +140,9 @@ shera --config localnet/node-2/config.toml node serve
 shera --config localnet/node-3/config.toml node serve
 ```
 
-Run each server in its own terminal. The top-level `localnet/config.toml` points the client at the first database and keeps its wallets separate from the validator keys. Use `--peer` to send an envelope to a running peer. A transaction hash is returned when the peer accepts it into its pending pool. The receipt appears after finality.
+Run each server in its own terminal. The top-level `localnet/config.toml` points the client at the first database and keeps its wallets separate from the validator keys. Use `--peer` to send an envelope to a running peer. A transaction hash is returned when the peer accepts it into its pending pool. The node forwards it to the other validators, so any one validator is enough. The receipt appears after finality.
+
+Validators listen on 127.0.0.1 with ports counting up from `--base-port`. `--host` gives every validator one address, or each validator its own when repeated once per validator. Validator keys and the generated wallets use FN-DSA-512 unless `--scheme ml-dsa-44` is given.
 
 ```bash
 shera --config localnet/config.toml wallet create --name alice
@@ -142,6 +153,17 @@ shera --config localnet/config.toml wallet balance --wallet alice
 Use `--out signed.json` to prepare an envelope for later submission with `shera submit signed.json --peer 127.0.0.1:30304`. An envelope stays valid until its expiry height or until its nonce is used, so it can wait for a busy block or a later submission.
 
 Clients that already have signed envelopes can post a JSON array to `/v1/submit-batch`. The node admits the batch in a single SQLite transaction and replies with the transaction IDs in submission order. An invalid envelope rolls back admission. A transaction that misses one block because of its nonce order or the gas and byte budget stays pending for later blocks until it expires.
+
+### Simulated phone networks
+
+`scripts/net_bench.py` runs a devnet with each validator in its own Linux network namespace. Each validator gets a link shaped by `tc netem`. The `lan` profile leaves links unshaped. `wifi` adds 10 ms each way and limits uploads to 20 Mbit/s and downloads to 50 Mbit/s. `4g` adds 35 ms each way, limits uploads to 8 Mbit/s and downloads to 25 Mbit/s, and drops 0.1 percent of packets. A message between two validators crosses both links, so its delay is twice the link delay. The script signs transfers in advance, submits them to the validators in turn and prints throughput, finality time, bytes per transfer, CPU time and memory. It needs root:
+
+```bash
+sudo python3 scripts/net_bench.py target/release/shera --profile 4g --tps 250 --seconds 20 --out 4g.json
+python3 scripts/net_bench.py --summarize *.json
+```
+
+CI runs nine combinations on ARM64 for every push, each on its own runner, and publishes the table with each run. The script signs with a fee cap of 100,000 gwei so that a rising base fee does not price out its load. [EDGE_RESULTS.md](EDGE_RESULTS.md) has the results.
 
 ### Enroll a validator
 

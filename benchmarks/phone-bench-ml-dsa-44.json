@@ -1,0 +1,22 @@
+{
+  "arch": "aarch64",
+  "private_range_and_add": {
+    "median_proof_bytes": 85415,
+    "median_prove_ms": 130.27447899999999,
+    "median_verify_ms": 4.223438000000001
+  },
+  "samples": 3,
+  "scheme": "ml-dsa-44",
+  "sqlite_block": {
+    "including_apply_and_commit": {
+      "median_block_bytes": 1897607,
+      "median_observer_ms": 117.778125,
+      "median_seal_ms": 101.119792
+    },
+    "median_canonical_block_bytes": 1296220,
+    "transfers": 500,
+    "voter_median_commit_after_prevote_ms": 46.578125,
+    "voter_median_prevote_ms": 95.38593800000001
+  },
+  "template_preprocessing_ms": 3.510417
+}

@@ -457,6 +457,22 @@ def bench(args):
         if any(header != agreed[0] for header in agreed):
             raise RuntimeError(f"validators disagree at height {target}")
 
+        def log_summary(index):
+            lines = (state / f"validator-{index}.log").read_text(errors="replace").splitlines()
+            problems = [line for line in lines if "listening at" not in line and line.strip()]
+            recent = []
+            for line in reversed(problems):
+                if line not in recent:
+                    recent.append(line[:200])
+                if len(recent) == 5:
+                    break
+            return {
+                "log_lines": len(problems),
+                "gossip_errors": sum("gossip" in line for line in problems),
+                "timeouts": sum("timed out" in line or "timeout" in line.lower() for line in problems),
+                "recent_log": recent,
+            }
+
         heights = sorted(h for h in seen if h > first_height)
         blocks = [seen[h][1] for h in heights]
         busy = [b for b in blocks if b["tx_count"]]
@@ -491,6 +507,7 @@ def bench(args):
                 "rejected_submissions": rejections[i],
                 "dropped_transactions": dropped[i],
                 "last_rejection": last_error[i],
+                **log_summary(i),
             })
         result = {
             "profile": args.profile,

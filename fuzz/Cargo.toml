@@ -1,0 +1,40 @@
+[package]
+name = "crt-zkvm-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+anyhow = "1"
+crt-zkvm = { path = ".." }
+libfuzzer-sys = "0.4"
+serde = "1"
+serde_json = "1"
+
+# The fuzz crate is not part of the main package's build.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "contract"
+path = "fuzz_targets/contract.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "circuit"
+path = "fuzz_targets/circuit.rs"
+test = false
+doc = false
+bench = false

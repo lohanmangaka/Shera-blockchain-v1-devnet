@@ -122,12 +122,32 @@ def shape(prefix, device, link, rate):
     run(*command)
 
 
+def links():
+    """Names of this script's interfaces that still exist in the root namespace."""
+    names = []
+    for line in run("ip", "-o", "link", "show", check=False).stdout.splitlines():
+        parts = line.split(":")
+        if len(parts) > 1:
+            name = parts[1].strip().split("@")[0]
+            if name.startswith("shv") or name == BRIDGE:
+                names.append(name)
+    return names
+
+
 def teardown():
     for line in run("ip", "netns", "list", check=False).stdout.splitlines():
         name = line.split()[0] if line.split() else ""
         if name.startswith("shera"):
             run("ip", "netns", "del", name, check=False)
-    run("ip", "link", "del", BRIDGE, check=False)
+    # The kernel frees a deleted namespace's links later. Deleting one end
+    # of a veth pair removes both at once.
+    for name in links():
+        run("ip", "link", "del", name, check=False)
+    deadline = time.monotonic() + 10
+    while links() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    if links():
+        raise RuntimeError(f"links left from an earlier run: {links()}")
     run("iptables", "-D", "FORWARD", "-i", BRIDGE, "-j", "ACCEPT", check=False)
 
 
@@ -381,7 +401,8 @@ def bench(args):
             return sum(header["tx_count"] for _, header in list(seen.values()))
 
         progress = (time.monotonic(), finalized_count())
-        while finalized_count() < accepted_count:
+        drain_deadline = submitted_at + args.drain_seconds
+        while finalized_count() < accepted_count and time.monotonic() < drain_deadline:
             time.sleep(0.2)
             current = finalized_count()
             if current > progress[1]:
@@ -485,6 +506,7 @@ def bench(args):
             "accepted": accepted_count,
             "dropped": sum(dropped),
             "finalized": finalized,
+            "unfinalized": missing,
             "failed": failed,
             "submission_seconds": round(submitted_at - start, 2),
             "window_seconds": round(window, 2),
@@ -537,7 +559,7 @@ def summarize(paths):
     rows = [json.loads(Path(p).read_text()) for p in paths]
     rows.sort(key=lambda r: (list(PROFILES).index(r["profile"]), r["validators"], r["offered_tps"]))
     print("| Link | Validators | Offered TPS | Finalized TPS | Finality p50 / p95 (s) | Late rounds / blocks "
-          "| KB per tx received / sent | Peak upload Mbit/s | CPU ms per tx | Dropped |")
+          "| KB per tx received / sent | Peak upload Mbit/s | CPU ms per tx | Not finalized |")
     print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for r in rows:
         stats = r["validator_stats"]
@@ -552,10 +574,12 @@ def summarize(paths):
         cpu_ms = f"{cpu * 1000 / finalized / r['validators']:.2f}" if finalized else "none"
         print(f"| {r['profile']} | {r['validators']} | {r['offered_tps']} | {r['finalized_tps']} | {finality} "
               f"| {r['late_round_blocks']} / {r['blocks']} | {per_tx} "
-              f"| {max(v['peak_upload_mbit'] for v in stats):.1f} | {cpu_ms} | {r['dropped']} |")
+              f"| {max(v['peak_upload_mbit'] for v in stats):.1f} | {cpu_ms} "
+              f"| {r['dropped'] + r.get('unfinalized', 0)} of {r.get('signed', finalized)} |")
     print()
     print("Per-transaction bytes are averages over validators and exclude the submissions themselves. "
-          "CPU is per validator.")
+          "CPU is per validator. Not finalized counts transfers the network refused for 20 seconds "
+          "or had not finalized 60 seconds after the last submission.")
 
 
 def main():
@@ -567,6 +591,8 @@ def main():
     parser.add_argument("--seconds", type=float, default=20)
     parser.add_argument("--block-ms", type=int, default=500)
     parser.add_argument("--senders", type=int, default=32)
+    parser.add_argument("--drain-seconds", type=float, default=60,
+                        help="longest wait for the backlog after the last submission")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--keep", action="store_true", help="keep the state directory")
     parser.add_argument("--summarize", type=Path, nargs="+", metavar="RESULT")

@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
-use crt_zkvm::auth::SigningKey;
+use crt_zkvm::auth::{Scheme, SigningKey};
 use crt_zkvm::{
     chain::{
         Action, Approval, Block, CertifiedHeader, Deposit, Genesis, Intent, Kind, MAX_BLOCK_TXS,
-        Payout, Policy, PrecommitRequest, PrevoteCertificate, RoundProposal, SignedTx, Status,
-        Validator,
+        ML_DSA_SIGNATURE_GAS, Payout, Policy, PrecommitRequest, PrevoteCertificate, RoundProposal,
+        SignedTx, Status, Validator,
     },
     circuit,
     contract::id_words,
@@ -456,6 +456,35 @@ fn an_exported_batch_spans_blocks_with_consecutive_nonces() {
     l.enqueue_batch(&batch[600..]).unwrap();
     assert_eq!(finalize(&mut l, &v).transactions.len(), 500);
     assert_eq!(l.balance(wallet(&bob), NATIVE).unwrap(), 1_100);
+}
+
+#[test]
+fn ml_dsa_signatures_pay_for_their_extra_cost() {
+    let tmp = tempdir().unwrap();
+    let (v, ml) = (key(1), key(2));
+    let small = SigningKey::from_seed_with(Scheme::FnDsa512, &[3; 32]);
+    let g = genesis(std::slice::from_ref(&v), &ml);
+    let mut l = Ledger::initialize(&tmp.path().join("node.db"), g).unwrap();
+    l.seal(
+        &v,
+        vec![prepare(&l, &ml, send(wallet(&small), 10 * UNIT, NATIVE))],
+    )
+    .unwrap();
+    let transfer = |l: &Ledger, from: &SigningKey, gas_limit: u64| {
+        let mut i = intent(l, wallet(from), send(wallet(&v), 1, NATIVE));
+        i.gas_limit = gas_limit;
+        l.prove_transaction(i, &[from], &[], &[]).unwrap()
+    };
+    // A transfer's 21,000 gas covers one FN-DSA-512 signature only.
+    let head = l.head().unwrap();
+    assert!(l.seal(&v, vec![transfer(&l, &ml, 21_000)]).is_err());
+    assert_eq!(l.head().unwrap(), head);
+    let (_, receipts) = l.seal(&v, vec![transfer(&l, &small, 21_000)]).unwrap();
+    assert_eq!(receipts[0].gas_used, 21_000);
+    let tx = transfer(&l, &ml, 21_000 + ML_DSA_SIGNATURE_GAS);
+    assert_eq!(tx.signature_gas(), ML_DSA_SIGNATURE_GAS);
+    let (_, receipts) = l.seal(&v, vec![tx]).unwrap();
+    assert_eq!(receipts[0].gas_used, 21_000 + ML_DSA_SIGNATURE_GAS);
 }
 
 #[test]

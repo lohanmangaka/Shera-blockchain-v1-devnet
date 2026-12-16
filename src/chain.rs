@@ -17,17 +17,30 @@ use crate::{
     types::{NATIVE, address},
 };
 use crate::{
-    auth::{PublicKey, Signature, SigningKey},
+    auth::{PublicKey, Scheme, Signature, SigningKey},
     staking::StakeRules,
     types::{Amount, GWEI, Id, SUPPLY, UNIT, digest, hash, public, valid_name},
 };
 
 pub const VERSION: u16 = 4;
-/// A full-target block of ML-DSA-44 swaps takes a median half second of
-/// validator processing on a Kirin 710 phone. See EDGE_RESULTS.md.
-pub const BLOCK_GAS_LIMIT: u64 = 36_000_000;
+/// A full-target block of swaps takes about half a second of validator
+/// processing on a Kirin 710 phone with either signature scheme, because
+/// ML-DSA-44 signatures pay for their extra cost. See EDGE_RESULTS.md.
+pub const BLOCK_GAS_LIMIT: u64 = 60_000_000;
 pub const TARGET_GAS: u64 = BLOCK_GAS_LIMIT / 2;
 pub const MAX_BLOCK_TXS: usize = 2048;
+/// Gas each ML-DSA-44 signature costs beyond an FN-DSA-512 one. On the test
+/// phone an ML-DSA-44 swap took 0.37 ms more validator processing than an
+/// FN-DSA-512 swap, which is what 22,000 gas pays for at the FN-DSA-512 rate.
+/// The extra bytes, checking and storage of the larger signature are in it.
+pub const ML_DSA_SIGNATURE_GAS: u64 = 22_000;
+/// Extra gas that one signature of this scheme costs.
+pub fn scheme_gas(scheme: Scheme) -> u64 {
+    match scheme {
+        Scheme::MlDsa44 => ML_DSA_SIGNATURE_GAS,
+        Scheme::FnDsa512 => 0,
+    }
+}
 /// Canonical bytes of a finalized block, including its certificate.
 pub const MAX_BLOCK_BYTES: usize = 4 * 1024 * 1024;
 /// A transaction expires at most this many heights after the current head.
@@ -1070,6 +1083,13 @@ mod node {
         pub policy_proof: Option<ProofBytes>,
     }
     impl SignedTx {
+        /// Extra gas for the ML-DSA-44 signatures among the approvals.
+        pub fn signature_gas(&self) -> u64 {
+            self.approvals
+                .iter()
+                .map(|a| scheme_gas(a.signature.scheme()))
+                .sum()
+        }
         pub fn authorization(&self) -> Result<Id> {
             let action = digest("Shera v4 signed action proof", &self.action_proof)?;
             let policy = self

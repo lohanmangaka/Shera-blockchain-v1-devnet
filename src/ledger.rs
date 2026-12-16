@@ -1151,11 +1151,13 @@ impl Ledger {
         let mut batch = Vec::with_capacity(actions.len());
         let mut signing = Vec::with_capacity(actions.len());
         for (index, action, gas_limit) in actions {
+            let key = keys.get(index).context("unknown signer index")?;
+            // The action's gas plus what this signer's signature costs.
+            let gas_limit = gas_limit + scheme_gas(key.scheme());
             ensure!(
                 gas_limit <= BLOCK_GAS_LIMIT,
                 "gas limit exceeds the block limit"
             );
-            let key = keys.get(index).context("unknown signer index")?;
             let key_id = public(key);
             let sender = address(key_id);
             let signer = match signers.entry(sender) {
@@ -2273,10 +2275,11 @@ impl Execution<'_> {
         } else {
             None
         };
+        // ML-DSA-44 signatures pay for their extra bytes and checking.
         let intrinsic = i.action.gas(
             call_template.as_ref().map(|c| &c.template),
             tx.policy_proof.is_some(),
-        )?;
+        )? + tx.signature_gas();
         ensure!(
             i.gas_limit >= intrinsic && i.gas_limit <= BLOCK_GAS_LIMIT,
             "gas limit below {intrinsic} or above block limit"

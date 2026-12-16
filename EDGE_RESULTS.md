@@ -58,7 +58,7 @@ What each change did:
 
 4G at 500 TPS sits at the edge of the uplink. Uploads reached the 8 Mbit/s link limit in bursts, and two runs of the same commit finalized 266 and 452 per second, with medians of 3.5 and 2.5 seconds. The repeat run (`1fad6e4`, in [`benchmarks/network/6-nonce-order-repeat`](benchmarks/network/6-nonce-order-repeat)) otherwise reproduced the last column within 4 percent: 1,913 per second wired at 2,000 TPS, 978 on Wi-Fi at 1,000 TPS and 235 on 4G at 250 TPS, all with every transfer finalized. Peak validator memory in the last column was 18 to 60 MiB, the most at 2,000 TPS.
 
-At 2,000 TPS a block carried about 1,081 transfers, about 22.7 million gas, at 1.8 blocks per second. That was above the 15 million gas target of these runs, so a real network's base fee would rise until demand fell to about 1,300 transfers per second. The phone measurements below raise the target to 18 million gas, about 1,540 transfers per second at that block rate.
+At 2,000 TPS a block carried about 1,081 transfers, about 22.7 million gas, at 1.8 blocks per second. That was above the 15 million gas target of these runs, so a real network's base fee would rise until demand fell to about 1,300 transfers per second. The phone measurements below raise the target to 30 million gas, about 2,570 transfers per second at that block rate.
 
 These runs share one machine. They show what the protocol does under each link's delay, bandwidth and loss, not how fast a phone's processor checks a block. On the runner's ARM64 cores a 256-transfer FN-DSA block replayed in 8.1 ms against 11.1 ms for ML-DSA-44, and its canonical size was 214 KB against 666 KB. The result files are in [`benchmarks/network`](benchmarks/network).
 
@@ -80,7 +80,7 @@ Swaps also run contract code, so the phone then ran `scripts/amm_bench.py` for 3
 | FN-DSA-512 | 828 | 250 / 329 ms | 0.53 ms | 307 ms | 21 MiB |
 | ML-DSA-44 | 2,582 | 420 / 460 ms | 0.90 ms | 744 ms | 47 MiB |
 
-Before this branch a swap cost the validator about 1.10 ms, so the 15 million gas target, 470 swaps, took about half a second. Both schemes still pay the same gas, so a block full of ML-DSA-44 swaps sets the limit. At 0.90 ms per swap, an 18 million gas block of 562 swaps takes about 0.51 seconds, the same budget as before. The target is now 18 million gas and the limit 36 million. A full-target block of FN-DSA-512 swaps takes about 0.3 seconds. Charging ML-DSA-44 signatures for their extra cost would let the target rise to about 30 million. The per-block data is in [`phone-swaps-fn-dsa-512.json`](benchmarks/phone-swaps-fn-dsa-512.json) and [`phone-swaps-ml-dsa-44.json`](benchmarks/phone-swaps-ml-dsa-44.json).
+Before this branch a swap cost the validator about 1.10 ms, so the 15 million gas target, 470 swaps, took about half a second. An ML-DSA-44 swap now costs 0.37 ms more than an FN-DSA-512 swap, and at the FN-DSA-512 rate of 0.53 ms per 32,029 gas that is about 22,000 gas. Each ML-DSA-44 signature now pays 22,000 extra gas, and the target is 30 million gas with a 60 million limit. A full-target block takes about half a second either way: 936 FN-DSA-512 swaps at 0.53 ms or 555 ML-DSA-44 swaps at 0.90 ms. The per-block data is in [`phone-swaps-fn-dsa-512.json`](benchmarks/phone-swaps-fn-dsa-512.json) and [`phone-swaps-ml-dsa-44.json`](benchmarks/phone-swaps-ml-dsa-44.json).
 
 ## December 15, 2026 · protocol 4 contract pool
 

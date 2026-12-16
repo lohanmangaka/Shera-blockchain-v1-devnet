@@ -257,9 +257,10 @@ def bench(args):
         for i in range(count):
             log = (state / f"validator-{i}.log").open("wb")
             logs.append(log)
+            fanout = ["--relay-fanout", args.fanout] if args.fanout else []
             processes.append(subprocess.Popen(
                 ["ip", "netns", "exec", namespace(i), binary, "--config", net / f"node-{i}/config.toml",
-                 "node", "serve"],
+                 "node", "serve", *map(str, fanout)],
                 cwd=state, env=env, stdout=log, stderr=subprocess.STDOUT,
             ))
         peers = [peer_address(i) for i in range(count)]
@@ -390,8 +391,10 @@ def bench(args):
         watcher.start()
         sampler.start()
         start = time.monotonic() + 0.2
-        workers = [threading.Thread(target=submit, args=(v, chunks[v::count], start), daemon=True)
-                   for v in range(count)]
+        # Clients use the first `entry` validators, or all of them.
+        entry = min(args.entry, count) if args.entry else count
+        workers = [threading.Thread(target=submit, args=(v, chunks[v::entry], start), daemon=True)
+                   for v in range(entry)]
         for worker in workers:
             worker.start()
         for worker in workers:
@@ -515,6 +518,8 @@ def bench(args):
             "profile": args.profile,
             "link": link,
             "validators": count,
+            "entry_validators": entry,
+            "relay_fanout": args.fanout,
             "block_ms": args.block_ms,
             "offered_tps": args.tps,
             "seconds": args.seconds,
@@ -580,10 +585,12 @@ def bench(args):
 
 def summarize(paths):
     rows = [json.loads(Path(p).read_text()) for p in paths]
-    rows.sort(key=lambda r: (list(PROFILES).index(r["profile"]), r["validators"], r["offered_tps"]))
-    print("| Link | Validators | Offered TPS | Finalized TPS | Finality p50 / p95 (s) | Late rounds / blocks "
-          "| KB per tx received / sent | Peak upload Mbit/s | CPU ms per tx | Not finalized |")
-    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    rows.sort(key=lambda r: (list(PROFILES).index(r["profile"]), r["validators"], r["offered_tps"],
+                             r.get("entry_validators") or r["validators"], r.get("relay_fanout") or 0))
+    print("| Link | Validators | Entry | Fan-out | Offered TPS | Finalized TPS | Finality p50 / p95 (s) "
+          "| Late rounds / blocks | KB per tx received / sent | Most sent KB per tx | Peak upload Mbit/s "
+          "| CPU ms per tx | Not finalized |")
+    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for r in rows:
         stats = r["validator_stats"]
         finalized = r["finalized"] or 0
@@ -595,9 +602,12 @@ def summarize(paths):
         per_tx = (f"{statistics.fmean(received) / 1024:.1f} / {statistics.fmean(sent) / 1024:.1f}"
                   if received and sent else "none")
         cpu_ms = f"{cpu * 1000 / finalized / r['validators']:.2f}" if finalized else "none"
-        print(f"| {r['profile']} | {r['validators']} | {r['offered_tps']} | {r['finalized_tps']} | {finality} "
-              f"| {r['late_round_blocks']} / {r['blocks']} | {per_tx} "
-              f"| {max(v['peak_upload_mbit'] for v in stats):.1f} | {cpu_ms} "
+        entry = r.get("entry_validators") or r["validators"]
+        fanout = r.get("relay_fanout") or "4"
+        most = f"{max(sent) / 1024:.1f}" if sent else "none"
+        print(f"| {r['profile']} | {r['validators']} | {entry} | {fanout} | {r['offered_tps']} "
+              f"| {r['finalized_tps']} | {finality} | {r['late_round_blocks']} / {r['blocks']} | {per_tx} "
+              f"| {most} | {max(v['peak_upload_mbit'] for v in stats):.1f} | {cpu_ms} "
               f"| {r['dropped'] + r.get('unfinalized', 0)} of {r.get('signed', finalized)} |")
     print()
     print("Per-transaction bytes are averages over validators and exclude the submissions themselves. "
@@ -616,6 +626,10 @@ def main():
     parser.add_argument("--senders", type=int, default=32)
     parser.add_argument("--drain-seconds", type=float, default=60,
                         help="longest wait for the backlog after the last submission")
+    parser.add_argument("--entry", type=int, default=0,
+                        help="submit only to the first N validators (default: all)")
+    parser.add_argument("--fanout", type=int,
+                        help="validators each node relays a batch to (default: the node's)")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--keep", action="store_true", help="keep the state directory")
     parser.add_argument("--summarize", type=Path, nargs="+", metavar="RESULT")

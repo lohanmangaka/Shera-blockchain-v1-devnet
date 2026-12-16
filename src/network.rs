@@ -2,10 +2,14 @@
 //! RPC. Nodes exchange canonical postcard bodies, and every route also
 //! speaks JSON.
 //!
-//! A node forwards each transaction a client submits to it to every peer
-//! once. A proposer therefore names its transactions by identifier, and
-//! each validator rebuilds the block from its own pending pool. Only a
-//! validator that lacks some of them receives the whole proposal.
+//! Transactions travel through relay trees. A node sends each batch of
+//! transactions its clients submitted to a few validators, and each of
+//! those passes it on to a few more, along a tree that the batch itself
+//! determines. No validator sends a batch more than a fixed number of
+//! times, however large the committee or however many clients use it. A
+//! proposer names its transactions by identifier, and each validator
+//! rebuilds the block from its own pending pool. A validator that lacks
+//! some of them receives just those.
 //!
 //! A validator behind carrier NAT cannot accept connections. It announces a
 //! relay hub's address and keeps an outbound long poll open to the hub.
@@ -58,6 +62,11 @@ const RELAY_POLL: Duration = Duration::from_secs(10);
 const RELAY_ANSWER: Duration = Duration::from_secs(4);
 /// Largest body of forwarded transactions in one request.
 const GOSSIP_BYTES: usize = 1024 * 1024;
+/// Members each node sends a batch of transactions to. A committee of up to
+/// five is one hop from the origin.
+pub const DEFAULT_RELAY_FANOUT: usize = 4;
+/// Relayed batches waiting to be passed on before the oldest is dropped.
+const MAX_RELAY_QUEUE: usize = 256;
 /// Forwarded identifiers kept before pruning those no longer pending.
 const GOSSIP_MEMORY: usize = 32_768;
 /// Wait before offering a peer what its full pending pool refused.
@@ -327,39 +336,227 @@ enum CompactReply {
     /// Positions of proposed transactions missing from the pending pool.
     Missing(Vec<u32>),
 }
-/// What this node has forwarded, and to whom.
+/// Transactions on their way through a relay tree.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RelayBatch {
+    /// The node whose clients sent them. With the batch it fixes the tree.
+    origin: Id,
+    /// False for a direct retry, which the receiver keeps but does not forward.
+    relay: bool,
+    txs: Vec<SignedTx>,
+}
+/// The sender's encoding of a [`RelayBatch`], without copies.
+#[derive(Serialize)]
+struct RelayRef<'a> {
+    origin: Id,
+    relay: bool,
+    txs: &'a [&'a SignedTx],
+}
+/// The identifier of a batch, from its transactions in order.
+fn batch_id<'a>(txs: impl Iterator<Item = &'a SignedTx>) -> Result<Id> {
+    let ids = txs.map(|tx| tx.intent.id()).collect::<Result<Vec<_>>>()?;
+    let parts: Vec<&[u8]> = ids.iter().map(|id| id.0.as_slice()).collect();
+    Ok(hash("Shera v4 relay batch", &parts))
+}
+/// Split transactions into batches of at most [`GOSSIP_BYTES`].
+fn batches<'a, 'b>(txs: &'b [&'a SignedTx]) -> Result<Vec<&'b [&'a SignedTx]>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < txs.len() {
+        let mut end = start;
+        let mut bytes = 0;
+        while end < txs.len() {
+            let size = encoded_len(txs[end])?;
+            if end > start && bytes + size > GOSSIP_BYTES {
+                break;
+            }
+            bytes += size;
+            end += 1;
+        }
+        out.push(&txs[start..end]);
+        start = end;
+    }
+    Ok(out)
+}
+/// The members that `node` forwards a batch from `origin` to. The origin is
+/// node 0 and the other members follow in the order of a hash of the batch
+/// and their key, so every batch takes its own tree. Node i forwards to
+/// nodes f·i+1 to f·i+f. No node sends a batch more than f times, wherever
+/// clients submit, and a batch reaches n members in about log_f(n) hops.
+fn relay_children(batch: Id, origin: Id, members: &[Id], node: Id, fanout: usize) -> Vec<Id> {
+    let mut order: Vec<Id> = members.iter().copied().filter(|m| *m != origin).collect();
+    order.sort_by_key(|m| hash("Shera v4 relay order", &[&batch.0, &m.0]));
+    order.insert(0, origin);
+    let Some(index) = order.iter().position(|m| *m == node) else {
+        return Vec::new();
+    };
+    order
+        .into_iter()
+        .skip(fanout * index + 1)
+        .take(fanout)
+        .collect()
+}
+/// The committee in key order, and the address of every other member.
+struct Routes {
+    me: Id,
+    members: Vec<Id>,
+    peers: BTreeMap<Id, Peer>,
+}
+impl Routes {
+    /// A node without a validator key relays nothing and starts its trees
+    /// as an origin outside the committee.
+    fn new(set: &ValidatorSet, me: Option<Id>) -> Self {
+        let mut members: Vec<Id> = set.members.iter().map(|v| v.key).collect();
+        members.sort();
+        let peers = set
+            .members
+            .iter()
+            .filter(|v| Some(v.key) != me)
+            .filter_map(|v| {
+                v.peer.map(|address| {
+                    let peer = Peer {
+                        address: address.to_string(),
+                        validator: Some(v.key),
+                    };
+                    (v.key, peer)
+                })
+            })
+            .collect();
+        Self {
+            me: me.unwrap_or_default(),
+            members,
+            peers,
+        }
+    }
+}
+/// One request of a flush: a batch for one member.
+struct Delivery<'a> {
+    to: Id,
+    origin: Id,
+    relay: bool,
+    batch: Id,
+    txs: Vec<&'a SignedTx>,
+    /// This node is the origin, so a member that misses the batch is owed it.
+    own: bool,
+}
+/// Send every delivery. Members run in parallel and each member's batches
+/// in order. After one failure the member's remaining batches fail too.
+fn deliver(
+    client: &Agent,
+    routes: &Routes,
+    blocked: &HashSet<Id>,
+    sends: &[Delivery<'_>],
+) -> Vec<Result<Vec<u32>>> {
+    let targets: BTreeSet<Id> = sends.iter().map(|d| d.to).collect();
+    let mut results: Vec<Option<Result<Vec<u32>>>> = sends.iter().map(|_| None).collect();
+    thread::scope(|scope| {
+        let jobs: Vec<_> = targets
+            .iter()
+            .map(|to| {
+                let peer = routes.peers.get(to).filter(|_| !blocked.contains(to));
+                let mine: Vec<usize> = (0..sends.len()).filter(|&i| sends[i].to == *to).collect();
+                scope.spawn(move || {
+                    let mut failed = false;
+                    let mut done = Vec::with_capacity(mine.len());
+                    for i in mine {
+                        let d = &sends[i];
+                        let outcome = match peer {
+                            Some(peer) if !failed => encode(&RelayRef {
+                                origin: d.origin,
+                                relay: d.relay,
+                                txs: &d.txs,
+                            })
+                            .and_then(|body| peer.send::<Vec<u32>>(client, "gossip", &body)),
+                            Some(_) => Err(anyhow!("an earlier batch to this member failed")),
+                            None => Err(anyhow!("member is unreachable or backing off")),
+                        };
+                        failed |= outcome.is_err();
+                        done.push((i, outcome));
+                    }
+                    done
+                })
+            })
+            .collect();
+        for job in jobs {
+            if let Ok(done) = job.join() {
+                for (i, outcome) in done {
+                    results[i] = Some(outcome);
+                }
+            }
+        }
+    });
+    results
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|| Err(anyhow!("relay worker failed"))))
+        .collect()
+}
+/// What this node has forwarded and still owes.
 #[derive(Default)]
 struct GossipState {
-    /// Pending transactions received from a peer. They are not forwarded.
+    /// Pending transactions received from a peer. Only relay trees carry them.
     received: HashSet<Id>,
-    /// Transactions sent to each peer, including sends in flight.
-    sent: BTreeMap<Peer, HashSet<Id>>,
-    /// When to try a peer again after a failed send, and the current delay.
-    retry: BTreeMap<Peer, (Instant, Duration)>,
+    /// This node's own transactions already sent into a relay tree.
+    forwarded: HashSet<Id>,
+    /// Own transactions a member missed, to send it directly later.
+    owed: BTreeMap<Id, HashSet<Id>>,
+    /// When to try a member again after a failed send, and the current delay.
+    retry: BTreeMap<Id, (Instant, Duration)>,
+    /// Batches from peers waiting for this node's children, with their origin.
+    relays: VecDeque<(Id, Vec<SignedTx>)>,
+    /// Batches already queued for relaying, so a duplicate goes no further.
+    seen: HashSet<Id>,
 }
-/// Forwards transactions that entered this node's pending pool from
-/// anywhere but a peer: client submissions and local wallets. Each
-/// transaction crosses one hop to every peer. A peer that misses a send
-/// gets it on a later flush, after a delay that doubles while it fails.
-#[derive(Default)]
+/// Moves transactions between validators through relay trees. A node sends
+/// the transactions that entered its pending pool from clients or a local
+/// wallet into a tree of its own for each batch, and forwards the batches
+/// it receives to its children in their trees. With f children per node a
+/// validator sends any batch at most f times, so a validator that most
+/// clients use does not have to upload every transaction to every peer.
 struct Gossip {
     state: Mutex<GossipState>,
     wake: Condvar,
+    fanout: usize,
 }
 impl Gossip {
+    fn new(fanout: usize) -> Self {
+        Self {
+            state: Mutex::default(),
+            wake: Condvar::new(),
+            fanout: fanout.max(1),
+        }
+    }
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, GossipState>> {
         self.state
             .lock()
             .map_err(|_| anyhow!("gossip state poisoned"))
     }
     /// Remember transactions from a peer before admitting them, so they
-    /// are not forwarded again.
+    /// are never sent into a tree of this node's own.
     fn received(&self, txs: &[SignedTx]) -> Result<()> {
         let ids = txs
             .iter()
             .map(|tx| tx.intent.id())
             .collect::<Result<Vec<_>>>()?;
         self.lock()?.received.extend(ids);
+        Ok(())
+    }
+    /// Queue a batch from a peer for this node's children in its tree.
+    fn relay(&self, origin: Id, txs: Vec<SignedTx>) -> Result<()> {
+        let id = batch_id(txs.iter())?;
+        let mut state = self.lock()?;
+        if state.seen.len() > GOSSIP_MEMORY {
+            state.seen.clear();
+        }
+        if !state.seen.insert(id) {
+            return Ok(());
+        }
+        if state.relays.len() >= MAX_RELAY_QUEUE {
+            state.relays.pop_front();
+        }
+        state.relays.push_back((origin, txs));
+        drop(state);
+        self.notify();
         Ok(())
     }
     fn notify(&self) {
@@ -370,55 +567,63 @@ impl Gossip {
             let _ = self.wake.wait_timeout(state, limit);
         }
     }
-    /// Send each peer the pending transactions it lacks from this node. A
-    /// proposer calls this before it proposes, so its peers hold what it
-    /// names.
-    fn flush(&self, ledger: &Ledger, client: &Agent, peers: &[Peer]) -> Result<()> {
+    /// Send this node's new transactions into relay trees, pass on the
+    /// batches peers relayed here, and retry members that missed this
+    /// node's own batches. A proposer calls this before it proposes.
+    fn flush(&self, ledger: &Ledger, client: &Agent, routes: &Routes) -> Result<()> {
         let now = Instant::now();
-        let plan: Vec<(Peer, Vec<Id>)> = {
-            let mut state = self.lock()?;
+        let (fresh, owed, relays, blocked) = {
+            let mut guard = self.lock()?;
+            let state = &mut *guard;
             let pending = ledger.pending_ids()?;
-            let state = &mut *state;
-            if state.received.len() > GOSSIP_MEMORY
-                || state.sent.values().any(|ids| ids.len() > GOSSIP_MEMORY)
-            {
+            if state.received.len() + state.forwarded.len() > GOSSIP_MEMORY {
                 let live: HashSet<Id> = pending.iter().copied().collect();
                 state.received.retain(|id| live.contains(id));
-                for ids in state.sent.values_mut() {
+                state.forwarded.retain(|id| live.contains(id));
+                for ids in state.owed.values_mut() {
                     ids.retain(|id| live.contains(id));
                 }
             }
-            state.sent.retain(|peer, _| peers.contains(peer));
-            state.retry.retain(|peer, _| peers.contains(peer));
-            let own: Vec<Id> = pending
+            let fresh: Vec<Id> = pending
                 .into_iter()
-                .filter(|id| !state.received.contains(id))
+                .filter(|id| !state.received.contains(id) && !state.forwarded.contains(id))
                 .collect();
-            let mut plan = Vec::new();
-            for peer in peers {
-                if state.retry.get(peer).is_some_and(|(at, _)| now < *at) {
-                    continue;
-                }
-                let sent = state.sent.entry(peer.clone()).or_default();
-                let fresh: Vec<Id> = own
-                    .iter()
-                    .copied()
-                    .filter(|id| !sent.contains(id))
-                    .collect();
-                if !fresh.is_empty() {
-                    // Marked before sending, so a concurrent flush skips them.
-                    sent.extend(fresh.iter().copied());
-                    plan.push((peer.clone(), fresh));
-                }
-            }
-            plan
+            state.forwarded.extend(fresh.iter().copied());
+            state
+                .owed
+                .retain(|m, ids| !ids.is_empty() && routes.peers.contains_key(m));
+            state.retry.retain(|m, _| routes.members.contains(m));
+            let blocked: HashSet<Id> = state
+                .retry
+                .iter()
+                .filter(|(_, (at, _))| now < *at)
+                .map(|(m, _)| *m)
+                .collect();
+            let due: Vec<Id> = state
+                .owed
+                .keys()
+                .copied()
+                .filter(|m| !blocked.contains(m))
+                .collect();
+            let owed: Vec<(Id, Vec<Id>)> = due
+                .into_iter()
+                .filter_map(|m| {
+                    state
+                        .owed
+                        .remove(&m)
+                        .map(|ids| (m, ids.into_iter().collect()))
+                })
+                .collect();
+            let relays: Vec<(Id, Vec<SignedTx>)> = state.relays.drain(..).collect();
+            (fresh, owed, relays, blocked)
         };
-        if plan.is_empty() {
+        if fresh.is_empty() && owed.is_empty() && relays.is_empty() {
             return Ok(());
         }
-        let wanted: Vec<Id> = plan
+        let wanted: Vec<Id> = fresh
             .iter()
-            .flat_map(|(_, ids)| ids.iter().copied())
+            .chain(owed.iter().flat_map(|(_, ids)| ids.iter()))
+            .copied()
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -428,89 +633,137 @@ impl Gossip {
             .zip(ledger.pending_by_ids(&wanted)?)
             .filter_map(|(id, tx)| tx.map(|tx| (id, tx)))
             .collect();
-        let targets: Vec<Peer> = plan.iter().map(|(peer, _)| peer.clone()).collect();
-        // Each outcome lists the transactions the peer's full pool refused.
-        let deliver = |peer: &Peer| -> Result<Vec<Id>> {
-            let ids = &plan
-                .iter()
-                .find(|(p, _)| p == peer)
-                .context("unplanned gossip peer")?
-                .1;
-            let txs: Vec<&SignedTx> = ids.iter().filter_map(|id| bodies.get(id)).collect();
-            let mut refused = Vec::new();
-            let mut start = 0;
-            while start < txs.len() {
-                let mut end = start;
-                let mut bytes = 0;
-                while end < txs.len() {
-                    let size = encoded_len(txs[end])?;
-                    if end > start && bytes + size > GOSSIP_BYTES {
-                        break;
-                    }
-                    bytes += size;
-                    end += 1;
-                }
-                let positions: Vec<u32> =
-                    peer.send(client, "gossip", &encode(&txs[start..end])?)?;
-                for p in positions {
-                    if let Some(tx) = txs.get(start + p as usize) {
-                        refused.push(tx.intent.id()?);
-                    }
-                }
-                start = end;
+        let mut sends = Vec::new();
+        let own: Vec<&SignedTx> = fresh.iter().filter_map(|id| bodies.get(id)).collect();
+        for part in batches(&own)? {
+            let batch = batch_id(part.iter().copied())?;
+            for to in relay_children(batch, routes.me, &routes.members, routes.me, self.fanout) {
+                sends.push(Delivery {
+                    to,
+                    origin: routes.me,
+                    relay: true,
+                    batch,
+                    txs: part.to_vec(),
+                    own: true,
+                });
             }
-            Ok(refused)
-        };
-        let outcomes: BTreeMap<Peer, Result<Vec<Id>>> =
-            ask_peers(&targets, |peer| Ok((peer.clone(), deliver(peer))))
-                .into_iter()
-                .collect();
-        let mut state = self.lock()?;
-        for (peer, ids) in plan {
-            let (forget, delay) = match outcomes.get(&peer) {
-                Some(Ok(refused)) if refused.is_empty() => {
-                    state.retry.remove(&peer);
-                    continue;
+        }
+        for (origin, txs) in &relays {
+            let refs: Vec<&SignedTx> = txs.iter().collect();
+            let batch = batch_id(refs.iter().copied())?;
+            for to in relay_children(batch, *origin, &routes.members, routes.me, self.fanout) {
+                sends.push(Delivery {
+                    to,
+                    origin: *origin,
+                    relay: true,
+                    batch,
+                    txs: refs.clone(),
+                    own: false,
+                });
+            }
+        }
+        for (to, ids) in &owed {
+            let txs: Vec<&SignedTx> = ids.iter().filter_map(|id| bodies.get(id)).collect();
+            for part in batches(&txs)? {
+                sends.push(Delivery {
+                    to: *to,
+                    origin: routes.me,
+                    relay: false,
+                    batch: batch_id(part.iter().copied())?,
+                    txs: part.to_vec(),
+                    own: true,
+                });
+            }
+        }
+        let first = deliver(client, routes, &blocked, &sends);
+        // A member that missed a relayed batch is skipped: its children get it directly.
+        let mut detours = Vec::new();
+        for (d, outcome) in sends.iter().zip(&first) {
+            if outcome.is_err() && d.relay {
+                for to in relay_children(d.batch, d.origin, &routes.members, d.to, self.fanout) {
+                    detours.push(Delivery {
+                        to,
+                        origin: d.origin,
+                        relay: true,
+                        batch: d.batch,
+                        txs: d.txs.clone(),
+                        own: d.own,
+                    });
                 }
-                // The peer's pool was full. Offer these again after a pause.
-                Some(Ok(refused)) => (refused.clone(), GOSSIP_REFUSED_PAUSE),
-                failed => {
-                    let delay = state
-                        .retry
-                        .get(&peer)
-                        .map_or(Duration::from_secs(1), |(_, d)| {
-                            (*d * 2).min(GOSSIP_BACKOFF)
-                        });
-                    if let Some(Err(e)) = failed {
+            }
+        }
+        let second = deliver(client, routes, &blocked, &detours);
+        let mut guard = self.lock()?;
+        let state = &mut *guard;
+        let mut failed = BTreeSet::new();
+        let mut paused = BTreeSet::new();
+        let mut reached = BTreeSet::new();
+        for (d, outcome) in sends.iter().zip(&first).chain(detours.iter().zip(&second)) {
+            match outcome {
+                Ok(refused) if refused.is_empty() => {
+                    reached.insert(d.to);
+                }
+                // The member's pool was full. Offer its share again after a pause.
+                Ok(refused) => {
+                    if d.own {
+                        let owed = state.owed.entry(d.to).or_default();
+                        for p in refused {
+                            if let Some(tx) = d.txs.get(*p as usize) {
+                                owed.insert(tx.intent.id()?);
+                            }
+                        }
+                        paused.insert(d.to);
+                    }
+                }
+                Err(e) => {
+                    if d.own {
+                        let owed = state.owed.entry(d.to).or_default();
+                        for tx in &d.txs {
+                            owed.insert(tx.intent.id()?);
+                        }
+                    }
+                    let reachable = routes.peers.contains_key(&d.to) && !blocked.contains(&d.to);
+                    if failed.insert(d.to) && reachable {
+                        let delay = state
+                            .retry
+                            .get(&d.to)
+                            .map_or(Duration::from_secs(1), |(_, delay)| {
+                                (*delay * 2).min(GOSSIP_BACKOFF)
+                            });
                         eprintln!(
                             "gossip to {}: {e:#}; retrying in {} ms",
-                            peer.address,
+                            d.to,
                             delay.as_millis()
                         );
+                        state.retry.insert(d.to, (now + delay, delay));
                     }
-                    (ids, delay)
-                }
-            };
-            if let Some(sent) = state.sent.get_mut(&peer) {
-                for id in &forget {
-                    sent.remove(id);
                 }
             }
-            state.retry.insert(peer, (now + delay, delay));
+        }
+        for member in paused.difference(&failed) {
+            state
+                .retry
+                .insert(*member, (now + GOSSIP_REFUSED_PAUSE, GOSSIP_REFUSED_PAUSE));
+        }
+        for member in reached.difference(&failed) {
+            if !paused.contains(member) {
+                state.retry.remove(member);
+            }
         }
         Ok(())
     }
 }
-/// Forward new pending transactions to the current peers. A submission
-/// wakes this thread at once. Transactions a local wallet wrote to the
-/// database leave within a quarter second.
-fn gossip(ledger: Ledger, state: Arc<Gossip>, configured: Vec<String>, me: Option<Id>) {
+/// Send new pending transactions into relay trees and pass on relayed
+/// batches. A submission or a relayed batch wakes this thread at once.
+/// Transactions a local wallet wrote to the database leave within a quarter
+/// second.
+fn gossip(ledger: Ledger, state: Arc<Gossip>, me: Option<Id>) {
     let client = agent();
     loop {
         state.wait(Duration::from_millis(250));
         let sent = ledger
             .committee()
-            .and_then(|set| state.flush(&ledger, &client, &active_peers(&configured, &set, me)));
+            .and_then(|set| state.flush(&ledger, &client, &Routes::new(&set, me)));
         if let Err(e) = sent {
             eprintln!("gossip: {e:#}");
         }
@@ -693,14 +946,17 @@ fn route(ledger: &mut Ledger, cx: &Serving<'_>, r: &Incoming) -> Result<Vec<u8>>
         }
         // Transactions another node received from clients. They are not forwarded again.
         (true, ["", "v1", "gossip"]) => {
-            let txs: Vec<SignedTx> = r.parse()?;
-            cx.gossip.received(&txs)?;
-            // The sender offers what a full pool refused again later.
+            let batch: RelayBatch = r.parse()?;
+            cx.gossip.received(&batch.txs)?;
+            // The origin offers what a full pool refused again later.
             let refused: Vec<u32> = ledger
-                .import_pending(&txs)?
+                .import_pending(&batch.txs)?
                 .into_iter()
                 .map(|i| i as u32)
                 .collect();
+            if batch.relay {
+                cx.gossip.relay(batch.origin, batch.txs)?;
+            }
             out.body(refused)
         }
         (true, ["", "v1", "prevote-ids"]) => {
@@ -1102,6 +1358,7 @@ pub fn serve(
     key: Option<SigningKey>,
     idle_millis: u64,
     relay: Relay,
+    fanout: usize,
 ) -> Result<()> {
     ensure!(peers.len() <= MAX_PEERS, "too many peers");
     for peer in &peers {
@@ -1126,7 +1383,7 @@ pub fn serve(
     let key = key.map(Arc::new);
     let cache = Arc::new(ProposalCache::default());
     let hub = relay.hub.then(Arc::<Hub>::default);
-    let gossip_state = Arc::new(Gossip::default());
+    let gossip_state = Arc::new(Gossip::new(fanout));
     let isolated = key.is_some()
         && peers.is_empty()
         && ledger.genesis().staking.is_none()
@@ -1143,10 +1400,9 @@ pub fn serve(
         thread::spawn(move || relay_client(upstream, relay_db, key, cache, state));
     }
     if !isolated {
-        let (gossip_db, state, configured) =
-            (ledger.open_worker(db)?, gossip_state.clone(), peers.clone());
+        let (gossip_db, state) = (ledger.open_worker(db)?, gossip_state.clone());
         let me = key.as_deref().map(public);
-        thread::spawn(move || gossip(gossip_db, state, configured, me));
+        thread::spawn(move || gossip(gossip_db, state, me));
     }
     let client = agent();
     let mut last_error = None;
@@ -1266,8 +1522,8 @@ fn tick(
     if ledger.head()? != head || active_round(&head, ledger.genesis(), now()?) != Some(round) {
         return Ok(());
     }
-    // Peers must hold every client transaction this node will name.
-    gossip.flush(ledger, client, peers)?;
+    // Send queued client transactions into their trees before naming them.
+    gossip.flush(ledger, client, &Routes::new(&current, Some(public(key))))?;
     let proposal = ledger.propose(key, round, time, carry)?;
     let header = &proposal.block.header;
     let reference = ProposalRef::new(&proposal)?;
@@ -1454,6 +1710,53 @@ mod tests {
         assert_eq!(active_round(&parent, &g, start + 62_000 + 32_000), Some(6));
         g.block_millis = 2_000;
         assert_eq!(round_base(&g), 12_000);
+    }
+
+    #[test]
+    fn relay_trees_reach_every_member_once_and_bound_each_sender() {
+        let members: Vec<Id> = (1..=16u8).map(|n| Id([n; 32])).collect();
+        for b in 0..20u8 {
+            let batch = Id([b; 32]);
+            // A validator's own batch, and one from a node outside the committee.
+            for origin in [members[3], Id::default()] {
+                let mut reached = BTreeSet::new();
+                let mut frontier = vec![origin];
+                let mut levels = 0;
+                while !frontier.is_empty() {
+                    let mut next = Vec::new();
+                    for node in frontier {
+                        let children = relay_children(batch, origin, &members, node, 4);
+                        assert!(children.len() <= 4);
+                        for child in children {
+                            assert!(reached.insert(child), "a member got a batch twice");
+                            next.push(child);
+                        }
+                    }
+                    frontier = next;
+                    levels += 1;
+                }
+                let others: BTreeSet<Id> =
+                    members.iter().copied().filter(|m| *m != origin).collect();
+                assert_eq!(reached, others);
+                // Two hops reach 4 + 16 members.
+                assert_eq!(levels, 3);
+            }
+        }
+        // Different batches take different trees.
+        let first = relay_children(Id([1; 32]), members[0], &members, members[0], 4);
+        assert!((2..40u8).any(|b| relay_children(
+            Id([b; 32]),
+            members[0],
+            &members,
+            members[0],
+            4
+        ) != first));
+        // A committee of five is one hop from the origin.
+        let small = &members[..5];
+        assert_eq!(
+            relay_children(Id([9; 32]), small[0], small, small[0], 4).len(),
+            4
+        );
     }
 
     #[test]

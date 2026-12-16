@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use crt_zkvm::{
-    auth::SigningKey,
+    auth::{Scheme, SigningKey},
     chain::{
         Action, Approval, BLOCK_GAS_LIMIT, Deposit, Genesis, Intent, Kind, MAX_BLOCK_TXS,
         MAX_LIFETIME, MAX_TX_BYTES, PROOF_GAS, Policy, Receipt, RoundProposal, SignedTx, Status,
@@ -211,6 +211,9 @@ enum Command {
         samples: usize,
         #[arg(long, default_value_t = 256)]
         batch_size: usize,
+        /// Signature scheme of the benchmark validator and sender.
+        #[arg(long, default_value = "fn-dsa-512", value_parser = Scheme::parse)]
+        scheme: Scheme,
     },
 }
 
@@ -247,6 +250,10 @@ struct DevnetArgs {
     /// Ports still count up from the base port. Defaults to 127.0.0.1.
     #[arg(long)]
     host: Vec<Ipv4Addr>,
+    /// Signature scheme of the validator keys and the faucet, treasury and
+    /// default wallets.
+    #[arg(long, default_value = "fn-dsa-512", value_parser = Scheme::parse)]
+    scheme: Scheme,
 }
 #[derive(Subcommand)]
 enum StakeCommand {
@@ -382,6 +389,9 @@ enum WalletCommand {
     Create {
         #[arg(short,long,default_value=DEFAULT)]
         name: String,
+        /// fn-dsa-512 signatures are 666 bytes. ml-dsa-44 (FIPS 204) signatures are 2,420.
+        #[arg(long, default_value = "fn-dsa-512", value_parser = Scheme::parse)]
+        scheme: Scheme,
     },
     List,
     Address {
@@ -1288,16 +1298,17 @@ pub fn run() -> Result<()> {
         Command::Bench {
             samples,
             batch_size,
-        } => bench(samples, batch_size),
+            scheme,
+        } => bench(samples, batch_size, scheme),
     }
 }
 fn wallet_command(app: &App, command: WalletCommand) -> Result<()> {
     match command {
-        WalletCommand::Create { name } => {
-            let secret = app.keys.create(&name)?;
+        WalletCommand::Create { name, scheme } => {
+            let secret = app.keys.create_with(&name, scheme)?;
             let key = secret.verifying_key();
             print_json(
-                &serde_json::json!({"name":name,"address":address(key.id()),"key_id":key.id(),"public_key":key}),
+                &serde_json::json!({"name":name,"scheme":scheme.name(),"address":address(key.id()),"key_id":key.id(),"public_key":key}),
             )
         }
         WalletCommand::List => {
@@ -1463,6 +1474,7 @@ fn devnet(args: DevnetArgs) -> Result<()> {
         idle_ms,
         relayed,
         host,
+        scheme,
     } = args;
     let dir = &directory;
     let interval = if let Some(seconds) = block_seconds {
@@ -1535,11 +1547,14 @@ fn devnet(args: DevnetArgs) -> Result<()> {
         fs::create_dir(&root)?;
         let db = root.join("shera.db");
         let bind = SocketAddr::new(host_of(i), base_port + i as u16);
-        let key = Keys::for_db(&db).create(VALIDATOR)?;
+        let key = Keys::for_db(&db).create_with(VALIDATOR, scheme)?;
         // A relayed validator announces the hub and never receives connections.
         let announced = if i >= count - relayed { hub } else { bind };
         pubs.push(Validator::new(key.verifying_key().clone(), initial).with_peer(Some(announced)));
         nodes.push((root, db, bind));
+    }
+    for name in [DEFAULT, FAUCET, TREASURY] {
+        client.keys.ensure_with(name, scheme)?;
     }
     let genesis = client.genesis(chain_id, pubs)?;
     write_json(&dir.join("genesis.json"), &genesis)?;
@@ -1769,7 +1784,7 @@ fn identity_command(app: &App, command: IdentityCommand) -> Result<()> {
         }
     }
 }
-fn bench(samples: usize, batch_size: usize) -> Result<()> {
+fn bench(samples: usize, batch_size: usize, scheme: Scheme) -> Result<()> {
     ensure!((1..=100).contains(&samples), "samples must be in 1..=100");
     ensure!(
         (1..=MAX_BLOCK_TXS).contains(&batch_size),
@@ -1787,8 +1802,9 @@ fn bench(samples: usize, batch_size: usize) -> Result<()> {
     let mut vote_times = Vec::new();
     let mut cached_commit_times = Vec::new();
     let tmp = tempfile::tempdir()?;
-    let validator = SigningKey::from_seed(&[51; 32]);
-    let sender = SigningKey::from_seed(&[52; 32]);
+    let validator = SigningKey::from_seed_with(scheme, &[51; 32]);
+    let sender = SigningKey::from_seed_with(scheme, &[52; 32]);
+    let mut canonical_sizes = Vec::new();
     let sender_addr = address(public(&sender));
     let g = Genesis {
         protocol: crt_zkvm::chain::VERSION,
@@ -1876,6 +1892,7 @@ fn bench(samples: usize, batch_size: usize) -> Result<()> {
             verified.as_secs_f64() * 1000.0,
             serde_json::to_vec(&block)?.len(),
         ));
+        canonical_sizes.push(encode(&block)?.len());
     }
     let summarize = |mut times: Vec<(f64, f64, usize)>, first: &str, second: &str, size: &str| {
         let n = times.len();
@@ -1890,14 +1907,17 @@ fn bench(samples: usize, batch_size: usize) -> Result<()> {
         times.sort_by(f64::total_cmp);
         times[times.len() / 2]
     };
+    canonical_sizes.sort_unstable();
     print_json(&serde_json::json!({
         "arch":std::env::consts::ARCH,
+        "scheme":scheme.name(),
         "samples":samples,
         "template_preprocessing_ms":setup,
         "private_range_and_add":summarize(circuit_times, "median_prove_ms", "median_verify_ms", "median_proof_bytes"),
         "sqlite_block": {
             "transfers": batch_size,
             "including_apply_and_commit": summarize(block_times, "median_seal_ms", "median_observer_ms", "median_block_bytes"),
+            "median_canonical_block_bytes": canonical_sizes[canonical_sizes.len() / 2],
             "voter_median_prevote_ms": median(vote_times),
             "voter_median_commit_after_prevote_ms": median(cached_commit_times)
         }

@@ -5,14 +5,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::auth::SigningKey;
-use anyhow::{Context, Result, ensure};
+use crate::auth::{Scheme, SigningKey};
+use anyhow::{Context, Result, bail, ensure};
 use rand_core::{OsRng, RngCore};
 use zeroize::Zeroizing;
 
 use crate::types::{Id, address, public, read_limited, valid_name};
 
 const SEED_PREFIX: &str = "shera-ml-dsa-44:";
+const FN_DSA_SEED_PREFIX: &str = "shera-fn-dsa-512:";
 
 pub const DEFAULT: &str = "default";
 pub const FAUCET: &str = "faucet";
@@ -45,16 +46,24 @@ impl Keys {
         );
         decode(std::str::from_utf8(&buf)?)
     }
+    /// A new key of the default scheme, FN-DSA-512.
     pub fn create(&self, name: &str) -> Result<SigningKey> {
-        let key = SigningKey::generate()?;
+        self.create_with(name, Scheme::default())
+    }
+    pub fn create_with(&self, name: &str, scheme: Scheme) -> Result<SigningKey> {
+        let key = SigningKey::generate_with(scheme)?;
         self.import(name, &key)?;
         Ok(key)
     }
     pub fn ensure(&self, name: &str) -> Result<SigningKey> {
+        self.ensure_with(name, Scheme::default())
+    }
+    /// Load a key, or create one of this scheme if none exists.
+    pub fn ensure_with(&self, name: &str, scheme: Scheme) -> Result<SigningKey> {
         if self.exists(name)? {
             self.load(name)
         } else {
-            self.create(name)
+            self.create_with(name, scheme)
         }
     }
     pub fn import(&self, name: &str, key: &SigningKey) -> Result<()> {
@@ -107,18 +116,26 @@ impl Keys {
     }
 }
 pub fn decode(text: &str) -> Result<SigningKey> {
-    let seed = text
-        .trim()
-        .strip_prefix(SEED_PREFIX)
-        .context("expected a protocol 2 ML-DSA-44 seed file with the shera-ml-dsa-44 prefix")?;
+    let text = text.trim();
+    let (scheme, seed) = if let Some(seed) = text.strip_prefix(SEED_PREFIX) {
+        (Scheme::MlDsa44, seed)
+    } else if let Some(seed) = text.strip_prefix(FN_DSA_SEED_PREFIX) {
+        (Scheme::FnDsa512, seed)
+    } else {
+        bail!("expected a seed file with the shera-ml-dsa-44 or shera-fn-dsa-512 prefix")
+    };
     let mut bytes = Zeroizing::new([0; 32]);
-    hex::decode_to_slice(seed, bytes.as_mut()).context("expected a 32-byte ML-DSA seed")?;
-    Ok(SigningKey::from_seed(&bytes))
+    hex::decode_to_slice(seed, bytes.as_mut()).context("expected a 32-byte seed")?;
+    Ok(SigningKey::from_seed_with(scheme, &bytes))
 }
 pub fn encode(key: &SigningKey) -> Zeroizing<String> {
+    let prefix = match key.scheme() {
+        Scheme::MlDsa44 => SEED_PREFIX,
+        Scheme::FnDsa512 => FN_DSA_SEED_PREFIX,
+    };
     let seed = key.export_seed();
     let hex_seed = Zeroizing::new(hex::encode(seed.as_ref()));
-    Zeroizing::new(format!("{SEED_PREFIX}{}\n", *hex_seed))
+    Zeroizing::new(format!("{prefix}{}\n", *hex_seed))
 }
 pub fn write_secret(dest: &Path, key: &SigningKey) -> Result<()> {
     write_private(dest, encode(key).as_bytes())

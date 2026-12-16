@@ -23,7 +23,9 @@ jobs:
         run: python3 scripts/edge_profile.py target/release/shera target/release/shera-light
       - name: Measure private proofs and block replay on ARM64
         if: matrix.runner == 'ubuntu-24.04-arm'
-        run: target/release/shera bench --samples 3 --batch-size 256
+        run: |
+          target/release/shera bench --samples 3 --batch-size 256 --scheme ml-dsa-44
+          target/release/shera bench --samples 3 --batch-size 256 --scheme fn-dsa-512
       - run: python3 scripts/devnet_smoke.py target/release/shera target/release/shera-light
       - name: Trade on the contract pool, including a short history window
         run: |

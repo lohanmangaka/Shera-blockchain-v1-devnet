@@ -62,6 +62,17 @@ At 2,000 TPS a block carried about 1,081 transfers, about 22.7 million gas, at 1
 
 These runs share one machine. They show what the protocol does under each link's delay, bandwidth and loss, not how fast a phone's processor checks a block. On the runner's ARM64 cores a 256-transfer FN-DSA block replayed in 8.1 ms against 11.1 ms for ML-DSA-44, and its canonical size was 214 KB against 666 KB. The result files are in [`benchmarks/network`](benchmarks/network).
 
+### The same phone after these changes
+
+The Kirin 710 phone from the earlier sections ran `shera bench --samples 3 --batch-size 500` from build `1fad6e4` at the lowest priority, once per scheme. The benchmark process saw three of its eight cores. Each figure is the median of three 500-transfer blocks:
+
+| Scheme | Bytes per transfer | Seal | Replay | Prevote check | Commit after prevote |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ML-DSA-44 | 2,592 | 101 ms | 118 ms | 95 ms | 47 ms |
+| FN-DSA-512 | 831 | 94 ms | 83 ms | 52 ms | 28 ms |
+
+Before this branch the phone replayed the same 500 ML-DSA-44 transfers in 169 ms. Checking signatures on several cores brought that to 118 ms, and FN-DSA-512 to 83 ms, about 0.17 ms per transfer instead of 0.33. A full-target block of 714 transfers now replays in about 120 ms. The gas target is unchanged: a swap also runs contract code, which this benchmark does not measure, so the target should move only after a swap run on the phone. The output is in [`phone-bench-ml-dsa-44.json`](benchmarks/phone-bench-ml-dsa-44.json) and [`phone-bench-fn-dsa-512.json`](benchmarks/phone-bench-fn-dsa-512.json).
+
 ## December 15, 2026 · protocol 4 contract pool
 
 The same ARM64 phone ran the pool as a contract, `examples/amm.shera`, with builds from GitHub Actions. Each run finalized 50 blocks of 500 individually signed swaps from four traders against one pool with a 250 ms minimum slot. The wallet, the harness and one fixed validator shared the device. `scripts/amm_bench.py` checked every payout against an exact integer reference, then the pool balances, every trader and provider balance and both token supplies.

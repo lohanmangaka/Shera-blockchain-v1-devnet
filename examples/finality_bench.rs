@@ -13,10 +13,11 @@ use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use crt_zkvm::{
     auth::SigningKey,
-    chain::{Action, Block, CertifiedHeader, Genesis, Header, Intent, VERSION, Validator},
+    chain::{
+        Action, Block, CertifiedHeader, Genesis, Header, Intent, MAX_BLOCK_TXS, VERSION, Validator,
+    },
     ledger::Ledger,
     network::{self, agent, get, post},
-    proof::MAX_BATCH_TRANSFERS,
     types::{Amount, Id, NATIVE, SUPPLY, UNIT, address, hash, public},
     wallet::Keys,
 };
@@ -46,7 +47,7 @@ impl Drop for Nodes {
 fn main() -> Result<()> {
     let args = Args::parse();
     ensure!(
-        (1..=MAX_BATCH_TRANSFERS).contains(&args.transfers),
+        (1..=MAX_BLOCK_TXS).contains(&args.transfers),
         "invalid transfer count"
     );
     let binary = args.binary.canonicalize()?;
@@ -98,14 +99,14 @@ fn main() -> Result<()> {
     }
     let leader = Ledger::open(&paths[0])?;
     let head = leader.head()?;
-    let anchor = head.anchor()?;
     let mut transfers = Vec::with_capacity(args.transfers);
     for i in 0..args.transfers as u64 {
         let intent = Intent {
-            anchor: anchor.clone(),
+            chain: leader.id(),
             sender: sender_address,
             nonce: i,
-            gas_limit: 26_000,
+            expires: head.height + 256,
+            gas_limit: 21_000,
             fee_cap: Amount(head.child_fee()?),
             tip: Amount(0),
             action: Action::Send {
@@ -114,7 +115,7 @@ fn main() -> Result<()> {
                 amount: Amount(UNIT),
             },
         };
-        transfers.push(leader.prepare_transaction(intent, &[sender], &[], &[], true)?);
+        transfers.push(leader.prove_transaction(intent, &[sender], &[], &[])?);
     }
     drop(sockets);
     let mut nodes = Nodes::default();

@@ -4,6 +4,8 @@ Install with `cargo install --locked --path .` or use `target/release/shera` aft
 
 ## Standalone ledger
 
+The standalone defaults are built into the CLI. With no local configuration it uses `shera-dev`, `data/shera.db` and loopback port 30303. A local `config.toml` overrides these defaults. Generated multi-validator configurations are specific to their devnet.
+
 ```bash
 shera init --chain-id my-devnet --export-genesis genesis.json
 shera wallet create --name alice
@@ -15,6 +17,12 @@ shera query status
 
 A recipient can be a local wallet name or a 32-byte hex address. The wallet directory defaults to the database filename plus `.keys`. `shera wallet public-key` prints the ML-DSA-44 verification key. `shera wallet key-id` prints its 32-byte fingerprint for policies and issuer trust, and `shera wallet address` prints the account address. Use `shera wallet export --name alice --out alice.key` and `shera wallet import --name alice --file alice.key` when moving keys. On Unix the CLI creates secret files with mode `0600`.
 
+For a smaller local history, pass `--retain-blocks 128` to `shera init` or `shera devnet` at genesis. The node still verifies every block. It retains the latest 128 bodies and receipts along with genesis, header certificates and historical Merkle nodes. Old bodies and receipts expire automatically. Keep at least one archival peer for full synchronization from earlier heights. Omitting the flag creates an archive.
+
+New databases use schema 5. Existing schema 4 nodes continue to read and write JSON records. To obtain compact storage for an existing chain, initialize a separate observer with the same genesis and sync it from an archive. Verify the certified head and balances before retiring an old observer. Keep the original voting database with its validator key to preserve outstanding votes and locks. Older binaries cannot open a schema 5 database.
+
+For batch settlement, send a JSON array of up to 1,024 transaction IDs to `POST /v1/receipts`. The response is an array in request order from one SQLite snapshot. A missing or expired receipt gives `null` at its position. A receipt query is a convenience for a trusted node. Use certified state proofs to check balances independently.
+
 ```bash
 shera token create --name "Alice Token" --symbol ALC --decimals 6 --supply 1000 --from alice
 shera send --from alice --to default --amount 2.125 --token ALC
@@ -23,9 +31,9 @@ shera wallet balance --token ALC
 shera query block 1
 ```
 
-Amount flags are whole units with an optional fractional part. JSON protocol amounts are strings in the asset's smallest unit. Transaction flags include `--gas-limit` in gas units, `--gas-price` for the fee cap in gwei, and `--priority-fee` for the proposer tip in gwei. The CLI estimates gas from the action and current wallet policy. The faucet has a fixed starting balance and a per-request limit in genesis.
+Amount flags are whole units with an optional fractional part. JSON protocol amounts are strings in the asset's smallest unit. Transaction flags include `--gas-limit` in gas units, `--gas-price` for the fee cap in gwei, `--priority-fee` for the proposer tip in gwei and `--expires-in` for the number of heights the transaction stays valid, 128 by default. The CLI estimates gas from the action and current wallet policy, and simulates contract calls. The faucet has a fixed starting balance and a per-request limit in genesis.
 
-## Register and call a template
+## Private templates
 
 ```bash
 shera deploy --code examples/counter.shera --name counter | tee deployment.json
@@ -36,9 +44,44 @@ shera template state "$template"
 shera template info "$template"
 ```
 
-The final cell value is 12. Cells are scoped to the caller's account by default. A template registered with `--scope shared` can update shared cells and use the authenticated `caller0` through `caller7` inputs in its access rules. Pick a new `--version` and register new source to deploy a new template version.
+The final cell value is 12. Each call carries a STARK proof of its state transition. Cells are scoped to the caller's account by default. A template registered with `--kind shared` can update shared cells and use the authenticated `caller0` through `caller7` inputs in its access rules. Pick a new `--version` and register new source to deploy a new template version.
 
-Use `--witness-file` with a JSON array of Goldilocks field values for private input. The file is read locally. It stays outside the transaction envelope. Distinct block parents and wallet nonces bind proofs to the context in which they were authorized.
+Use `--witness-file` with a JSON array of Goldilocks field values for private input. The file is read locally. It stays outside the transaction envelope. The proof binds the signed intent, and validators check it against the cells at execution. If another transaction changes those cells first, the call fails and its gas is charged.
+
+## Contracts
+
+A contract runs on every validator. It can hold tokens, keep global and per-account storage and pay tokens out. The escrow example credits deposits to the sender and lets the sender withdraw them.
+
+```bash
+shera token create --name Gold --symbol GOLD --decimals 0 --supply 1000
+escrow=$(shera deploy --code examples/escrow.shera --kind contract | jq -r .output)
+shera invoke "$escrow" --arg 0 --deposit GOLD:300
+shera template storage "$escrow" 1 --account default
+shera invoke "$escrow" --arg 1,1,120 --dry-run
+shera invoke "$escrow" --arg 1,1,120
+```
+
+Arguments are unsigned 128-bit integers. `--deposit SYMBOL:AMOUNT` moves whole token units into the contract before it runs. `--with-account` names up to three more accounts the contract can address. GOLD is asset number 1 because SHERA is 0. `--dry-run` prints the receipt the call would produce now, including events and payouts, without signing. A call that would fail is refused unless `--gas-limit` is given. A failed call in a block is undone and charged, and its receipt says why it failed.
+
+To sign many calls from several wallets, list them in a JSON file. Each item accepts `signer`, an index into the repeated `--from` arguments, plus `args`, `accounts` and `deposits`:
+
+```bash
+printf '%s\n' '[{"signer":0,"args":["0"],"deposits":[{"symbol":"GOLD","amount":"5"}]}]' > calls.json
+shera invoke-batch "$escrow" calls.json --from default --out signed-calls.json
+```
+
+Replace `--out signed-calls.json` with `--peer 127.0.0.1:30303` to submit immediately. Arguments and amounts are decimal strings in JSON.
+
+A contract can read the cells that private templates prove, but cannot write them. `template info` prints a template's identifier as the two numbers a contract uses. This contract reads the counter from the private template section above:
+
+```bash
+read -r high low < <(shera template info "$template" | jq -r '.words | join(" ")')
+printf 'ACELL r0 0 %s %s 0\nEMIT r0\nHALT\n' "$high" "$low" > reader.shera
+reader=$(shera deploy --code reader.shera --kind contract | jq -r .output)
+shera invoke "$reader" --dry-run
+```
+
+The receipt's event is 12, the sender's cell 0. `SCELL` reads a shared template's cell instead. Write the numbers into the contract source rather than passing them as arguments, so that a caller cannot point the contract at a template that accepts anything.
 
 ### Standalone proof
 
@@ -96,9 +139,9 @@ shera --config localnet/config.toml faucet --address alice --amount 100 --peer 1
 shera --config localnet/config.toml wallet balance --wallet alice
 ```
 
-Use `--out signed.json` to prepare an envelope for later submission with `shera submit signed.json --peer 127.0.0.1:30304`. Transactions expire when their parent is finalized into a different tip. Build a fresh envelope against the new tip if the transaction misses its block.
+Use `--out signed.json` to prepare an envelope for later submission with `shera submit signed.json --peer 127.0.0.1:30304`. An envelope stays valid until its expiry height or until its nonce is used, so it can wait for a busy block or a later submission.
 
-Clients that already have signed envelopes can post a JSON array to `/v1/submit-batch`. The node checks the entire batch against one finalized parent and admits it in a single SQLite transaction. The reply contains the transaction IDs in submission order. An invalid envelope rolls back the batch.
+Clients that already have signed envelopes can post a JSON array to `/v1/submit-batch`. The node admits the batch in a single SQLite transaction and replies with the transaction IDs in submission order. An invalid envelope rolls back admission. A transaction that misses one block because of its nonce order or the gas and byte budget stays pending for later blocks until it expires.
 
 ### Enroll a validator
 
@@ -126,7 +169,22 @@ alice=$(shera --config localnet/config.toml wallet address --name alice)
 shera light balance --peer 127.0.0.1:30304 --checkpoint light.json "$alice"
 ```
 
-The observer verifies full blocks, including STARKs. The light client trusts its local genesis and verifies quorum certificates and Merkle paths from peers. The checkpoint file records its latest verified header. The separate `shera-light` executable accepts the same checkpoint and verifies the same signatures and paths with no ledger database or prover.
+The observer verifies full blocks, including STARKs. The light client trusts its local genesis and verifies quorum certificates and Merkle paths from peers. It applies each committee handoff and then the latest header, so a sync reads a few certificates per epoch. The checkpoint file records its latest verified header. The separate `shera-light` executable accepts the same checkpoint and verifies the same signatures and paths with no ledger database or prover.
+
+### Snapshot sync
+
+A new node can start at a peer's latest certified state instead of replaying every block:
+
+```bash
+shera -d phone.db node snapshot --genesis localnet/genesis.json --peer 127.0.0.1:30304
+shera -d phone.db node serve --observer --peer 127.0.0.1:30304
+```
+
+The node verifies the peer's head from genesis like a light client, downloads the state by trie node and checks every node against that head before it follows new blocks. A database created with `init --retain-blocks N` also drops old certificates and sweeps unreachable trie nodes, so its size stays bounded.
+
+### Validators behind carrier NAT
+
+A phone usually cannot accept connections. Announce a reachable hub as the validator's address in genesis or in its bond, run the hub with `node serve --relay-hub`, and run the phone with `node serve --relay <hub address>`. The phone keeps an outbound connection to the hub, signs in with its validator key and answers the consensus requests the hub passes on. `shera devnet --relayed 1` builds a local network whose last validator works this way.
 
 For a staked chain older than its withdrawal delay, export a recent checkpoint from a trusted full node with `shera light checkpoint --checkpoint recent.json`. Send its printed `checkpoint_hash` through a trusted channel. Verify the file with `shera-light --checkpoint recent.json --checkpoint-hash "$CHECKPOINT_HASH" status`, then sync the checkpoint from peers.
 

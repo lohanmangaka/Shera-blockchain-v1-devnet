@@ -21,7 +21,14 @@ jobs:
       - name: Profile ARM64 node and light client
         if: matrix.runner == 'ubuntu-24.04-arm'
         run: python3 scripts/edge_profile.py target/release/shera target/release/shera-light
+      - name: Measure private proofs and block replay on ARM64
+        if: matrix.runner == 'ubuntu-24.04-arm'
+        run: target/release/shera bench --samples 3 --batch-size 256
       - run: python3 scripts/devnet_smoke.py target/release/shera target/release/shera-light
+      - name: Trade on the contract pool, including a short history window
+        run: |
+          python3 scripts/amm_bench.py target/release/shera --blocks 3 --swaps-per-block 48 --block-ms 100 --state-dir target/amm-smoke
+          python3 scripts/amm_bench.py target/release/shera --blocks 3 --swaps-per-block 33 --block-ms 100 --retain-blocks 2 --state-dir target/amm-retain
       - name: Package ARM64 executables
         if: matrix.runner == 'ubuntu-24.04-arm' && github.event_name == 'push'
         run: tar -czf shera-linux-arm64.tar.gz -C target/release shera shera-light

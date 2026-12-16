@@ -23,6 +23,31 @@ pub fn signer_key(key_id: Id) -> Id {
 pub fn token_key(symbol: &str) -> Id {
     hash("Shera v1 asset key", &[symbol.as_bytes()])
 }
+/// Maps an asset number to its symbol.
+pub fn token_number_key(number: u64) -> Id {
+    hash("Shera v4 asset number", &[&number.to_le_bytes()])
+}
+/// Holds the next unassigned asset number.
+pub fn token_count_key() -> Id {
+    hash("Shera v4 asset count", &[])
+}
+/// The ledger account that holds a contract's tokens. No signing key controls it.
+pub fn contract_account(contract: Id) -> Id {
+    hash("Shera v4 contract account", &[&contract.0])
+}
+/// A contract storage entry, global when `owner` is None or scoped to one account.
+pub fn contract_key(contract: Id, owner: Option<Id>, key: u128) -> Id {
+    match owner {
+        None => hash(
+            "Shera v4 contract storage",
+            &[&contract.0, &[0], &key.to_le_bytes()],
+        ),
+        Some(owner) => hash(
+            "Shera v4 contract storage",
+            &[&contract.0, &[1], &owner.0, &key.to_le_bytes()],
+        ),
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Path {

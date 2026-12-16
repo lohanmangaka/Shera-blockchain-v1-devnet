@@ -4,6 +4,8 @@ pub mod chain;
 #[cfg(feature = "node")]
 pub mod circuit;
 #[cfg(feature = "node")]
+pub mod contract;
+#[cfg(feature = "node")]
 pub mod identity;
 #[cfg(feature = "node")]
 pub mod ledger;
@@ -19,6 +21,8 @@ pub mod light;
 pub mod network;
 pub mod staking;
 pub mod state_proof;
+#[cfg(feature = "node")]
+mod storage;
 #[cfg(feature = "light")]
 pub mod transport;
 #[cfg(feature = "node")]

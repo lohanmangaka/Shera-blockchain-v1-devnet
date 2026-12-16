@@ -1,0 +1,155 @@
+# Constant-product pools for any pair of assets, held by one contract.
+# A pool is keyed by its ordered asset pair. Reserves and total shares are
+# global storage. Liquidity shares are storage entries of each provider.
+#
+# arg0 selects the operation:
+#   0  add liquidity. Deposit both assets. arg1 is the minimum shares.
+#   1  swap. Deposit the input asset. arg1 is the output asset and arg2
+#      the minimum output.
+#   2  remove liquidity. arg1 and arg2 are the assets, arg3 the shares,
+#      arg4 and arg5 the minimum amounts of arg1 and arg2.
+# Adding emits the shares, a swap emits its output and removing emits the
+# amounts of arg1 and arg2.
+
+LOAD r15 arg0
+EQ r14 r15 1
+JUMP r14 swap
+EQ r14 r15 2
+JUMP r14 remove
+ASSERT r15 0
+
+# Add liquidity. Order the two deposits by asset number.
+LT r14 dep_asset0 dep_asset1
+JUMP r14 add_ordered
+LOAD r0 dep_asset1
+LOAD r1 dep_asset0
+LOAD r2 dep_amount1
+LOAD r3 dep_amount0
+JUMP 1 add_pool
+add_ordered:
+LOAD r0 dep_asset0
+LOAD r1 dep_asset1
+LOAD r2 dep_amount0
+LOAD r3 dep_amount1
+add_pool:
+REQUIRE r2
+REQUIRE r3
+EQ r14 r0 r1
+ASSERT r14 0
+HASH r4 r0 r1          # pool
+HASH r5 r4 1           # reserve of the lower asset
+HASH r6 r4 2           # reserve of the higher asset
+HASH r7 r4 3           # total shares
+SLOAD r8 r5
+SLOAD r9 r6
+SLOAD r10 r7
+EQ r14 r10 0
+JUMP r14 add_first
+# Later providers receive shares for the smaller proportional contribution.
+# Any excess stays in the pool for all providers.
+MULDIV r11 r2 r10 r8
+MULDIV r12 r3 r10 r9
+MIN r11 r11 r12
+JUMP 1 add_credit
+add_first:
+LOAD r11 r2
+add_credit:
+REQUIRE r11
+LE r14 arg1 r11
+REQUIRE r14
+ADD r8 r8 r2
+ADD r9 r9 r3
+ADD r10 r10 r11
+SSTORE r5 r8
+SSTORE r6 r9
+SSTORE r7 r10
+ALOAD r12 0 r4
+ADD r12 r12 r11
+ASTORE 0 r4 r12
+EMIT r11
+STOP
+
+swap:
+LOAD r0 dep_asset0     # input asset
+LOAD r1 arg1           # output asset
+LOAD r2 dep_amount0
+REQUIRE r2
+EQ r14 r0 r1
+ASSERT r14 0
+MIN r3 r0 r1
+MAX r4 r0 r1
+HASH r5 r3 r4
+HASH r6 r5 1
+HASH r7 r5 2
+# Make r6 the input reserve key and r7 the output reserve key.
+LT r14 r0 r1
+JUMP r14 swap_keys
+LOAD r8 r6
+LOAD r6 r7
+LOAD r7 r8
+swap_keys:
+SLOAD r8 r6
+SLOAD r9 r7
+REQUIRE r9
+# output = 997 × input × y ÷ (1000 × x + 997 × input), rounded down.
+MUL r10 r2 997
+MUL r11 r8 1000
+ADD r11 r11 r10
+MULDIV r12 r10 r9 r11
+REQUIRE r12
+LE r14 arg2 r12
+REQUIRE r14
+ADD r8 r8 r2
+SUB r9 r9 r12
+SSTORE r6 r8
+SSTORE r7 r9
+PAY r1 r12 0
+EMIT r12
+STOP
+
+remove:
+LOAD r0 arg1
+LOAD r1 arg2
+EQ r14 r0 r1
+ASSERT r14 0
+MIN r2 r0 r1
+MAX r3 r0 r1
+HASH r4 r2 r3
+HASH r5 r4 1
+HASH r6 r4 2
+HASH r7 r4 3
+SLOAD r8 r5
+SLOAD r9 r6
+SLOAD r10 r7
+LOAD r11 arg3
+REQUIRE r11
+# Burning more shares than the provider holds underflows and reverts.
+ALOAD r12 0 r4
+SUB r12 r12 r11
+ASTORE 0 r4 r12
+MULDIV r13 r11 r8 r10
+MULDIV r15 r11 r9 r10
+SUB r8 r8 r13
+SUB r9 r9 r15
+SUB r10 r10 r11
+SSTORE r5 r8
+SSTORE r6 r9
+SSTORE r7 r10
+# Map the lower and higher amounts back to arg1 and arg2.
+LT r14 r0 r1
+JUMP r14 remove_pay
+LOAD r12 r13
+LOAD r13 r15
+LOAD r15 r12
+remove_pay:
+LE r14 arg4 r13
+REQUIRE r14
+LE r14 arg5 r15
+REQUIRE r14
+REQUIRE r13
+REQUIRE r15
+PAY r0 r13 0
+PAY r1 r15 0
+EMIT r13
+EMIT r15
+HALT

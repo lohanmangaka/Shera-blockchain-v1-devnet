@@ -1,6 +1,6 @@
 # Shera Blockchain
 
-Shera is a Rust devnet for reusable, proof-verified contracts on edge hardware. A developer registers a circuit template once. A prover later executes it with public inputs and a private witness. Validators verify a Goldilocks STARK against the registered key and apply the proved state changes.
+Shera is a Rust devnet for contracts on edge hardware such as phones. Contracts run on every validator in a small 128-bit integer VM, hold tokens and pay them out. Private templates let a caller prove a state change with a Goldilocks STARK without revealing its inputs. Each transaction carries its own ML-DSA authorization and stays valid until its expiry height.
 
 ## Run Shera
 
@@ -19,7 +19,7 @@ A standalone instance finalizes blocks in its SQLite database. To try multiple v
 ```bash
 cargo test --release --locked
 cargo build --release --locked
-python3 scripts/devnet_smoke.py target/release/shera
+python3 scripts/devnet_smoke.py target/release/shera target/release/shera-light
 shera bench --samples 7 --batch-size 512
 ```
 
@@ -29,12 +29,16 @@ The ARM64 job in [Shera checks](https://github.com/lohanmangaka/Shera-blockchain
 
 To measure a single validator and compare full block replay with light sync, run `python3 scripts/edge_profile.py target/release/shera target/release/shera-light` on Linux with GNU `time` installed.
 
+For a reproducible phone workload, see the [50-block measurements](EDGE_RESULTS.md). They report wallet preparation time, admission, finality, memory and storage.
+
 ## How it works
 
-- **Circuit registry.** Shera assembly compiles into a deterministic instruction schedule over Goldilocks. Each immutable, versioned template records its source, input layout and verification commitment in a Merkle trie. Template calls can compose registered code and update up to four adjacent state cells atomically.
-- **STARKs.** Plonky3 provides hiding FRI commitments over Goldilocks. Full validators verify template proofs using the authenticated key and public statement. They check transaction signatures, nonces, gas and state changes separately. A block can share one STARK across many public-balance transfers.
-- **Ledger.** SQLite WAL stores blocks, receipts and immutable, path-compressed Merkle tries. SHERA begins with 100 million coins and 18 decimal places. Checked integer balances support custom assets. Base fees burn SHERA, proposers receive tips and template registrations fund the maintenance account.
-- **Finality.** A weighted validator set runs two voting phases. In a staked devnet, any funded wallet can bond a validator key and enter the next epoch election. A precommit certificate requires more than two thirds of voting power. Validators persist votes and locks and can retry with a different proposer in a later round. Light clients follow signed headers and verify state and registry proofs from peers.
+- **Contracts.** Contract assembly compiles to at most 4,096 forward-only instructions over unsigned 128-bit integers with checked arithmetic, a 256-bit multiply-divide, comparisons, hashing, key-value storage and token payouts. Validators compute every result in block order, so many users can trade on one shared pool. A call can deposit tokens into the contract's account. A failed call is undone and charged.
+- **Private templates.** A separate assembly compiles into a deterministic instruction schedule over Goldilocks. Each immutable, versioned template records its source, input layout and verification commitment in the registry trie. A call proves its update to up to four adjacent state cells.
+- **STARKs.** Plonky3 provides hiding FRI commitments over Goldilocks. Full validators verify template proofs using the authenticated key and public statement. They check transaction signatures, nonces, gas and state changes separately. Token transfers use checked integer arithmetic and carry no proof.
+- **Ledger.** SQLite WAL stores canonical postcard bodies and receipts, separate certified headers and immutable Merkle tries. Repeated writes to one balance produce a single final leaf for the block. SHERA begins with 100 million coins and 18 decimal places. Checked integer balances support custom assets. Base fees burn SHERA, proposers receive tips and template registrations fund the maintenance account.
+- **Finality.** A weighted validator set runs two voting phases. In a staked devnet, any funded wallet can bond a validator key and enter the next epoch election. A precommit certificate requires more than two thirds of voting power. Validators persist votes and locks and can retry with a different proposer in a later round, which starts after about two seconds on a fast network.
+- **Edge networking.** Nodes exchange canonical binary bodies. An idle chain finalizes a heartbeat block once a minute instead of one every slot. Light clients skip to committee handoffs. A new node can join from a verified snapshot, a node with a history window keeps its database bounded, and a validator behind carrier NAT can take part through a relay hub.
 - **Wallets and credentials.** ML-DSA-44 authenticates wallets, validators and credential issuers. A wallet can adopt a threshold key policy and a circuit-based spending rule. A holder can prove an issuer-attested age threshold while keeping the birth date and salt out of the presentation.
 
 ## Edge verification
@@ -45,7 +49,17 @@ Create a local checkpoint with the full CLI and use the separate header and Merk
 cargo build --release --locked --no-default-features --features light --bin shera-light
 ```
 
-Protocol 2 uses fresh ML-DSA keys and a new genesis. The previous devnet remains readable using the protocol 1 commit `e3e53fc`. Use a new database and wallet directory for protocol 2.
+New networks use protocol 4. It needs a fresh genesis and database. Protocol 3 remains available at commit `fb79c18` and protocol 1 at commit `e3e53fc`.
+
+On a fresh node, `shera init --retain-blocks 128` keeps the latest 128 finalized bodies and receipts, plus genesis, all certified headers and historical Merkle nodes. Keep an archive peer available for nodes that need older blocks. This option limits the largest history tables. The whole database can still grow.
+
+## Operating a private devnet
+
+Use the [CLI guide](CLI_GUIDE.md) to create a shared genesis and one database per validator. Confirm the genesis ID on each machine. Keep plain HTTP RPC on a trusted network and protect the unencrypted wallet seed files. Run only one signer for a validator key. Preserve that signer's database across restarts so it retains votes and locks. Use a separate observer to exercise recovery from an archive.
+
+Before a deployment, run the four-validator smoke test with both release binaries. It exercises proposer failover, independent replay, light sync, stake enrollment and a committee change. Check the node logs, the certified height on every peer, free space including the SQLite WAL, and the age of any light checkpoint. The [protocol notes](PROTOCOL.md) describe the trust assumptions and storage formats.
+
+This is an experimental devnet for test assets. The signature scheme is [ML-DSA-44](https://csrc.nist.gov/pubs/fips/204/final). Independent security review of the implementation, circuit soundness and consensus remains open.
 
 ## Development scope
 

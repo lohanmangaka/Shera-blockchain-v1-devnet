@@ -1,0 +1,13 @@
+# Swap through the pool contract on the sender's behalf, the way one
+# contract composes another. arg0 and arg1 are the high and low halves of
+# the pool contract's identifier, arg2 the output asset and arg3 the
+# minimum output. Deposit the input asset with the call.
+LOAD r0 1
+LOAD r1 arg2
+LOAD r2 arg3
+# The pool sees this router as its account 0, so it pays the router.
+CALL arg0 arg1 dep_asset0 dep_amount0
+# r0 now holds the pool's first event, the output amount.
+PAY arg2 r0 0
+EMIT r0
+HALT

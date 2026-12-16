@@ -1,4 +1,10 @@
-//! Goldilocks STARK proofs for registered circuits and integer transfers.
+//! Goldilocks STARK proofs for registered private templates.
+//!
+//! One set of constraints describes the register machine for every template.
+//! A template's program enters as public periodic columns. The verifier
+//! rebuilds them from the registered source, so a proof carries no program
+//! data, and the transcript binds a digest of the program before its first
+//! challenge.
 #[cfg(feature = "recursion")]
 pub mod recursive;
 
@@ -14,12 +20,11 @@ use p3_field::{
 use p3_fri::{FriParameters, HidingFriPcs};
 use p3_goldilocks::Goldilocks as F;
 use p3_matrix::dense::RowMajorMatrix;
-use p3_merkle_tree::{MerkleCap, MerkleTreeHidingMmcs};
+use p3_merkle_tree::MerkleTreeHidingMmcs;
 use p3_symmetric::{CompressionFunctionFromHasher, SerializingHasher};
-use p3_uni_stark::{
-    PreprocessedProverData, PreprocessedVerifierKey, Proof, StarkConfig, prove,
-    prove_with_preprocessed, setup_preprocessed, verify, verify_with_preprocessed,
-};
+use p3_uni_stark::{Proof, StarkConfig, prove, verify};
+#[cfg(feature = "recursion")]
+use p3_uni_stark::{prove_with_preprocessed, setup_preprocessed, verify_with_preprocessed};
 use rand::{
     SeedableRng,
     rngs::{StdRng, SysRng},
@@ -35,12 +40,19 @@ use crate::types::Id;
 
 pub const MAX_PROOF: usize = 512 * 1024;
 const LOG_BLOWUP: usize = 4;
+/// Queries of the standalone recursion experiment, which keeps its own configuration.
+#[cfg(feature = "recursion")]
 const QUERIES: usize = 43;
+/// Protocol proofs trade four queries for 16 bits of query grinding. That
+/// keeps about 172 bits of conjectured security (39 × 4 + 16), raises the
+/// proven bound from about 86 to 94 bits and shortens every proof.
+const PROTOCOL_QUERIES: usize = 39;
+const QUERY_GRINDING_BITS: usize = 16;
 const LOG_MIN_HEIGHT: usize = 7;
+const LOG_MAX_HEIGHT: usize = 11;
 const CONTEXT: usize = 8; // 32-byte digest encoded as eight injective field limbs
 
 type Ext = CubicTrinomialExtensionField<F>;
-type Digest = [u8; 32];
 type Merkle = MerkleTreeHidingMmcs<
     F,
     u8,
@@ -62,20 +74,29 @@ fn config(rng: &mut StdRng, domain: &[u8]) -> Config {
         0,
         StdRng::from_rng(rng),
     );
+    // Folding by eight and stopping at a four-coefficient polynomial
+    // removes FRI rounds, and with them Merkle paths from every query.
     let fri = FriParameters {
         log_blowup: LOG_BLOWUP,
-        log_final_poly_len: 0,
-        max_log_arity: 2,
-        num_queries: QUERIES,
+        log_final_poly_len: 2,
+        max_log_arity: 3,
+        num_queries: PROTOCOL_QUERIES,
         batch_proof_of_work_bits: 0,
         commit_proof_of_work_bits: 0,
-        query_proof_of_work_bits: 0,
+        query_proof_of_work_bits: QUERY_GRINDING_BITS,
         mmcs: ExtensionMmcs::new(merkle.clone()),
     };
     Config::new(
         Pcs::new(Radix2Dit::default(), merkle, fri, 3, StdRng::from_rng(rng)),
         Challenger::from_hasher(domain.to_vec(), Blake3),
     )
+}
+/// The transcript of a template call starts from the program's digest, so a
+/// proof can only verify against the program its challenges were drawn for.
+fn call_config(rng: &mut StdRng, program: Id) -> Config {
+    let mut domain = CALL_DOMAIN.to_vec();
+    domain.extend_from_slice(&program.0);
+    config(rng, &domain)
 }
 fn private_rng() -> Result<StdRng> {
     StdRng::try_from_rng(&mut SysRng).map_err(|e| anyhow!("OS entropy unavailable: {e}"))
@@ -147,9 +168,214 @@ const OUT_START: usize = CONTEXT + STATE_CELLS;
 const PUB_START: usize = OUT_START + STATE_CELLS;
 const ENV_START: usize = PUB_START + MAX_PUBLIC;
 const CALL_PIS: usize = ENV_START + ENV_FIELDS;
-const CALL_DOMAIN: &[u8] = b"Shera Goldilocks CRT v1";
+const CALL_DOMAIN: &[u8] = b"Shera Goldilocks CRT v2";
 
+/// Program rows: opcode selectors, operand selectors, an immediate, the
+/// jump span and Poseidon2 round constants, one row per expanded step.
+fn program_table(program: &Program) -> RowMajorMatrix<F> {
+    let mut values = F::zero_vec(program.height() * PRE_WIDTH);
+    for (row, step) in values
+        .as_chunks_mut::<PRE_WIDTH>()
+        .0
+        .iter_mut()
+        .zip(&program.steps)
+    {
+        let set_operand = |row: &mut [F], a: Operand| match a {
+            Operand::Reg(i) => row[A_REG + i] = F::ONE,
+            Operand::Public(i) => row[A_PUB + i] = F::ONE,
+            Operand::Private(i) => row[A_PRIV + i] = F::ONE,
+            Operand::Environment(i) => row[A_ENV + i] = F::ONE,
+            Operand::Imm(x) => row[A_IMM] = x,
+        };
+        match *step {
+            Step::Math(op, d, a, b) => {
+                row[match op {
+                    Math::Load => LOAD,
+                    Math::Add => ADD,
+                    Math::Sub => SUB,
+                    Math::Mul => MUL,
+                    Math::Fold => FOLD,
+                    Math::Accumulate => ACC,
+                    Math::Half => HALF,
+                }] = F::ONE;
+                set_operand(row, a);
+                row[B_REG + b] = F::ONE;
+                row[DEST + d] = F::ONE;
+            }
+            Step::Assert(b, a) => {
+                row[ASSERT] = F::ONE;
+                row[B_REG + b] = F::ONE;
+                set_operand(row, a);
+            }
+            Step::Jump(flag, n) => {
+                row[JUMP] = F::ONE;
+                row[SPAN] = F::from_usize(n);
+                row[A_REG + flag] = F::ONE;
+            }
+            Step::Poseidon(round) => match round {
+                Round::Initial => row[INIT] = F::ONE,
+                Round::Full(c) => {
+                    row[FULL] = F::ONE;
+                    row[RC..RC + 8].copy_from_slice(&c);
+                }
+                Round::Partial(c) => {
+                    row[PART] = F::ONE;
+                    row[RC] = c;
+                }
+            },
+        }
+    }
+    RowMajorMatrix::new(values, PRE_WIDTH)
+}
+
+/// The register machine's constraints over one row of program values `p`.
+fn constrain<B: AirBuilder<F = F>>(b: &mut B, p: &[B::Expr])
+where
+    B::Expr: p3_field::Algebra<F>,
+{
+    type E<B> = <B as AirBuilder>::Expr;
+    let main = b.main();
+    let cur = main.current_slice();
+    let next = main.next_slice();
+    let pis: Vec<E<B>> = b.public_values().iter().map(|&v| v.into()).collect();
+    let q = |i: usize| p[i].clone();
+    // Every public value, including the context digest, is absorbed by the STARK transcript.
+    for (i, &value) in cur[..REGS].iter().enumerate() {
+        if (STATE..STATE + STATE_CELLS).contains(&i) {
+            let cell = i - STATE;
+            b.when_first_row()
+                .assert_eq(value, pis[CONTEXT + cell].clone());
+            b.when_last_row()
+                .assert_eq(value, pis[OUT_START + cell].clone());
+        } else {
+            b.when_first_row().assert_zero(value);
+        }
+    }
+    b.when_first_row().assert_zero(cur[SKIP]);
+    b.when_last_row().assert_zero(cur[SKIP]);
+    b.assert_bool(cur[OFF]);
+    b.assert_eq(cur[SKIP] * cur[INV], cur[OFF]);
+    let active = E::<B>::ONE - cur[OFF];
+    b.assert_zero(cur[SKIP] * active.clone());
+    for i in PRIVATE..SKIP {
+        b.when_transition().assert_eq(cur[i], next[i]);
+    }
+    let a = (0..REGS)
+        .map(|i| q(A_REG + i) * cur[i])
+        .chain((0..MAX_PUBLIC).map(|i| q(A_PUB + i) * pis[PUB_START + i].clone()))
+        .chain((0..MAX_PRIVATE).map(|i| q(A_PRIV + i) * cur[PRIVATE + i]))
+        .chain((0..ENV_FIELDS).map(|i| q(A_ENV + i) * pis[ENV_START + i].clone()))
+        .fold(q(A_IMM), |sum, x| sum + x);
+    let rhs = E::<B>::sum((0..REGS).map(|i| q(B_REG + i) * cur[i]));
+    let dest = E::<B>::sum((0..REGS).map(|i| q(DEST + i) * cur[i]));
+    let val: E<B> = cur[VAL].into();
+    let bit: E<B> = cur[BIT].into();
+    b.assert_zero(active.clone() * q(HALF) * bit.clone() * (bit.clone() - E::<B>::ONE));
+    let math = q(LOAD) * (val.clone() - a.clone())
+        + q(ADD) * (val.clone() - a.clone() - rhs.clone())
+        + q(SUB) * (val.clone() - a.clone() + rhs.clone())
+        + q(MUL) * (val.clone() - a.clone() * rhs.clone())
+        + q(FOLD) * (val.clone() - dest.clone() - a.clone() * rhs.clone())
+        + q(ACC) * (val.clone() - dest - a.clone())
+        + q(HALF) * (val.clone().double() + bit - a.clone())
+        + q(ASSERT) * (a.clone() - rhs)
+        + q(JUMP) * a.clone() * (a.clone() - E::<B>::ONE);
+    b.assert_zero(active.clone() * math);
+    b.when_transition().assert_eq(
+        next[SKIP],
+        cur[SKIP] - cur[OFF] + active.clone() * q(JUMP) * q(SPAN) * a,
+    );
+    let x: [E<B>; 8] = std::array::from_fn(|i| cur[i].into());
+    let init = circuit::external(x.clone());
+    let full = circuit::external(std::array::from_fn(|i| {
+        (x[i].clone() + q(RC + i)).exp_const_u64::<7>()
+    }));
+    let mut partial = x.clone();
+    partial[0] = (partial[0].clone() + q(RC)).exp_const_u64::<7>();
+    let partial = circuit::internal(partial);
+    for i in 0..REGS {
+        let poseidon = if i < 8 {
+            q(INIT) * (init[i].clone() - x[i].clone())
+                + q(FULL) * (full[i].clone() - x[i].clone())
+                + q(PART) * (partial[i].clone() - x[i].clone())
+        } else {
+            E::<B>::ZERO
+        };
+        let change = active.clone() * (q(DEST + i) * (val.clone() - cur[i]) + poseidon);
+        b.when_transition().assert_eq(next[i], cur[i] + change);
+    }
+}
+
+/// The execution AIR with the program as public periodic columns. Nothing
+/// about the program is committed or opened in a proof. A program column
+/// that is zero on every row, such as the selector of an unused input, is a
+/// constant in the constraints and costs neither prover nor verifier work.
+struct ProgramAir {
+    columns: Vec<Vec<F>>,
+    /// Position of each program column among the periodic columns.
+    layout: [Option<usize>; PRE_WIDTH],
+}
+impl ProgramAir {
+    /// The columns and the digest that binds the full program into the transcript.
+    fn new(program: &Program) -> (Self, Id) {
+        let table = program_table(program);
+        let height = program.height();
+        let mut digest = blake3::Hasher::new_derive_key("Shera v4 private program");
+        digest.update(&(height as u64).to_le_bytes());
+        for value in &table.values {
+            digest.update(&value.as_canonical_u64().to_le_bytes());
+        }
+        let mut layout = [None; PRE_WIDTH];
+        let mut columns = Vec::new();
+        for (index, slot) in layout.iter_mut().enumerate() {
+            let column: Vec<F> = (0..height)
+                .map(|row| table.values[row * PRE_WIDTH + index])
+                .collect();
+            if column.iter().any(|value| *value != F::ZERO) {
+                *slot = Some(columns.len());
+                columns.push(column);
+            }
+        }
+        (Self { columns, layout }, Id(*digest.finalize().as_bytes()))
+    }
+}
+impl BaseAir<F> for ProgramAir {
+    fn width(&self) -> usize {
+        WIDTH
+    }
+    fn num_public_values(&self) -> usize {
+        CALL_PIS
+    }
+    fn num_periodic_columns(&self) -> usize {
+        self.columns.len()
+    }
+    fn periodic_columns(&self) -> Cow<'_, [Vec<F>]> {
+        Cow::Borrowed(&self.columns)
+    }
+}
+impl<B: AirBuilder<F = F>> Air<B> for ProgramAir
+where
+    B::Expr: p3_field::Algebra<F>,
+{
+    fn eval(&self, b: &mut B) {
+        let values = b.periodic_values();
+        let p: Vec<B::Expr> = self
+            .layout
+            .iter()
+            .map(|slot| match slot {
+                Some(index) => values[*index].into(),
+                None => B::Expr::ZERO,
+            })
+            .collect();
+        constrain(b, &p);
+    }
+}
+
+/// The same machine with the program committed as preprocessed columns, kept
+/// for the standalone recursion experiment.
+#[cfg(feature = "recursion")]
 struct CircuitAir<'a>(Option<&'a Program>);
+#[cfg(feature = "recursion")]
 impl BaseAir<F> for CircuitAir<'_> {
     fn width(&self) -> usize {
         WIDTH
@@ -164,171 +390,51 @@ impl BaseAir<F> for CircuitAir<'_> {
         Vec::new()
     }
     fn preprocessed_trace(&self) -> Option<RowMajorMatrix<F>> {
-        let program = self.0?;
-        let mut values = F::zero_vec(program.height() * PRE_WIDTH);
-        for (row, step) in values
-            .as_chunks_mut::<PRE_WIDTH>()
-            .0
-            .iter_mut()
-            .zip(&program.steps)
-        {
-            let set_operand = |row: &mut [F], a: Operand| match a {
-                Operand::Reg(i) => row[A_REG + i] = F::ONE,
-                Operand::Public(i) => row[A_PUB + i] = F::ONE,
-                Operand::Private(i) => row[A_PRIV + i] = F::ONE,
-                Operand::Environment(i) => row[A_ENV + i] = F::ONE,
-                Operand::Imm(x) => row[A_IMM] = x,
-            };
-            match *step {
-                Step::Math(op, d, a, b) => {
-                    row[match op {
-                        Math::Load => LOAD,
-                        Math::Add => ADD,
-                        Math::Sub => SUB,
-                        Math::Mul => MUL,
-                        Math::Fold => FOLD,
-                        Math::Accumulate => ACC,
-                        Math::Half => HALF,
-                    }] = F::ONE;
-                    set_operand(row, a);
-                    row[B_REG + b] = F::ONE;
-                    row[DEST + d] = F::ONE;
-                }
-                Step::Assert(b, a) => {
-                    row[ASSERT] = F::ONE;
-                    row[B_REG + b] = F::ONE;
-                    set_operand(row, a);
-                }
-                Step::Jump(flag, n) => {
-                    row[JUMP] = F::ONE;
-                    row[SPAN] = F::from_usize(n);
-                    row[A_REG + flag] = F::ONE;
-                }
-                Step::Poseidon(round) => match round {
-                    Round::Initial => row[INIT] = F::ONE,
-                    Round::Full(c) => {
-                        row[FULL] = F::ONE;
-                        row[RC..RC + 8].copy_from_slice(&c);
-                    }
-                    Round::Partial(c) => {
-                        row[PART] = F::ONE;
-                        row[RC] = c;
-                    }
-                },
-            }
-        }
-        Some(RowMajorMatrix::new(values, PRE_WIDTH))
+        Some(program_table(self.0?))
     }
 }
-
+#[cfg(feature = "recursion")]
 impl<B: AirBuilder<F = F>> Air<B> for CircuitAir<'_>
 where
     B::Expr: p3_field::Algebra<F>,
 {
     fn eval(&self, b: &mut B) {
-        type E<B> = <B as AirBuilder>::Expr;
-        let main = b.main();
-        let cur = main.current_slice();
-        let next = main.next_slice();
         let pre = b.preprocessed().clone();
-        let p = pre.current_slice();
-        let pis: Vec<E<B>> = b.public_values().iter().map(|&v| v.into()).collect();
-        // Every public value, including the context digest, is absorbed by the STARK transcript.
-        for (i, &value) in cur[..REGS].iter().enumerate() {
-            if (STATE..STATE + STATE_CELLS).contains(&i) {
-                let cell = i - STATE;
-                b.when_first_row()
-                    .assert_eq(value, pis[CONTEXT + cell].clone());
-                b.when_last_row()
-                    .assert_eq(value, pis[OUT_START + cell].clone());
-            } else {
-                b.when_first_row().assert_zero(value);
-            }
-        }
-        b.when_first_row().assert_zero(cur[SKIP]);
-        b.when_last_row().assert_zero(cur[SKIP]);
-        b.assert_bool(cur[OFF]);
-        b.assert_eq(cur[SKIP] * cur[INV], cur[OFF]);
-        let active = E::<B>::ONE - cur[OFF];
-        b.assert_zero(cur[SKIP] * active.clone());
-        for i in PRIVATE..SKIP {
-            b.when_transition().assert_eq(cur[i], next[i]);
-        }
-        let a = (0..REGS)
-            .map(|i| p[A_REG + i] * cur[i])
-            .chain((0..MAX_PUBLIC).map(|i| p[A_PUB + i] * pis[PUB_START + i].clone()))
-            .chain((0..MAX_PRIVATE).map(|i| p[A_PRIV + i] * cur[PRIVATE + i]))
-            .chain((0..ENV_FIELDS).map(|i| p[A_ENV + i] * pis[ENV_START + i].clone()))
-            .fold(p[A_IMM].into(), |sum, x| sum + x);
-        let rhs = E::<B>::sum((0..REGS).map(|i| p[B_REG + i] * cur[i]));
-        let dest = E::<B>::sum((0..REGS).map(|i| p[DEST + i] * cur[i]));
-        let val: E<B> = cur[VAL].into();
-        let bit: E<B> = cur[BIT].into();
-        b.assert_zero(active.clone() * p[HALF] * bit.clone() * (bit.clone() - E::<B>::ONE));
-        let math = p[LOAD] * (val.clone() - a.clone())
-            + p[ADD] * (val.clone() - a.clone() - rhs.clone())
-            + p[SUB] * (val.clone() - a.clone() + rhs.clone())
-            + p[MUL] * (val.clone() - a.clone() * rhs.clone())
-            + p[FOLD] * (val.clone() - dest.clone() - a.clone() * rhs.clone())
-            + p[ACC] * (val.clone() - dest - a.clone())
-            + p[HALF] * (val.clone().double() + bit - a.clone())
-            + p[ASSERT] * (a.clone() - rhs)
-            + p[JUMP] * a.clone() * (a.clone() - E::<B>::ONE);
-        b.assert_zero(active.clone() * math);
-        b.when_transition().assert_eq(
-            next[SKIP],
-            cur[SKIP] - cur[OFF] + active.clone() * p[JUMP] * p[SPAN] * a,
-        );
-        let x: [E<B>; 8] = std::array::from_fn(|i| cur[i].into());
-        let init = circuit::external(x.clone());
-        let full = circuit::external(std::array::from_fn(|i| {
-            (x[i].clone() + p[RC + i]).exp_const_u64::<7>()
-        }));
-        let mut partial = x.clone();
-        partial[0] = (partial[0].clone() + p[RC]).exp_const_u64::<7>();
-        let partial = circuit::internal(partial);
-        for i in 0..REGS {
-            let poseidon = if i < 8 {
-                p[INIT] * (init[i].clone() - x[i].clone())
-                    + p[FULL] * (full[i].clone() - x[i].clone())
-                    + p[PART] * (partial[i].clone() - x[i].clone())
-            } else {
-                E::<B>::ZERO
-            };
-            let change = active.clone() * (p[DEST + i] * (val.clone() - cur[i]) + poseidon);
-            b.when_transition().assert_eq(next[i], cur[i] + change);
-        }
+        let p: Vec<B::Expr> = pre.current_slice().iter().map(|&v| v.into()).collect();
+        constrain(b, &p);
     }
 }
 
+/// Identifies a private template's program. `commitment` is the program
+/// digest that seeds each call's transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerificationKey {
     pub commitment: Id,
     pub log_height: u8,
 }
-/// Public circuit preprocessing retained across proofs by a prover.
+/// A program ready to prove and verify calls. Building it is cheap: it lays
+/// out the program columns and hashes them.
 pub struct PreparedCircuit {
     program: Program,
+    air: ProgramAir,
     key: VerificationKey,
-    data: PreprocessedProverData<Config>,
 }
 impl PreparedCircuit {
     pub fn new(program: Program) -> Result<Self> {
-        // Preprocessing is public. Only this seed is fixed. Witness commitments use OS entropy.
-        let setup = config(&mut StdRng::seed_from_u64(0), CALL_DOMAIN);
-        let log_height = program.height().ilog2() as u8;
-        let (data, vk) = setup_preprocessed(&setup, &CircuitAir(Some(&program)), log_height.into())
-            .map_err(|e| anyhow!("STARK setup failed: {e:?}"))?
-            .context("missing circuit preprocessing")?;
-        let root: Digest = vk.commitment.roots()[0];
+        let height = program.height();
+        ensure!(
+            (LOG_MIN_HEIGHT..=LOG_MAX_HEIGHT).contains(&(height.ilog2() as usize)),
+            "program height outside the protocol bounds"
+        );
+        let (air, commitment) = ProgramAir::new(&program);
         Ok(Self {
-            program,
             key: VerificationKey {
-                commitment: Id(root),
-                log_height,
+                commitment,
+                log_height: height.ilog2() as u8,
             },
-            data,
+            program,
+            air,
         })
     }
     pub fn key(&self) -> VerificationKey {
@@ -340,16 +446,25 @@ impl PreparedCircuit {
     pub fn prove(&self, call: Call<'_>, private: &[u64]) -> Result<([u64; STATE_CELLS], Vec<u8>)> {
         let mut trace = F::zero_vec(self.program.height() * WIDTH);
         let new = execute(&self.program, call, private, Some(&mut trace))?;
-        let config = config(&mut private_rng()?, CALL_DOMAIN);
-        let proof = prove_with_preprocessed(
+        let config = call_config(&mut private_rng()?, self.key.commitment);
+        let proof = prove(
             &config,
-            &CircuitAir(Some(&self.program)),
+            &self.air,
             RowMajorMatrix::new(trace, WIDTH),
             &call_values(call, new)?,
-            Some(&self.data),
         )
         .map_err(|e| anyhow!("STARK proving failed: {e:?}"))?;
         Ok((new, encode(&proof)?))
+    }
+    /// Check a proof that a call moved the cells from `call.old` to `new`.
+    pub fn verify(&self, call: Call<'_>, new: [u64; STATE_CELLS], proof: &[u8]) -> Result<()> {
+        let values = call_values(call, new)?;
+        // The seed only feeds prover-side salts, which a verifier never draws.
+        let config = call_config(&mut StdRng::seed_from_u64(0), self.key.commitment);
+        check(proof, usize::from(self.key.log_height), |p| {
+            verify(&config, &self.air, p, &values)
+                .map_err(|e| anyhow!("circuit STARK rejected: {e:?}"))
+        })
     }
 }
 pub fn verification_key(program: &Program) -> Result<VerificationKey> {
@@ -414,15 +529,16 @@ fn execute(
         call.public.len() == program.public && private.len() == program.private,
         "incorrect circuit input count"
     );
-    let public = call
-        .public
-        .iter()
-        .map(|&x| circuit::field(x))
-        .collect::<Result<Vec<_>>>()?;
-    let private = private
-        .iter()
-        .map(|&x| circuit::field(x))
-        .collect::<Result<Vec<_>>>()?;
+    let mut public_fields = [F::ZERO; MAX_PUBLIC];
+    let mut private_fields = [F::ZERO; MAX_PRIVATE];
+    for (dst, &x) in public_fields.iter_mut().zip(call.public) {
+        *dst = circuit::field(x)?;
+    }
+    for (dst, &x) in private_fields.iter_mut().zip(private) {
+        *dst = circuit::field(x)?;
+    }
+    let public = &public_fields[..call.public.len()];
+    let private = &private_fields[..private.len()];
     let mut machine = Machine::default();
     for (dst, src) in machine.regs[STATE..STATE + STATE_CELLS]
         .iter_mut()
@@ -431,20 +547,25 @@ fn execute(
         *dst = circuit::field(src)?;
     }
     let env = call.env.values();
-    for i in 0..program.height() {
+    let rows = if trace.is_some() {
+        program.height()
+    } else {
+        program.len()
+    };
+    for i in 0..rows {
         let regs = machine.regs;
         let skip = machine.skip;
         let step = program.steps.get(i);
         let bit = match step {
             Some(step) => machine
-                .step(step, &public, &private, &env)
+                .step(step, public, private, &env)
                 .with_context(|| format!("execution step {i}"))?,
             None => F::ZERO,
         };
         if let Some(rows) = trace.as_deref_mut() {
             let row = &mut rows[i * WIDTH..(i + 1) * WIDTH];
             row[..REGS].copy_from_slice(&regs);
-            row[PRIVATE..PRIVATE + private.len()].copy_from_slice(&private);
+            row[PRIVATE..PRIVATE + private.len()].copy_from_slice(private);
             row[SKIP] = F::from_usize(skip);
             if skip > 0 {
                 row[OFF] = F::ONE;
@@ -479,207 +600,16 @@ pub fn prove_call(
 }
 
 pub fn verify_call(
-    key: VerificationKey,
+    program: &Program,
     context: Id,
     public: &[u64],
     old: u64,
     new: u64,
     proof: &[u8],
 ) -> Result<()> {
-    verify_call_in(
-        key,
+    PreparedCircuit::new(program.clone())?.verify(
         Call::detached(context, public, old),
         one_cell(new),
         proof,
     )
-}
-pub fn verify_call_in(
-    key: VerificationKey,
-    call: Call<'_>,
-    new: [u64; STATE_CELLS],
-    proof: &[u8],
-) -> Result<()> {
-    let log_height = usize::from(key.log_height);
-    ensure!(
-        (LOG_MIN_HEIGHT..=11).contains(&log_height),
-        "invalid verification key height"
-    );
-    let values = call_values(call, new)?;
-    let key = PreprocessedVerifierKey {
-        width: PRE_WIDTH,
-        degree_bits: log_height + 1,
-        commitment: MerkleCap::from(vec![key.commitment.0]),
-    };
-    let config = config(&mut StdRng::seed_from_u64(0), CALL_DOMAIN);
-    check(proof, log_height, |p| {
-        verify_with_preprocessed(&config, &CircuitAir(None), p, &values, Some(&key))
-            .map_err(|e| anyhow!("circuit STARK rejected: {e:?}"))
-    })
-}
-
-const TRANSFER_DOMAIN: &[u8] = b"Shera Goldilocks transfer v1";
-const BATCH_DOMAIN: &[u8] = b"Shera Goldilocks block transfer batch v1";
-pub const MAX_BATCH_TRANSFERS: usize = 1024;
-
-/// One transfer per trace row. The public limbs are verifier-supplied periodic columns.
-/// Plonky3 evaluates those public polynomials independently of the carry witness commitments.
-struct TransferAir {
-    public: Vec<Vec<F>>,
-    height: usize,
-}
-impl TransferAir {
-    fn new(transfers: &[Transfer]) -> Result<Self> {
-        ensure!(
-            (1..=MAX_BATCH_TRANSFERS).contains(&transfers.len()),
-            "invalid transfer batch size"
-        );
-        let period = transfers.len().next_power_of_two();
-        let mut public = vec![F::zero_vec(period); 20];
-        for (i, t) in transfers.iter().enumerate() {
-            for (col, limb) in public.iter_mut().zip(t.limbs()) {
-                col[i] = F::from_u32(limb);
-            }
-        }
-        Ok(Self {
-            public,
-            height: period.max(1 << LOG_MIN_HEIGHT),
-        })
-    }
-}
-impl BaseAir<F> for TransferAir {
-    fn width(&self) -> usize {
-        8
-    }
-    fn num_public_values(&self) -> usize {
-        CONTEXT
-    }
-    fn num_periodic_columns(&self) -> usize {
-        20
-    }
-    fn periodic_columns(&self) -> Cow<'_, [Vec<F>]> {
-        Cow::Borrowed(&self.public)
-    }
-    fn main_next_row_columns(&self) -> Vec<usize> {
-        Vec::new()
-    }
-}
-impl<B: AirBuilder<F = F>> Air<B> for TransferAir {
-    fn eval(&self, b: &mut B) {
-        let window = b.main();
-        let row = window.current_slice();
-        let p: [B::Expr; 20] = std::array::from_fn(|i| b.periodic_values()[i].into());
-        let base = F::from_u64(1 << 32);
-        let mut borrow = B::Expr::ZERO;
-        let mut carry = B::Expr::ZERO;
-        for i in 0..4 {
-            b.assert_bool(row[i]);
-            b.assert_bool(row[4 + i]);
-            b.assert_zero(
-                p[i].clone() - p[4 + i].clone() - borrow + row[i] * base - p[8 + i].clone(),
-            );
-            b.assert_zero(
-                p[12 + i].clone() + p[4 + i].clone() + carry
-                    - row[4 + i] * base
-                    - p[16 + i].clone(),
-            );
-            borrow = row[i].into();
-            carry = row[4 + i].into();
-        }
-        b.assert_zero(borrow);
-        b.assert_zero(carry);
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Transfer {
-    pub debit_before: u128,
-    pub amount: u128,
-    pub debit_after: u128,
-    pub credit_before: u128,
-    pub credit_after: u128,
-}
-impl Transfer {
-    fn limbs(&self) -> [u32; 20] {
-        let amounts = [
-            self.debit_before,
-            self.amount,
-            self.debit_after,
-            self.credit_before,
-            self.credit_after,
-        ];
-        std::array::from_fn(|i| (amounts[i / 4] >> ((i % 4) * 32)) as u32)
-    }
-    fn fill(&self, row: &mut [F]) -> Result<()> {
-        ensure!(
-            self.debit_before.checked_sub(self.amount) == Some(self.debit_after)
-                && self.credit_before.checked_add(self.amount) == Some(self.credit_after),
-            "transfer exceeds balance or integer range"
-        );
-        let p = self.limbs();
-        let mut borrow = 0;
-        let mut carry = 0;
-        for i in 0..4 {
-            borrow = u64::from(u64::from(p[i]) < u64::from(p[4 + i]) + borrow);
-            carry = (u64::from(p[12 + i]) + u64::from(p[4 + i]) + carry) >> 32;
-            row[i] = F::from_u64(borrow);
-            row[4 + i] = F::from_u64(carry);
-        }
-        Ok(())
-    }
-}
-
-fn transfer_values(context: Id, transfers: &[Transfer]) -> Vec<F> {
-    let mut public = Vec::with_capacity(transfers.len() * 20 * 4);
-    for t in transfers {
-        for limb in t.limbs() {
-            public.extend(limb.to_le_bytes());
-        }
-    }
-    context_fields(crate::types::hash(
-        "Shera v1 transfer public values",
-        &[&context.0, &public],
-    ))
-    .collect()
-}
-fn prove_many(domain: &[u8], context: Id, transfers: &[Transfer]) -> Result<Vec<u8>> {
-    let air = TransferAir::new(transfers)?;
-    let mut trace = F::zero_vec(8 * air.height);
-    let period = transfers.len().next_power_of_two();
-    for (index, row) in trace.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-        if let Some(transfer) = transfers.get(index % period) {
-            transfer.fill(row)?;
-        }
-    }
-    let proof = prove(
-        &config(&mut private_rng()?, domain),
-        &air,
-        RowMajorMatrix::new(trace, 8),
-        &transfer_values(context, transfers),
-    )
-    .map_err(|e| anyhow!("transfer STARK proving failed: {e:?}"))?;
-    encode(&proof)
-}
-fn verify_many(domain: &[u8], context: Id, transfers: &[Transfer], proof: &[u8]) -> Result<()> {
-    let air = TransferAir::new(transfers)?;
-    check(proof, air.height.ilog2() as usize, |p| {
-        verify(
-            &config(&mut StdRng::seed_from_u64(0), domain),
-            &air,
-            p,
-            &transfer_values(context, transfers),
-        )
-        .map_err(|e| anyhow!("transfer STARK rejected: {e:?}"))
-    })
-}
-pub fn prove_transfer(context: Id, t: Transfer) -> Result<Vec<u8>> {
-    prove_many(TRANSFER_DOMAIN, context, &[t])
-}
-pub fn verify_transfer(context: Id, t: Transfer, proof: &[u8]) -> Result<()> {
-    verify_many(TRANSFER_DOMAIN, context, &[t], proof)
-}
-pub fn prove_batch(context: Id, transfers: &[Transfer]) -> Result<Vec<u8>> {
-    prove_many(BATCH_DOMAIN, context, transfers)
-}
-pub fn verify_batch(context: Id, transfers: &[Transfer], proof: &[u8]) -> Result<()> {
-    verify_many(BATCH_DOMAIN, context, transfers, proof)
 }

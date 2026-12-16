@@ -1,8 +1,10 @@
 /target/
 /data/
+/config.toml
 *.db
 *.db-shm
 *.db-wal
 *.db.keys*
 *.proof
 *.key
+__pycache__/

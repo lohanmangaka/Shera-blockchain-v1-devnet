@@ -84,7 +84,7 @@ def smoke(binary, directory, light_binary=None):
         block = read(peer, f"block/{receipt['height']}")
         assert receipt["height"] == 1, receipt
         assert block["final_round"] > 0 and len(block["certificate"]) == 3, block["header"]
-        assert block["transfer_proof"] and block["header"]["tx_count"] == 2
+        assert block["header"]["tx_count"] == 2
         assert read(peer, f"receipt/{faucet_tx}")["height"] == 1
         expected = block["header"]
 
@@ -111,9 +111,16 @@ def smoke(binary, directory, light_binary=None):
         cli("--db-path", observer, "node", "sync", "--peer", peer)
         synced = json.loads(cli("--db-path", observer, "query", "block", 1))
         assert synced["header"] == expected
+        snapshot = directory / "snapshot.db"
+        snapped = json.loads(cli("--db-path", snapshot, "node", "snapshot",
+                                 "--genesis", net / "genesis.json", "--peer", peer))
+        assert snapped == expected, snapped
+        joined = json.loads(cli("--db-path", snapshot, "wallet", "balance", "--wallet", bob))
+        assert joined["SHERA"] == "4.25", joined
         print(f"Four validator databases and an observer agreed on {expected['state_root']}.")
-        print(f"Round {block['final_round']} finalized two batched transfers with the initial proposer offline.")
+        print(f"Round {block['final_round']} finalized two transfers with the initial proposer offline.")
         print("The light client verified both balances from certified roots.")
+        print("A snapshot node joined at the certified head with the same balances.")
     except Exception:
         for index in processes:
             try:
@@ -157,7 +164,8 @@ def stake_smoke(binary, directory, light_binary=None, validators=4):
                 [binary, *map(str, args)], cwd=directory, env=env, stdout=log, stderr=subprocess.STDOUT,
             ))
 
-    cli("devnet", net, "--base-port", base, "--validators", validators, "--block-ms", 600, "--epoch-blocks", 2)
+    cli("devnet", net, "--base-port", base, "--validators", validators, "--block-ms", 600, "--epoch-blocks", 2,
+        "--idle-ms", 600)
     candidate = json.loads(client("wallet", "create", "--name", "newcomer"))["key_id"]
     bond = client("stake", "bond", "--validator-wallet", "newcomer", "--amount", 300, "--listen", newcomer)
     cli("--db-path", work, "init", "--genesis", net / "genesis.json")
@@ -166,7 +174,8 @@ def stake_smoke(binary, directory, light_binary=None, validators=4):
 
     try:
         start("newcomer", "--db-path", work, "--wallet-dir", net / "wallets",
-              "node", "serve", "--validator", "newcomer", "--listen", newcomer, "--peer", first)
+              "node", "serve", "--validator", "newcomer", "--listen", newcomer, "--peer", first,
+              "--idle-ms", 600)
         for index in range(validators):
             start(f"stake-validator-{index}", "--config", net / f"node-{index}/config.toml", "node", "serve")
         assert wait_for(lambda: read(first, f"receipt/{bond}"))["height"] == 1
@@ -216,6 +225,60 @@ def stake_smoke(binary, directory, light_binary=None, validators=4):
                 process.wait(timeout=5)
 
 
+def relay_smoke(binary, directory):
+    """A validator that cannot accept connections leads and votes through a hub."""
+    directory.mkdir()
+    base = free_ports(4)
+    net = directory / "relay-network"
+    hub = f"127.0.0.1:{base}"
+    env = {key: value for key, value in os.environ.items() if not key.startswith("SHERA_")}
+    processes = []
+
+    def cli(*args):
+        return subprocess.check_output([binary, *map(str, args)], cwd=directory, env=env, text=True, timeout=45).strip()
+
+    def client(*args):
+        return cli("--config", net / "config.toml", *args)
+
+    cli("devnet", net, "--base-port", base, "--validators", 4, "--fixed-committee", "--block-ms", 400,
+        "--relayed", 1)
+    genesis = json.loads((net / "genesis.json").read_text())
+    relayed = genesis["validators"][3]["key"]
+    assert genesis["validators"][3]["peer"] == hub, genesis["validators"][3]
+    try:
+        for index in range(4):
+            with (directory / f"relay-validator-{index}.log").open("wb") as log:
+                processes.append(subprocess.Popen(
+                    [binary, "--config", net / f"node-{index}/config.toml", "node", "serve"],
+                    cwd=directory, env=env, stdout=log, stderr=subprocess.STDOUT,
+                ))
+        alice = json.loads(client("wallet", "create", "--name", "alice"))["address"]
+        # Four consecutive heights rotate through every leader, including the relayed one.
+        for _ in range(4):
+            tx = client("faucet", "--address", alice, "--amount", "1", "--peer", hub)
+            wait_for(lambda: read(hub, f"receipt/{tx}"), timeout=90)
+        head = read(hub, "head")
+        blocks = [read(hub, f"block/{height}") for height in range(1, head["height"] + 1)]
+        assert any(b["header"]["producer"] == relayed for b in blocks), "the relayed validator never led"
+        assert any(any(v["key"] == relayed for v in b["certificate"]) for b in blocks), "no relayed vote"
+        own = f"127.0.0.1:{base + 3}"
+        assert wait_for(lambda: read(own, f"block/{head['height']}"))["header"] == head
+        print("A validator reachable only through a relay hub led a block and voted.")
+    except Exception:
+        for path in directory.glob("relay-*.log"):
+            print(f"{path.name}\n{path.read_text()}", file=sys.stderr)
+        raise
+    finally:
+        for process in processes:
+            process.terminate()
+        for process in processes:
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/release/shera").resolve(strict=True)
     light_binary = Path(sys.argv[2]).resolve(strict=True) if len(sys.argv) > 2 else None
@@ -223,3 +286,4 @@ if __name__ == "__main__":
         smoke(binary, Path(tmp), light_binary)
         for validators in (4, 1):
             stake_smoke(binary, Path(tmp) / f"stake-{validators}", light_binary, validators)
+        relay_smoke(binary, Path(tmp) / "relay")

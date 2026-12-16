@@ -68,8 +68,8 @@ def profile(node, light, work, staked):
         with urllib.request.urlopen(f"http://{peer}/v1/{route}", timeout=1) as result:
             return json.load(result)
 
-    # A fixed standalone validator waits for pending work. The staked variant
-    # also advances empty blocks so epoch transitions can activate new voters.
+    # An idle validator waits for pending work. A staked validator finalizes
+    # an empty heartbeat only after the 60 second idle interval.
     rules = [] if staked else ["--fixed-committee"]
     run(node, "devnet", network, "--validators", "1", "--base-port", str(port),
         "--block-ms", "1000", *rules)
@@ -97,10 +97,9 @@ def profile(node, light, work, staked):
         time.sleep(8)
         empty = sample(before, snapshot(server.pid), start)
         empty["blocks"] = read("head")["height"] - first
-        if staked:
-            assert empty["blocks"] > 0, empty
-            return {"staked_without_transactions": empty}
         assert empty["blocks"] == 0, empty
+        if staked:
+            return {"staked_without_transactions": empty}
 
         observer = work / "observer.db"
         checkpoint = work / "checkpoint.json"
@@ -114,7 +113,7 @@ def profile(node, light, work, staked):
         receipt = wait(f"receipt/{tx}")
         produce = sample(before, snapshot(server.pid), start)
         block = read(f"block/{receipt['height']}")
-        assert block["header"]["tx_count"] == 1 and block["transfer_proof"], block["header"]
+        assert block["header"]["tx_count"] == 1, block["header"]
 
         observed, replay = timed(node, "-d", observer, "node", "sync", "--peer", peer)
         certified, sync = timed(light, "--checkpoint", checkpoint, "sync", "--peer", peer)

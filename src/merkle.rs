@@ -1,12 +1,12 @@
 //! Immutable, path-compressed binary Merkle trie backed by SQLite.
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, hash_map::Entry},
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     rc::Rc,
 };
 
-use anyhow::Result;
-use rusqlite::{Connection, params};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
 
 pub use crate::state_proof::Path;
 use crate::{
@@ -63,31 +63,47 @@ fn first_difference(a: Id, b: Id) -> u16 {
     256
 }
 fn get(db: &Connection, id: Id) -> Result<Node> {
+    get_optional(db, id)?.with_context(|| format!("missing trie node {id}"))
+}
+fn get_optional(db: &Connection, id: Id) -> Result<Option<Node>> {
     let mut stmt = db.prepare_cached(
         "SELECT representative, depth, left_id, right_id, value FROM trie WHERE id=?",
     )?;
-    Ok(stmt.query_row([id], |r| {
-        let first = r.get::<_, Id>(0)?;
-        Ok(if let Some(depth) = r.get::<_, Option<u8>>(1)? {
-            Node::Branch {
-                first,
-                depth,
-                left: r.get(2)?,
-                right: r.get(3)?,
-            }
-        } else {
-            Node::Leaf {
-                key: first,
-                value: r.get(4)?,
-            }
+    Ok(stmt
+        .query_row([id], |r| {
+            let first = r.get::<_, Id>(0)?;
+            Ok(if let Some(depth) = r.get::<_, Option<u8>>(1)? {
+                Node::Branch {
+                    first,
+                    depth,
+                    left: r.get(2)?,
+                    right: r.get(3)?,
+                }
+            } else {
+                Node::Leaf {
+                    key: first,
+                    value: r.get(4)?,
+                }
+            })
         })
-    })?)
+        .optional()?)
 }
 /// Block-local view. Only nodes reachable from the final roots need SQLite writes.
 pub(crate) struct Trie<'a> {
     db: &'a Connection,
     cache: RefCell<NodeCache>,
     listings: RefCell<Vec<Listing>>,
+    state: RefCell<Option<PendingState>>,
+}
+// One mutable view per execution. Parent-key lookups and the circuit registry
+// still use their real roots. No intermediate state root is ever certified.
+type UndoLog = Vec<(Id, Option<Vec<u8>>)>;
+struct PendingState {
+    parent: Id,
+    view: Id,
+    values: BTreeMap<Id, Vec<u8>>,
+    // Every staged write records the value it replaced, so savepoints nest.
+    undo: UndoLog,
 }
 #[derive(Default)]
 struct NodeCache {
@@ -103,9 +119,11 @@ struct Listing {
     id: String,
     bytes: Option<Vec<u8>>,
 }
+#[derive(Clone, Copy)]
 pub(crate) struct Checkpoint {
     nodes: usize,
     listings: usize,
+    undo: usize,
 }
 pub(crate) struct Changes {
     nodes: Vec<(Id, Node)>,
@@ -117,7 +135,27 @@ impl<'a> Trie<'a> {
             db,
             cache: RefCell::default(),
             listings: RefCell::default(),
+            state: RefCell::default(),
         }
+    }
+    pub fn stage_state(&self, root: &mut Id) {
+        let view = crate::types::hash("Shera local pending state", &[&root.0]);
+        self.state.replace(Some(PendingState {
+            parent: *root,
+            view,
+            values: BTreeMap::new(),
+            undo: Vec::new(),
+        }));
+        *root = view;
+    }
+    pub fn finish_state(&self, root: &mut Id) -> Result<()> {
+        let state = self.state.take().expect("state was staged");
+        anyhow::ensure!(*root == state.view, "unexpected state view");
+        *root = state.parent;
+        for (key, bytes) in state.values {
+            *root = self.put(*root, key, &bytes)?.0;
+        }
+        Ok(())
     }
     fn node(&self, id: Id) -> Result<Rc<Node>> {
         if let Some(cached) = self.cache.borrow().nodes.get(&id) {
@@ -144,13 +182,26 @@ impl<'a> Trie<'a> {
         }
         id
     }
+    /// Savepoints nest. Rolling back to one discards every later write,
+    /// including those of savepoints taken after it.
     pub fn checkpoint(&self) -> Checkpoint {
         Checkpoint {
             nodes: self.cache.borrow().new_ids.len(),
             listings: self.listings.borrow().len(),
+            undo: self.state.borrow().as_ref().map_or(0, |s| s.undo.len()),
         }
     }
     pub fn rollback(&self, to: Checkpoint) {
+        if let Some(state) = self.state.borrow_mut().as_mut() {
+            while state.undo.len() > to.undo {
+                let (key, old) = state.undo.pop().expect("undo entry exists");
+                if let Some(bytes) = old {
+                    state.values.insert(key, bytes);
+                } else {
+                    state.values.remove(&key);
+                }
+            }
+        }
         let mut cache = self.cache.borrow_mut();
         let tail = cache.new_ids.split_off(to.nodes);
         for id in tail {
@@ -213,10 +264,21 @@ impl<'a> Trie<'a> {
         })
     }
     pub fn insert(&self, root: &mut Id, key: Id, value: &[u8]) -> Result<()> {
+        if let Some(state) = self.state.borrow_mut().as_mut().filter(|s| s.view == *root) {
+            let old = state.values.insert(key, value.to_vec());
+            state.undo.push((key, old));
+            return Ok(());
+        }
         *root = self.put(*root, key, value)?.0;
         Ok(())
     }
     pub fn lookup(&self, mut root: Id, key: Id) -> Result<Option<Vec<u8>>> {
+        if let Some(state) = self.state.borrow().as_ref().filter(|s| s.view == root) {
+            if let Some(bytes) = state.values.get(&key) {
+                return Ok(Some(bytes.clone()));
+            }
+            root = state.parent;
+        }
         while root != EMPTY {
             match &*self.node(root)? {
                 Node::Leaf { key: found, value } => {
@@ -242,6 +304,7 @@ impl<'a> Trie<'a> {
         });
         Ok(())
     }
+    #[cfg(test)]
     pub fn remove(&self, kind: &'static str, id: String) {
         self.listings.borrow_mut().push(Listing {
             kind,
@@ -249,6 +312,7 @@ impl<'a> Trie<'a> {
             bytes: None,
         });
     }
+    #[cfg(test)]
     pub fn list<T: serde::de::DeserializeOwned>(&self, kind: &str) -> Result<Vec<T>> {
         let mut statement = self
             .db
@@ -374,6 +438,119 @@ pub(crate) fn prove(db: &Connection, mut root: Id, key: Id) -> Result<Path> {
     })
 }
 
+/// A trie node as peers exchange it. Its identifier is recomputed from the content.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum NodeRecord {
+    Leaf { key: Id, value: Vec<u8> },
+    Branch { depth: u8, left: Id, right: Id },
+}
+impl NodeRecord {
+    pub fn id(&self) -> Id {
+        match self {
+            Self::Leaf { key, value } => leaf(*key, value),
+            Self::Branch { depth, left, right } => branch(*depth, *left, *right),
+        }
+    }
+}
+pub(crate) fn records(db: &Connection, ids: &[Id]) -> Result<Vec<Option<NodeRecord>>> {
+    ids.iter()
+        .map(|&id| {
+            Ok(get_optional(db, id)?.map(|node| match node {
+                Node::Leaf { key, value } => NodeRecord::Leaf { key, value },
+                Node::Branch {
+                    depth, left, right, ..
+                } => NodeRecord::Branch { depth, left, right },
+            }))
+        })
+        .collect()
+}
+/// Nodes requested per round trip during snapshot import.
+pub const IMPORT_BATCH: usize = 128;
+/// Download every node under the given roots from a peer, check each against
+/// its identifier and store them. Returns the number of nodes written.
+pub(crate) fn import(
+    db: &Connection,
+    roots: &[Id],
+    mut fetch: impl FnMut(&[Id]) -> Result<Vec<Option<NodeRecord>>>,
+) -> Result<usize> {
+    let mut nodes: HashMap<Id, NodeRecord> = HashMap::new();
+    let mut queued: HashSet<Id> = HashSet::new();
+    let mut wanted = Vec::new();
+    for &root in roots {
+        if root != EMPTY && queued.insert(root) {
+            wanted.push(root);
+        }
+    }
+    while !wanted.is_empty() {
+        let batch: Vec<Id> = wanted.split_off(wanted.len().saturating_sub(IMPORT_BATCH));
+        let records = fetch(&batch)?;
+        ensure!(
+            records.len() == batch.len(),
+            "peer returned a different number of trie nodes"
+        );
+        for (id, record) in batch.into_iter().zip(records) {
+            let record = record.with_context(|| format!("peer lacks trie node {id}"))?;
+            ensure!(
+                record.id() == id,
+                "peer returned a trie node with another digest"
+            );
+            if let NodeRecord::Branch { left, right, .. } = &record {
+                for child in [*left, *right] {
+                    ensure!(child != EMPTY, "trie branch has an empty child");
+                    if queued.insert(child) {
+                        wanted.push(child);
+                    }
+                }
+            }
+            nodes.insert(id, record);
+        }
+    }
+    // A branch stores the first key of its subtree, its leftmost leaf.
+    let leftmost = |mut id: Id| -> Result<Id> {
+        loop {
+            match nodes.get(&id).context("trie node missing after import")? {
+                NodeRecord::Leaf { key, .. } => return Ok(*key),
+                NodeRecord::Branch { left, .. } => id = *left,
+            }
+        }
+    };
+    let mut leaf_row =
+        db.prepare_cached("INSERT OR IGNORE INTO trie(id,representative,value) VALUES(?,?,?)")?;
+    let mut branch_row = db.prepare_cached(
+        "INSERT OR IGNORE INTO trie(id,representative,depth,left_id,right_id) VALUES(?,?,?,?,?)",
+    )?;
+    for (id, record) in &nodes {
+        match record {
+            NodeRecord::Leaf { key, value } => {
+                leaf_row.execute(params![id, key, value])?;
+            }
+            NodeRecord::Branch { depth, left, right } => {
+                branch_row.execute(params![id, leftmost(*left)?, depth, left, right])?;
+            }
+        }
+    }
+    Ok(nodes.len())
+}
+
+/// Every node reachable from the given roots. Shared subtrees are walked once.
+pub(crate) fn reachable(db: &Connection, roots: &[Id]) -> Result<HashSet<Id>> {
+    let mut seen = HashSet::new();
+    let mut stack: Vec<Id> = roots.iter().copied().filter(|r| *r != EMPTY).collect();
+    let mut children = db.prepare_cached("SELECT left_id, right_id FROM trie WHERE id=?")?;
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let (left, right): (Option<Id>, Option<Id>) =
+            children.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        if let (Some(left), Some(right)) = (left, right) {
+            stack.push(left);
+            stack.push(right);
+        }
+    }
+    Ok(seen)
+}
+
 pub(crate) fn list<T: serde::de::DeserializeOwned>(db: &Connection, kind: &str) -> Result<Vec<T>> {
     let mut stmt = db.prepare("SELECT bytes FROM listing WHERE kind=? ORDER BY id")?;
     let mut rows = stmt.query([kind])?;
@@ -387,6 +564,62 @@ pub(crate) fn list<T: serde::de::DeserializeOwned>(db: &Connection, kind: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_state_matches_eager_trie_and_preserves_parent_and_rollback() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let tree = Trie::new(&db);
+        let key = Id([0; 32]);
+        let mut parent = EMPTY;
+        tree.insert(&mut parent, key, b"original").unwrap();
+        let mut view = parent;
+        tree.stage_state(&mut view);
+        for n in 0u16..500 {
+            tree.insert(&mut view, Id([(n % 17) as u8; 32]), &n.to_le_bytes())
+                .unwrap();
+        }
+        assert_eq!(tree.cache.borrow().new_ids.len(), 1);
+        assert_eq!(tree.lookup(parent, key).unwrap().unwrap(), b"original");
+        let checkpoint = tree.checkpoint();
+        tree.insert(&mut view, key, b"first").unwrap();
+        tree.insert(&mut view, key, b"second").unwrap();
+        tree.insert(&mut view, Id([99; 32]), b"extra").unwrap();
+        tree.rollback(checkpoint);
+        assert_eq!(
+            tree.lookup(view, key).unwrap().unwrap(),
+            493u16.to_le_bytes()
+        );
+        assert!(tree.lookup(view, Id([99; 32])).unwrap().is_none());
+        tree.finish_state(&mut view).unwrap();
+        let mut eager = parent;
+        for n in 0u16..500 {
+            tree.insert(&mut eager, Id([(n % 17) as u8; 32]), &n.to_le_bytes())
+                .unwrap();
+        }
+        assert_eq!(view, eager);
+    }
+
+    #[test]
+    fn nested_savepoints_restore_only_later_writes() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let tree = Trie::new(&db);
+        let mut view = EMPTY;
+        tree.stage_state(&mut view);
+        let (a, b) = (Id([1; 32]), Id([2; 32]));
+        tree.insert(&mut view, a, b"one").unwrap();
+        let outer = tree.checkpoint();
+        tree.insert(&mut view, a, b"two").unwrap();
+        let inner = tree.checkpoint();
+        tree.insert(&mut view, b, b"three").unwrap();
+        tree.insert(&mut view, a, b"four").unwrap();
+        tree.rollback(inner);
+        assert_eq!(tree.lookup(view, a).unwrap().unwrap(), b"two");
+        assert!(tree.lookup(view, b).unwrap().is_none());
+        tree.rollback(outer);
+        assert_eq!(tree.lookup(view, a).unwrap().unwrap(), b"one");
+    }
 
     #[test]
     fn flushing_keeps_certified_roots_and_discards_uncommitted_paths() {

@@ -53,16 +53,17 @@ fn finish(nodes: &mut [Ledger], keys: &[SigningKey], time: u64) -> Block {
 fn queue(ledger: &mut Ledger, owner: &SigningKey, action: Action) -> Id {
     let sender = address(owner.verifying_key().id());
     let intent = Intent {
-        anchor: ledger.head().unwrap().anchor().unwrap(),
+        chain: ledger.id(),
         sender,
-        nonce: ledger.account(sender).unwrap().nonce,
+        nonce: ledger.next_nonce(sender).unwrap(),
+        expires: ledger.head().unwrap().height + 64,
         gas_limit: 41_000,
         fee_cap: Amount(GWEI),
         tip: Amount(0),
         action,
     };
     let tx = ledger
-        .prepare_transaction(intent, &[owner], &[], &[], true)
+        .prove_transaction(intent, &[owner], &[], &[])
         .unwrap();
     ledger.enqueue(&tx).unwrap()
 }
@@ -123,8 +124,11 @@ fn bonded_key_enters_with_a_certified_epoch_and_withdraws_after_its_exit_delay()
     );
     // A block proposer may select from any node's pool. Keep the invalid envelope on the first proposer.
     let first = finish(&mut nodes, &keys, 101);
-    assert!(nodes[0].receipt(bad).unwrap().is_none());
-    assert_eq!(first.header.tx_count, 0);
+    // A signed bond with a bad possession proof is included, charged and undone.
+    let rejected = nodes[0].receipt(bad).unwrap().unwrap();
+    assert!(!rejected.succeeded() && rejected.fee.0 > 0);
+    assert_eq!(first.header.tx_count, 1);
+    assert!(nodes[0].bond(candidate).unwrap().is_none());
     assert_eq!(nodes[0].committee().unwrap(), initial);
 
     let proposer = initial.leader(2, 0);
@@ -221,7 +225,7 @@ fn bonded_key_enters_with_a_certified_epoch_and_withdraws_after_its_exit_delay()
         },
     );
     let retired = finish(&mut nodes, &keys, 150);
-    assert!(nodes[0].receipt(early).unwrap().is_none());
+    assert!(!nodes[0].receipt(early).unwrap().unwrap().succeeded());
     let position = nodes[0].bond(candidate).unwrap().unwrap();
     assert_eq!(position.exit.unwrap().withdraw_after, Some(180));
     certified = CertifiedHeader::try_from(&retired).unwrap();

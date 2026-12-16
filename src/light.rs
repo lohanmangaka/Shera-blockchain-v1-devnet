@@ -1,7 +1,9 @@
-//! Header synchronization anchored to a locally trusted checkpoint.
+//! Header synchronization anchored to a locally trusted checkpoint. A
+//! client applies every committee handoff in order and then the latest
+//! header, so it reads a few certificates per epoch instead of every header.
 use crate::{
-    chain::{CertifiedHeader, Genesis, Header, VERSION, ValidatorSet},
-    transport::{HEADERS_PER_PAGE, MAX_HEADER_BYTES, get_bounded},
+    chain::{CertifiedHeader, Genesis, Header, ValidatorSet},
+    transport::{HANDOFFS_PER_PAGE, MAX_HEADER_BYTES, fetch},
     types::Id,
 };
 use anyhow::{Result, ensure};
@@ -21,9 +23,10 @@ impl LightClient {
             .light_checkpoint()
     }
     pub fn update(&mut self, client: &Agent, peer: &str) -> Result<()> {
-        self.update_bounded(client, peer, 512)
+        self.update_bounded(client, peer, 4096)
     }
-    pub fn update_bounded(&mut self, client: &Agent, peer: &str, max_headers: u64) -> Result<()> {
+    /// Advance to the peer's head, applying at most `max_handoffs` committee changes.
+    pub fn update_bounded(&mut self, client: &Agent, peer: &str, max_handoffs: u64) -> Result<()> {
         self.check_checkpoint()?;
         if let Some(rules) = &self.genesis.staking {
             let now = std::time::SystemTime::now()
@@ -36,66 +39,63 @@ impl LightClient {
             );
         }
         ensure!(
-            (1..=4096).contains(&max_headers),
-            "header sync limit outside 1..=4096"
+            (1..=65_536).contains(&max_handoffs),
+            "handoff limit outside 1..=65536"
         );
-        let remote: Header = get_bounded(client, peer, "head", 4096)?;
+        let remote: Header = fetch(client, peer, "head", 4096)?;
         ensure!(
             remote.genesis == self.genesis.id()?,
             "peer has a different genesis"
         );
-        let target = remote
-            .height
-            .min(self.header.height.saturating_add(max_headers));
-        let mut paging = true;
-        while self.header.height < target {
-            let height = self.header.anchor()?.height;
-            let count = (target - self.header.height).min(HEADERS_PER_PAGE);
-            if paging && count > 1 {
-                let page = get_bounded::<Vec<CertifiedHeader>>(
-                    client,
-                    peer,
-                    &format!("headers/{height}/{count}"),
-                    count as usize * (MAX_HEADER_BYTES + 1) + 1,
-                );
-                match page {
-                    Ok(page) => {
-                        ensure!(page.len() == count as usize, "incomplete header page");
-                        for next in page {
-                            self.apply_header(next)?;
-                        }
-                        continue;
-                    }
-                    Err(err)
-                        if matches!(
-                            err.downcast_ref::<ureq::Error>(),
-                            Some(ureq::Error::StatusCode(400 | 404))
-                        ) =>
-                    {
-                        // Earlier protocol-2 nodes serve individual headers.
-                        paging = false;
-                    }
-                    Err(err) => return Err(err),
-                }
+        let mut applied = 0;
+        while self.header.height < remote.height {
+            let page: Vec<CertifiedHeader> = fetch(
+                client,
+                peer,
+                &format!("handoffs/{}/{HANDOFFS_PER_PAGE}", self.header.height),
+                HANDOFFS_PER_PAGE as usize * MAX_HEADER_BYTES,
+            )?;
+            let due: Vec<_> = page
+                .into_iter()
+                .filter(|c| c.header.height <= remote.height)
+                .collect();
+            if due.is_empty() {
+                break;
             }
-            let next: CertifiedHeader =
-                get_bounded(client, peer, &format!("header/{height}"), MAX_HEADER_BYTES)?;
-            self.apply_header(next)?;
+            for next in due {
+                ensure!(
+                    applied < max_handoffs,
+                    "more than {max_handoffs} committee handoffs to apply"
+                );
+                self.apply(next)?;
+                applied += 1;
+            }
+        }
+        if self.header.height < remote.height {
+            let latest: CertifiedHeader = fetch(
+                client,
+                peer,
+                &format!("header/{}", remote.height),
+                MAX_HEADER_BYTES,
+            )?;
+            ensure!(latest.header == remote, "peer reported a conflicting tip");
+            self.apply(latest)?;
         }
         if self.header.height == remote.height {
             ensure!(self.header == remote, "peer reported a conflicting tip");
         }
         Ok(())
     }
-    fn apply_header(&mut self, next: CertifiedHeader) -> Result<()> {
-        self.committee = next.verify(&self.header, &self.genesis, &self.committee)?;
+    fn apply(&mut self, next: CertifiedHeader) -> Result<()> {
+        self.committee = next.verify_skip(&self.header, &self.genesis, &self.committee)?;
         self.header = next.header;
         Ok(())
     }
     pub fn check_checkpoint(&self) -> Result<()> {
         self.genesis.validate()?;
         ensure!(
-            self.header.protocol == VERSION && self.header.genesis == self.genesis.id()?,
+            self.header.protocol == self.genesis.protocol
+                && self.header.genesis == self.genesis.id()?,
             "inconsistent light checkpoint"
         );
         self.committee.validate()?;
@@ -112,6 +112,7 @@ impl LightClient {
         }
         Ok(())
     }
+    /// A canonical state or registry value proved against the latest header.
     pub fn value(
         &self,
         client: &Agent,
@@ -120,11 +121,11 @@ impl LightClient {
         registry: bool,
     ) -> Result<Option<Vec<u8>>> {
         let k = if registry { "registry" } else { "state" };
-        let path: crate::state_proof::Path = get_bounded(
+        let path: crate::state_proof::Path = fetch(
             client,
             peer,
             &format!("{k}/{}/{key}", self.header.height),
-            262144,
+            262_144,
         )?;
         ensure!(path.key == key, "peer proved a different key");
         let root = if registry {

@@ -540,6 +540,10 @@ enum NodeCommand {
         /// Serve relay mailboxes for validators that connect outward.
         #[arg(long)]
         relay_hub: bool,
+        /// Validators this node sends each batch of transactions to. Each
+        /// receiver passes it on to as many more.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=32))]
+        relay_fanout: Option<u16>,
     },
     Sync {
         #[arg(long)]
@@ -1272,6 +1276,7 @@ pub fn run() -> Result<()> {
                 idle_ms,
                 relay,
                 relay_hub,
+                relay_fanout,
             } => {
                 peer.extend(app.config.network.peers.clone());
                 peer.sort();
@@ -1291,6 +1296,7 @@ pub fn run() -> Result<()> {
                         hub: relay_hub || app.config.network.relay_hub,
                         upstream: relay.or_else(|| app.config.network.relay.clone()),
                     },
+                    relay_fanout.map_or(network::DEFAULT_RELAY_FANOUT, usize::from),
                 )
             }
             NodeCommand::Sync { peer } => {

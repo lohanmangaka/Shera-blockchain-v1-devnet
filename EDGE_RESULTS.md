@@ -62,6 +62,19 @@ At 2,000 TPS a block carried about 1,081 transfers, about 22.7 million gas, at 1
 
 These runs share one machine. They show what the protocol does under each link's delay, bandwidth and loss, not how fast a phone's processor checks a block. On the runner's ARM64 cores a 256-transfer FN-DSA block replayed in 8.1 ms against 11.1 ms for ML-DSA-44, and its canonical size was 214 KB against 666 KB. The result files are in [`benchmarks/network`](benchmarks/network).
 
+### Sixteen validators and one busy entry point
+
+With four validators a node sends each batch to all three others, so relay trees leave the tables above unchanged. Commit `50a02e2` added runs with 16 validators in which every client submits to the first validator, as when most users share one node. Each case ran with fan-out 15, so that validator sends every batch directly to all 15 others, and with relay trees of fan-out 4:
+
+| Link | Offered TPS | Fan-out | Finalized TPS | Median / p95 finality | Entry validator sent per transfer | Entry validator sent in total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wi-Fi | 500 | 15 | 168 | 2.38 / 3.93 s | 13.6 KB | 136 MB |
+| Wi-Fi | 500 | 4 | 441 | 2.03 / 3.80 s | 4.0 KB | 40 MB |
+| 4G | 200 | 15 | 52 | 4.18 / 9.63 s | 13.6 KB | 55 MB |
+| 4G | 200 | 4 | 85 | 3.30 / 4.58 s | 4.5 KB | 18 MB |
+
+Relay trees cut the busiest validator's upload by about three times and raised throughput 2.6 times on Wi-Fi and 1.6 times on 4G. Every transfer finalized in all four runs, and peak validator memory stayed under 63 MiB. On 4G the next limit is consensus. With 16 validators a block took a median 1.5 seconds, against about 0.6 seconds with four, because the leader sends every validator the proposal and two certificates of more than ten signatures each. Validators sending their votes to each other directly, instead of through the leader, would spread that load. The result files are in [`benchmarks/network/7-relay-trees`](benchmarks/network/7-relay-trees).
+
 ### The same phone after these changes
 
 The Kirin 710 phone from the earlier sections ran `shera bench --samples 3 --batch-size 500` from build `1fad6e4` at the lowest priority, once per scheme. The benchmark process saw three of its eight cores. Each figure is the median of three 500-transfer blocks:

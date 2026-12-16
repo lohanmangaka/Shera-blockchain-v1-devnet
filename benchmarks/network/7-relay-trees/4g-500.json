@@ -1,0 +1,236 @@
+{
+  "profile": "4g",
+  "link": {
+    "delay_ms": 35,
+    "up_mbit": 8,
+    "down_mbit": 25,
+    "loss_pct": 0.1
+  },
+  "validators": 4,
+  "entry_validators": 4,
+  "relay_fanout": null,
+  "block_ms": 500,
+  "offered_tps": 500,
+  "seconds": 20.0,
+  "senders": 32,
+  "transfer_bytes": 827.6,
+  "signing_seconds": 1.1,
+  "signed": 10000,
+  "accepted": 10000,
+  "dropped": 0,
+  "finalized": 10000,
+  "unfinalized": 0,
+  "failed": 0,
+  "submission_seconds": 20.51,
+  "window_seconds": 27.11,
+  "accepted_tps": 487.5,
+  "finalized_tps": 368.8,
+  "finality_ms": {
+    "p50": 2531,
+    "p95": 9065,
+    "max": 10065
+  },
+  "blocks": 16,
+  "blocks_with_transactions": 15,
+  "late_round_blocks": 0,
+  "mean_transactions_per_busy_block": 666.7,
+  "final_height": 18,
+  "block_log": [
+    [
+      3,
+      0.904,
+      0,
+      0,
+      2
+    ],
+    [
+      4,
+      3.082,
+      600,
+      0,
+      3
+    ],
+    [
+      5,
+      3.831,
+      700,
+      0,
+      0
+    ],
+    [
+      6,
+      4.755,
+      500,
+      0,
+      1
+    ],
+    [
+      7,
+      5.882,
+      450,
+      0,
+      2
+    ],
+    [
+      8,
+      7.624,
+      650,
+      0,
+      3
+    ],
+    [
+      9,
+      8.467,
+      800,
+      0,
+      0
+    ],
+    [
+      10,
+      10.085,
+      900,
+      0,
+      1
+    ],
+    [
+      11,
+      10.849,
+      50,
+      0,
+      2
+    ],
+    [
+      12,
+      12.429,
+      850,
+      0,
+      3
+    ],
+    [
+      13,
+      12.911,
+      250,
+      0,
+      0
+    ],
+    [
+      14,
+      14.821,
+      600,
+      0,
+      1
+    ],
+    [
+      15,
+      15.744,
+      100,
+      0,
+      2
+    ],
+    [
+      16,
+      17.925,
+      1200,
+      0,
+      3
+    ],
+    [
+      17,
+      18.974,
+      800,
+      0,
+      0
+    ],
+    [
+      18,
+      26.965,
+      1550,
+      0,
+      1
+    ]
+  ],
+  "validator_stats": [
+    {
+      "index": 0,
+      "sent_mb": 9.932,
+      "received_mb": 10.409,
+      "submissions_mb": 2.069,
+      "sent_bytes_per_tx": 993,
+      "received_bytes_per_tx": 834,
+      "mean_upload_mbit": 2.93,
+      "peak_upload_mbit": 6.84,
+      "cpu_seconds": 1.04,
+      "peak_rss_mib": 41.6,
+      "blocks_led": 4,
+      "rejected_submissions": 0,
+      "dropped_transactions": 0,
+      "last_rejection": null,
+      "log_lines": 0,
+      "gossip_errors": 0,
+      "timeouts": 0,
+      "recent_log": []
+    },
+    {
+      "index": 1,
+      "sent_mb": 11.677,
+      "received_mb": 10.106,
+      "submissions_mb": 2.069,
+      "sent_bytes_per_tx": 1168,
+      "received_bytes_per_tx": 804,
+      "mean_upload_mbit": 3.45,
+      "peak_upload_mbit": 7.86,
+      "cpu_seconds": 1.01,
+      "peak_rss_mib": 47.3,
+      "blocks_led": 4,
+      "rejected_submissions": 0,
+      "dropped_transactions": 0,
+      "last_rejection": null,
+      "log_lines": 1,
+      "gossip_errors": 0,
+      "timeouts": 0,
+      "recent_log": [
+        "certificate needs more than two thirds of voting power"
+      ]
+    },
+    {
+      "index": 2,
+      "sent_mb": 7.573,
+      "received_mb": 12.807,
+      "submissions_mb": 2.069,
+      "sent_bytes_per_tx": 757,
+      "received_bytes_per_tx": 1074,
+      "mean_upload_mbit": 2.23,
+      "peak_upload_mbit": 4.44,
+      "cpu_seconds": 1.01,
+      "peak_rss_mib": 46.0,
+      "blocks_led": 4,
+      "rejected_submissions": 0,
+      "dropped_transactions": 0,
+      "last_rejection": null,
+      "log_lines": 0,
+      "gossip_errors": 0,
+      "timeouts": 0,
+      "recent_log": []
+    },
+    {
+      "index": 3,
+      "sent_mb": 7.997,
+      "received_mb": 11.143,
+      "submissions_mb": 2.069,
+      "sent_bytes_per_tx": 800,
+      "received_bytes_per_tx": 907,
+      "mean_upload_mbit": 2.36,
+      "peak_upload_mbit": 6.33,
+      "cpu_seconds": 1.01,
+      "peak_rss_mib": 47.0,
+      "blocks_led": 4,
+      "rejected_submissions": 0,
+      "dropped_transactions": 0,
+      "last_rejection": null,
+      "log_lines": 0,
+      "gossip_errors": 0,
+      "timeouts": 0,
+      "recent_log": []
+    }
+  ]
+}

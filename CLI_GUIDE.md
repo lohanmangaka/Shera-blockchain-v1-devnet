@@ -140,7 +140,7 @@ shera --config localnet/node-2/config.toml node serve
 shera --config localnet/node-3/config.toml node serve
 ```
 
-Run each server in its own terminal. The top-level `localnet/config.toml` points the client at the first database and keeps its wallets separate from the validator keys. Use `--peer` to send an envelope to a running peer. A transaction hash is returned when the peer accepts it into its pending pool. The node forwards it to the other validators, so any one validator is enough. The receipt appears after finality.
+Run each server in its own terminal. The top-level `localnet/config.toml` points the client at the first database and keeps its wallets separate from the validator keys. Use `--peer` to send an envelope to a running peer. A transaction hash is returned when the peer accepts it into its pending pool. The node passes it to the other validators through relay trees, so any one validator is enough. Each node sends a batch to four validators by default, and `node serve --relay-fanout` changes that number. A larger fan-out cuts a hop of delay at the cost of more upload from the validators clients use. The receipt appears after finality.
 
 Validators listen on 127.0.0.1 with ports counting up from `--base-port`. `--host` gives every validator one address, or each validator its own when repeated once per validator. Validator keys and the generated wallets use FN-DSA-512 unless `--scheme ml-dsa-44` is given.
 
@@ -163,7 +163,7 @@ sudo python3 scripts/net_bench.py target/release/shera --profile 4g --tps 250 --
 python3 scripts/net_bench.py --summarize *.json
 ```
 
-CI runs nine combinations on ARM64 for every push, each on its own runner, and publishes the table with each run. The script signs with a fee cap of 100,000 gwei so that a rising base fee does not price out its load. [EDGE_RESULTS.md](EDGE_RESULTS.md) has the results.
+`--validators` sets the committee size, `--entry 1` sends every transfer to the first validator, as when most clients use one node, and `--fanout` sets each node's relay fan-out. CI runs thirteen combinations on ARM64 for every push, each on its own runner, and publishes the table with each run. The script signs with a fee cap of 100,000 gwei so that a rising base fee does not price out its load. [EDGE_RESULTS.md](EDGE_RESULTS.md) has the results.
 
 ### Enroll a validator
 

@@ -17,7 +17,13 @@ for name, old, new in [
     p = dest / name
     contents = p.read_text()
     assert contents.count(old) == 1
-    p.write_text(contents.replace(old, new))
+    contents = contents.replace(old, new)
+    if name == "Cargo.toml":
+        contents = contents.replace('[dependencies]\n', '[dependencies]\np3-baby-bear = "=0.9.0-rc.2"\n')
+    else:
+        # Add the already locked crate to the root package only.
+        contents = contents.replace(' "p3-air",\n "p3-blake3",', ' "p3-air",\n "p3-baby-bear",\n "p3-blake3",', 1)
+    p.write_text(contents)
 with (dest / "src/ledger.rs").open("a") as ledger:
     ledger.write("\n" + (here / "slices.rs").read_text())
     ledger.write("\n" + (here / "packet.rs").read_text())
@@ -32,7 +38,9 @@ for marker, probe in [
     assert source.count(marker) == 1, marker
     source = source.replace(marker, marker+"\n"+probe)
 merkle.write_text(source+"\n"+(here / "nodes.rs").read_text())
-for name in ("native.rs", "public.rs", "layers.rs", "audit.rs"):
+(dest / "examples/kernel").mkdir()
+shutil.copy(here / "stark.rs", dest / "examples/kernel/stark.rs")
+for name in ("native.rs", "public.rs", "public31.rs", "layers.rs", "audit.rs"):
     shutil.copy(here / name, dest / "examples" / name)
 shutil.copy(here.parent / "accumulation/floor.rs", dest / "examples/floor.rs")
 shutil.copy("slice.bin", dest / "examples/slice.bin")

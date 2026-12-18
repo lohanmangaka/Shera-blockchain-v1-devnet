@@ -87,6 +87,35 @@ fn mle(input: &[F], r: &[E]) -> E {
     }
     a[0]
 }
+// Evaluate the same multilinear extension as a row/column dot product.
+// Inner products multiply extension weights by base-field scalars. Only
+// the two short weight tables and the outer product need E-by-E work.
+fn equality_table(point: &[E]) -> Vec<E> {
+    let mut values = Vec::with_capacity(1 << point.len());
+    values.push(E::ONE);
+    for &t in point {
+        for i in 0..values.len() {
+            let v = values[i] * t;
+            values[i] -= v;
+            values.push(v);
+        }
+    }
+    values
+}
+fn tensor_mle(input: &[F], r: &[E]) -> E {
+    let (a, b) = r.split_at(r.len().div_ceil(2));
+    let inner = equality_table(a);
+    let outer = equality_table(b);
+    let mut result = E::ZERO;
+    for (row, weight) in input.chunks(inner.len()).zip(outer) {
+        let mut sum = E::ZERO;
+        for (&k, &v) in inner.iter().zip(row) {
+            sum += k * v;
+        }
+        result += sum * weight;
+    }
+    result
+}
 // Table of eq(r[j+1..], z) over all remaining Boolean indices z.
 fn suffixes(r: &[E]) -> Vec<Vec<E>> {
     let mut all = vec![vec![E::ONE]];
@@ -198,6 +227,15 @@ fn prove(trace: &[Vec<F>], n: usize, cross: bool) -> Vec<u8> {
     proof
 }
 fn verify(input: &[F], output: &[F], proof: &[u8], cross: bool) -> Result<()> {
+    verify_with(input, output, proof, cross, mle)
+}
+fn verify_with(
+    input: &[F],
+    output: &[F],
+    proof: &[u8],
+    cross: bool,
+    eval: impl Fn(&[F], &[E]) -> E,
+) -> Result<()> {
     ensure!((2..=16384).contains(&input.len()) && output.len() == input.len());
     ensure!(!cross || input.len().is_power_of_two());
     let m = input.len().next_power_of_two().ilog2() as usize;
@@ -205,7 +243,7 @@ fn verify(input: &[F], output: &[F], proof: &[u8], cross: bool) -> Result<()> {
     let mut chunks = proof.chunks_exact(24);
     let mut tr = statement(input, output, cross);
     let mut r = challenges(&mut tr, m);
-    let mut claim = mle(output, &r);
+    let mut claim = eval(output, &r);
     for layer in (0..DEPTH).rev() {
         for coord in &mut r {
             let mut p = [E::ZERO; 3];
@@ -237,7 +275,7 @@ fn verify(input: &[F], output: &[F], proof: &[u8], cross: bool) -> Result<()> {
             claim = x;
         }
     }
-    ensure!(claim == mle(input, &r));
+    ensure!(claim == eval(input, &r));
     Ok(())
 }
 fn elapsed(start: Instant) -> u64 {
@@ -290,16 +328,25 @@ fn main() -> Result<()> {
                     io += n * 16;
                     work.push((inputs, trace[DEPTH][..n].to_vec(), proof));
                 }
-                let start = Instant::now();
-                for (a, b, p) in &work {
-                    verify(a, b, p, cross)?;
+                let mut timings = [0u64; 2];
+                for j in 0..2 {
+                    let mode = (j + trial) % 2;
+                    let start = Instant::now();
+                    for (a, b, p) in &work {
+                        if mode == 0 {
+                            verify(a, b, p, cross)?;
+                        } else {
+                            verify_with(a, b, p, cross, tensor_mle)?;
+                        }
+                    }
+                    timings[mode] = elapsed(start);
                 }
-                let verify_ns = elapsed(start);
+                let [verify_ns, tensor_ns] = timings;
                 println!(
                     "{}",
                     serde_json::json!({"kind":format!("bundle-{cross}-{k}"),
                     "trial":trial,"direct_ns":direct,"slowest_ns":largest,"verify_ns":verify_ns,
-                    "total_ns":largest+verify_ns,"bytes":bytes,"io_bytes":io})
+                    "tensor_ns":tensor_ns,"tensor_total_ns":largest+tensor_ns,"total_ns":largest+verify_ns,"bytes":bytes,"io_bytes":io})
                 );
             }
         }
@@ -354,5 +401,17 @@ fn coupled_matches_pair_updates() {
         assert!(verify(&inputs, &v, &p, false).is_err());
         v[1] += F::ONE;
         assert!(verify(&inputs, &v, &p, true).is_err());
+    }
+}
+
+#[test]
+fn factored_mle_matches_folding_at_extension_points() {
+    for n in [2usize, 3, 17, 64, 255, 986, 1003, 1024, 15912] {
+        let input: Vec<_> = (0..n).map(|j| F::from_usize(2 + 23 * j)).collect();
+        let mut tr = statement(&input, &input, true);
+        for _ in 0..5 {
+            let r = challenges(&mut tr, n.next_power_of_two().ilog2() as usize);
+            assert_eq!(mle(&input, &r), tensor_mle(&input, &r));
+        }
     }
 }

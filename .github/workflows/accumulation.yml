@@ -37,3 +37,25 @@ jobs:
             pool/results.json
             slice.bin
           if-no-files-found: error
+      - name: Check the Phase 0 fixture and build the standalone floors
+        run: |
+          echo 'cc1f43dbb5af6803c2ebb2faa87f0b9a78963c7ce7547d7ff86a0055066c352e  slice.bin' | sha256sum --check
+          dest="$RUNNER_TEMP/replay-plain"
+          export CARGO_TARGET_DIR="$PWD/target"
+          cp research/accumulation/floor.rs slice.bin "$dest/examples/"
+          cargo test --manifest-path "$dest/Cargo.toml" --locked --release --example floor
+          cargo build --manifest-path "$dest/Cargo.toml" --locked --release --example floor
+          cp target/release/examples/floor accumulation-floor
+          sha256sum accumulation-floor > accumulation-floor.sha256
+      - name: Measure the ARM64 floors on the identical witness
+        run: |
+          ulimit -v 98304
+          python3 research/accumulation/phase1.py ./accumulation-floor 5
+      - uses: actions/upload-artifact@v4
+        with:
+          name: accumulation-arm64
+          path: |
+            accumulation-floor
+            accumulation-floor.sha256
+            phase1.json
+          if-no-files-found: error

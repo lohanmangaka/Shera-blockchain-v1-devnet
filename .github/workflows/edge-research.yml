@@ -1,0 +1,53 @@
+name: Edge proof research
+on:
+  push:
+    branches: [research/edge-proof-paths]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Produce nine certified full-target blocks with ordinary Shera
+        run: |
+          cargo build --release --locked --bin shera
+          python3 scripts/amm_bench.py target/release/shera --blocks 9 --swaps-per-block 936 \
+            --traders 4 --block-ms 100 --state-dir pool
+      - name: Build paired replay examples outside the source checkout
+        run: |
+          export CARGO_TARGET_DIR="$PWD/target"
+          for mode in plain probes; do
+            dest="$RUNNER_TEMP/replay-$mode"
+            python3 research/accumulation/prepare.py "$dest" "$mode"
+            cargo build --manifest-path "$dest/Cargo.toml" --release --locked --example replay
+            cp target/release/examples/replay "$mode"
+          done
+          git diff --exit-code -- src/
+      - name: Verify replay, time the split and extract the slice
+        run: python3 research/accumulation/phase0.py
+      - name: Build the research examples in the scratch checkout
+        run: |
+          echo 'cc1f43dbb5af6803c2ebb2faa87f0b9a78963c7ce7547d7ff86a0055066c352e  slice.bin' | sha256sum --check
+          dest="$RUNNER_TEMP/replay-plain"
+          export CARGO_TARGET_DIR="$PWD/target"
+          python3 research/edge/setup.py "$dest"
+          cargo build --manifest-path "$dest/Cargo.toml" --locked --release --example public --example native --example floor
+          git diff --exit-code -- src/ Cargo.toml Cargo.lock
+      - name: Measure on one core
+        run: |
+          lscpu | grep -E 'Architecture|Model name|CPU\(s\)' > model.txt
+          python3 research/edge/bench.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: edge-research
+          path: |
+            phase0.json
+            pool/results.json
+            model.txt
+            edge.json
+          if-no-files-found: error

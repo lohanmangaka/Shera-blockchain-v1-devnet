@@ -936,6 +936,9 @@ impl VoteState {
 struct VoteBook {
     state: Mutex<VoteState>,
     wake: Condvar,
+    /// One thread at a time acts on held votes, so two workers that reach a
+    /// quorum together do not both precommit and finalize.
+    turn: Mutex<()>,
 }
 impl VoteBook {
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, VoteState>> {
@@ -1072,6 +1075,24 @@ struct Shared {
 /// Every validator does this from the votes it holds, in whatever order
 /// they arrive. The ledger's vote and lock rules still guard each step.
 fn advance(
+    ledger: &mut Ledger,
+    key: Option<&SigningKey>,
+    cache: &ProposalCache,
+    votes: &VoteBook,
+    proposal: ProposalRef,
+) -> Result<()> {
+    let _turn = votes
+        .turn
+        .lock()
+        .map_err(|_| anyhow!("vote turn poisoned"))?;
+    let result = advance_held(ledger, key, cache, votes, proposal);
+    // A block that became final meanwhile, by sync or another round, leaves nothing to do.
+    if result.is_err() && ledger.head()?.height >= proposal.height {
+        return Ok(());
+    }
+    result
+}
+fn advance_held(
     ledger: &mut Ledger,
     key: Option<&SigningKey>,
     cache: &ProposalCache,

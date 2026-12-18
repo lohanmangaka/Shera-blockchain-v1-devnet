@@ -15,6 +15,19 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Exercise compact quorum certificates
+        run: |
+          cargo test --locked --release --lib quorum
+          cargo build --locked --release --example quorum_lab
+          target/release/examples/quorum_lab 21 | tee quorum.jsonl
+      - uses: actions/upload-artifact@v4
+        if: matrix.runner == 'ubuntu-24.04-arm'
+        with:
+          name: quorum-arm64
+          path: |
+            target/release/examples/quorum_lab
+            quorum.jsonl
+          if-no-files-found: error
       - run: cargo test --release --locked
       - run: cargo build --release --locked
       - run: cargo build --release --locked --no-default-features --features light --bin shera-light

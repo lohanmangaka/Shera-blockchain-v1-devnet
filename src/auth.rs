@@ -378,6 +378,18 @@ impl<'de> Deserialize<'de> for PublicKey {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Signature(Arc<[u8]>);
 impl Signature {
+    pub(crate) fn raw(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub(crate) fn from_raw(scheme: Scheme, bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            bytes.len() == scheme.signature_bytes(),
+            "incorrect signature length"
+        );
+        Ok(Self(bytes.into()))
+    }
+
     pub fn scheme(&self) -> Scheme {
         if self.0.len() == FN_DSA_SIGNATURE_BYTES {
             Scheme::FnDsa512

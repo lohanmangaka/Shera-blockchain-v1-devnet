@@ -13,6 +13,7 @@ pub mod ledger;
 pub mod merkle;
 #[cfg(feature = "node")]
 pub mod proof;
+pub mod quorum;
 pub mod types;
 
 #[cfg(feature = "light")]

@@ -4,6 +4,7 @@ use anyhow::{Result, ensure};
 use p3_dft::{Radix2Dit, TwoAdicSubgroupDft};
 use p3_field::{PrimeCharacteristicRing, PrimeField64, TwoAdicField};
 use p3_goldilocks::{Goldilocks as F, default_goldilocks_poseidon2_12};
+use p3_matrix::dense::RowMajorMatrix;
 use p3_symmetric::Permutation;
 use serde_json::json;
 use std::{
@@ -41,12 +42,23 @@ fn encode(dft: &Radix2Dit<F>, v: &[u64], rate_den: usize) -> Vec<F> {
     dft.dft(coeffs)
 }
 
-// Keep only the frontier. One leaf per scalar. No opening paths or salts.
+// Keep only the frontier. No opening paths or salts.
 // These hash layouts are benchmark choices, not a proposed protocol.
 fn tree<H: Copy + Default>(values: &[F], leaf: impl Fn(F) -> H, node: impl Fn(H, H) -> H) -> H {
-    assert!(values.len().is_power_of_two());
+    grouped(values, 1, |v| leaf(v[0]), node)
+}
+
+fn grouped<H: Copy + Default>(
+    values: &[F],
+    width: usize,
+    leaf: impl Fn(&[F]) -> H,
+    node: impl Fn(H, H) -> H,
+) -> H {
+    let chunks = values.chunks_exact(width);
+    assert!(chunks.remainder().is_empty() && chunks.len().is_power_of_two());
+    let depth = chunks.len().ilog2() as usize;
     let mut pending = [H::default(); 32];
-    for (i, &x) in values.iter().enumerate() {
+    for (i, x) in chunks.enumerate() {
         let mut h = leaf(x);
         let height = i.trailing_ones() as usize;
         for &left in &pending[..height] {
@@ -54,7 +66,7 @@ fn tree<H: Copy + Default>(values: &[F], leaf: impl Fn(F) -> H, node: impl Fn(H,
         }
         pending[height] = h;
     }
-    pending[values.len().ilog2() as usize]
+    pending[depth]
 }
 
 fn b3_leaf(v: F) -> [u8; 32] {
@@ -82,6 +94,87 @@ fn poseidon_node(p: &impl Permutation<[F; 12]>, left: Digest, right: Digest) -> 
     p.permute_mut(&mut state);
     state[..4].try_into().unwrap()
 }
+// A length byte distinguishes even an eight-symbol leaf from a 64-byte node.
+fn b3_group(row: &[F]) -> [u8; 32] {
+    let mut bytes = [0u8; 1 + 128 * 8];
+    bytes[0] = row.len() as u8;
+    let data = &mut bytes[..1 + row.len() * 8];
+    for (dst, x) in data[1..].chunks_exact_mut(8).zip(row) {
+        dst.copy_from_slice(&x.as_canonical_u64().to_le_bytes());
+    }
+    *blake3::hash(data).as_bytes()
+}
+
+// Fixed-length overwrite sponge. Retain four capacity lanes between blocks.
+fn poseidon_group(p: &impl Permutation<[F; 12]>, row: &[F]) -> Digest {
+    let mut state = [F::ZERO; 12];
+    state[8] = F::from_u64(row.len() as u64 + 2);
+    for block in row.chunks(8) {
+        state[..block.len()].copy_from_slice(block);
+        state[block.len()..8].fill(F::ZERO);
+        p.permute_mut(&mut state);
+    }
+    state[..4].try_into().unwrap()
+}
+
+const CALLS: usize = 58;
+const STRIDE: usize = CELLS / CALLS;
+
+// WARP Construction 10.4, step 2(c): independent witnesses under one
+// index, same evaluation point in each column. Include the transpose.
+fn stacked(dft: &Radix2Dit<F>, w: &[u64], per_call: usize, rate_den: usize) -> Vec<F> {
+    let n = per_call.next_power_of_two() * rate_den;
+    let mut data = F::zero_vec(n * CALLS);
+    for (col, call) in w.chunks_exact(STRIDE).enumerate() {
+        for (row, &x) in call[..per_call].iter().enumerate() {
+            data[row * CALLS + col] = F::from_u64(x);
+        }
+    }
+    dft.dft_batch(RowMajorMatrix::new(data, CALLS)).values
+}
+
+// Only STRIDE represents an actual trace. Shorter prefixes are sizing
+// probes and make no claim to implement a smaller relation or circuit.
+fn packed(w: &[u64], rate_den: usize, per_call: usize, width: usize, reps: usize) -> Result<()> {
+    ensure!((1..=STRIDE).contains(&per_call) && matches!(width, 8 | 64 | 128 | CALLS));
+    let dft = Radix2Dit::<F>::default();
+    let p = default_goldilocks_poseidon2_12();
+    let mut prior = None;
+    let cells = per_call * CALLS;
+    for trial in 0..reps {
+        let start = Instant::now();
+        let evals = black_box(if width == CALLS {
+            stacked(&dft, w, per_call, rate_den)
+        } else {
+            encode(&dft, &w[..cells], rate_den)
+        });
+        let rs = ns(start);
+        let start = Instant::now();
+        let b = black_box(grouped(&evals, width, b3_group, b3_node));
+        let b3 = ns(start);
+        let start = Instant::now();
+        let h = black_box(grouped(
+            &evals,
+            width,
+            |v| poseidon_group(&p, v),
+            |l, r| poseidon_node(&p, l, r),
+        ));
+        let poseidon = ns(start);
+        ensure!(prior.replace((b, h)).is_none_or(|old| old == (b, h)));
+        println!(
+            "{}",
+            json!({
+                "kind":if width == CALLS { "stacked" } else { "adjacent" },
+                "width":width,"rate_den":rate_den,"trial":trial,"cells":cells,
+                "symbols":evals.len(),"rs_ns":rs,"blake3_ns":b3,"poseidon2_ns":poseidon,
+                "rs_blake3_ns":rs+b3,"rs_poseidon2_ns":rs+poseidon,
+                "blake3":hex::encode(b),"poseidon2":h.map(|x|x.as_canonical_u64()),"hwm_kib":peak_kib()
+            })
+        );
+    }
+    Ok(())
+}
+
 fn peak_kib() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     status
@@ -218,13 +311,23 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mode = args.next().unwrap_or_default();
     let reps = args.next().unwrap_or_else(|| "1".into()).parse::<usize>()?;
-    ensure!((1..=9).contains(&reps) && args.next().is_none());
+    ensure!((1..=9).contains(&reps));
     let w = witness()?;
+    if mode == "packed" {
+        let [r, per_call, width] =
+            [(); 3].map(|_| args.next().and_then(|x| x.parse::<usize>().ok()));
+        let (Some(r @ (2 | 16)), Some(per_call), Some(width)) = (r, per_call, width) else {
+            anyhow::bail!("packed REPS RATE_DEN CELLS_PER_CALL WIDTH")
+        };
+        ensure!(args.next().is_none());
+        return packed(&w, r, per_call, width, reps);
+    }
+    ensure!(args.next().is_none());
     match mode.as_str() {
         "arc2" => arc(&w, 2, reps),
         "arc16" => arc(&w, 16, reps),
         "neo" => neo(&w, reps),
-        _ => anyhow::bail!("choose arc2, arc16, or neo followed by a repetition count"),
+        _ => anyhow::bail!("choose packed, arc2, arc16, or neo followed by a repetition count"),
     }
 }
 
@@ -265,6 +368,41 @@ mod tests {
             evals[4] += F::ONE;
             assert_ne!(root, tree(&evals, b3_leaf, b3_node));
             assert_ne!(other, tree(&evals, leaf, node));
+        }
+    }
+
+    #[test]
+    fn stacked_matches_independent_encodings() {
+        let w = witness().unwrap();
+        let dft = Radix2Dit::<F>::default();
+        for r in [2, 16] {
+            let rows = stacked(&dft, &w, 111, r);
+            for (i, call) in w.chunks_exact(STRIDE).enumerate() {
+                let word = encode(&dft, &call[..111], r);
+                assert!(rows[i..].iter().step_by(CALLS).copied().eq(word));
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_roots_match_explicit_levels_and_bind_boundary_symbols() {
+        let p = default_goldilocks_poseidon2_12();
+        for width in [8, CALLS, 64, 128] {
+            let mut v: Vec<_> = (0..4 * width).map(|x| F::from_u64(x as u64)).collect();
+            let leaf = |row: &[F]| poseidon_group(&p, row);
+            let node = |a, b| poseidon_node(&p, a, b);
+            let b: Vec<_> = v.chunks_exact(width).map(b3_group).collect();
+            let h: Vec<_> = v.chunks_exact(width).map(leaf).collect();
+            let root = b3_node(b3_node(b[0], b[1]), b3_node(b[2], b[3]));
+            let other = node(node(h[0], h[1]), node(h[2], h[3]));
+            assert_eq!(grouped(&v, width, b3_group, b3_node), root);
+            assert_eq!(grouped(&v, width, leaf, node), other);
+            for i in [0, width - 1, width, v.len() - 1] {
+                v[i] += F::ONE;
+                assert_ne!(grouped(&v, width, b3_group, b3_node), root);
+                assert_ne!(grouped(&v, width, leaf, node), other);
+                v[i] -= F::ONE;
+            }
         }
     }
 

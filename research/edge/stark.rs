@@ -19,10 +19,11 @@ use rand::{
 use serde_json::json;
 use std::time::Instant;
 
+const MASKS: usize = <Ext as p3_field::BasedVectorSpace<F>>::DIMENSION;
 type H = SerializingHasher<Blake3>;
 type Compress = CompressionFunctionFromHasher<Blake3, 2, 32>;
 type Open = MerkleTreeMmcs<F, u8, H, Compress, 2, 32>;
-type Hidden = MerkleTreeHidingMmcs<F, u8, H, Compress, StdRng, 2, 32, 4>;
+type Hidden = MerkleTreeHidingMmcs<F, u8, H, Compress, StdRng, 2, 32, SALTS>;
 type Challenger = Transcript<F, HashChallenger<u8, Blake3, 32>>;
 const W: usize = 17;
 struct Layers;
@@ -72,7 +73,7 @@ fn main() -> Result<()> {
                 let trace = RowMajorMatrix::new(data, W);
                 let trace_ns = elapsed(t);
                 let domain = format!(
-                    "Shera research square-plus-self/v1/{FIELD}/blake3/width={W}/log={log}/zk={hidden}/logrho=4/final=2/arity=3/q={q}/bits={grind}/salts=4/random=3"
+                    "Shera research square-plus-self/v1/{FIELD}/blake3/width={W}/log={log}/zk={hidden}/logrho=4/final=2/arity=3/q={q}/bits={grind}/salts={SALTS}/random={MASKS}"
                 );
                 let challenger = Challenger::from_hasher(domain.into_bytes(), Blake3);
                 macro_rules! measure {
@@ -110,7 +111,7 @@ fn main() -> Result<()> {
                             StdRng::from_rng(&mut rng)
                         ),
                         HidingFriPcs,
-                        3,
+                        MASKS,
                         StdRng::from_rng(&mut rng)
                     );
                 } else {

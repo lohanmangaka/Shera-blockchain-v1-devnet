@@ -19,12 +19,14 @@ fn recursive_contract_proof_binds_both_programs_and_ordered_calls() {
         public,
         old,
     };
+    let started = std::time::Instant::now();
     let (sample, sample_bytes) =
         recursive::prove_leaf(&add, invocation(1, vec![], [3, 0, 0, 0]), &[4]).unwrap();
     let (left_claim, left_bytes) =
         recursive::prove_leaf(&add, invocation(2, vec![], [4, 0, 0, 0]), &[7]).unwrap();
     let (right_claim, right_bytes) =
         recursive::prove_leaf(&multiply, invocation(3, vec![6], [2, 3, 0, 0]), &[]).unwrap();
+    let leaves_ms = started.elapsed().as_millis();
     assert_eq!(left_claim.new, [11, 0, 0, 0]);
     assert_eq!(right_claim.new, [2, 18, 0, 0]);
     let sample = Leaf {
@@ -51,8 +53,11 @@ fn recursive_contract_proof_binds_both_programs_and_ordered_calls() {
         })
         .is_err()
     );
+    let started = std::time::Instant::now();
     let verifier = recursive::pair(&sample, &right, Output::Verifier).unwrap();
+    let verifier_ms = started.elapsed().as_millis();
     let verifier_id = recursive::verifier_id(&verifier);
+    let started = std::time::Instant::now();
     let proof = recursive::pair(
         &left,
         &right,
@@ -61,6 +66,7 @@ fn recursive_contract_proof_binds_both_programs_and_ordered_calls() {
         },
     )
     .unwrap();
+    let merge_ms = started.elapsed().as_millis();
     let claims = vec![left_claim, right_claim];
     let aggregate = Aggregate {
         verifier: &verifier,
@@ -68,7 +74,14 @@ fn recursive_contract_proof_binds_both_programs_and_ordered_calls() {
         proof: &proof,
         claims: &claims,
     };
+    let started = std::time::Instant::now();
     recursive::verify(&aggregate).unwrap();
+    let verify_ms = started.elapsed().as_millis();
+    // Shown with --nocapture: how long proving, merging and checking take.
+    println!(
+        "three leaf proofs {leaves_ms} ms, verifier setup {verifier_ms} ms, \
+         merging two proofs {merge_ms} ms, verifying the merged proof {verify_ms} ms"
+    );
     let swapped = vec![claims[1].clone(), claims[0].clone()];
     assert!(
         recursive::verify(&Aggregate {

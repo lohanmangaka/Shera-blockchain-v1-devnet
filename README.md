@@ -29,6 +29,8 @@ The ARM64 job in [Shera checks](https://github.com/lohanmangaka/Shera-blockchain
 
 To measure a single validator and compare full block replay with light sync, run `python3 scripts/edge_profile.py target/release/shera target/release/shera-light` on Linux with GNU `time` installed.
 
+[RESEARCH.md](RESEARCH.md) asks whether phones could check block proofs instead of re-running blocks, with the measurements behind its answer.
+
 The `fuzz` directory holds cargo-fuzz targets for the canonical decoders, the contract compiler and VM, and the private template compiler. With a nightly toolchain and `cargo install cargo-fuzz`, run one with `cargo fuzz run decode`. CI fuzzes each target for five minutes on every push and keeps each target's corpus between runs.
 
 For a reproducible phone workload, see the [50-block measurements](EDGE_RESULTS.md). They report wallet preparation time, admission, finality, memory and storage. The same page shows four validators on simulated links: with 4G links they finalized 235 transfers per second in a median 1.2 seconds, and with unshaped links 1,970 per second in 0.44 seconds.

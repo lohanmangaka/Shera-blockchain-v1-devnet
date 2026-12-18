@@ -119,8 +119,8 @@ impl Default for Effect {
         }
     }
 }
-/// Tests set this to build traces that claim out-of-range values, which the
-/// constraints must then reject.
+// Tests set this to build traces that claim out-of-range values, which the
+// constraints must then reject.
 #[cfg(test)]
 thread_local! {
     pub(crate) static FORGE_RANGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

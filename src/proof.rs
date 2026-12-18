@@ -1039,7 +1039,10 @@ mod tests {
                 assert!(prepared.verify(call(&[]), [256, 0, 0, 0], &bytes).is_err());
             }
             // Debug builds stop at the prover's own constraint check.
-            _ => assert!(cfg!(debug_assertions), "release proving should not fail"),
+            #[cfg(debug_assertions)]
+            _ => {}
+            #[cfg(not(debug_assertions))]
+            _ => panic!("release proving should not fail"),
         }
     }
 

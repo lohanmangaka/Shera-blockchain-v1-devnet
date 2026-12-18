@@ -20,7 +20,7 @@ for name, old, new in [
     p.write_text(contents.replace(old, new))
 with (dest / "src/ledger.rs").open("a") as ledger:
     ledger.write("\n" + (here / "slices.rs").read_text())
-for name in ("native.rs", "public.rs"):
+for name in ("native.rs", "public.rs", "layers.rs"):
     shutil.copy(here / name, dest / "examples" / name)
 shutil.copy(here.parent / "accumulation/floor.rs", dest / "examples/floor.rs")
 shutil.copy("slice.bin", dest / "examples/slice.bin")

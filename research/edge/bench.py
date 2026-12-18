@@ -26,7 +26,7 @@ def run(name, *args):
     return [json.loads(line) for line in raw.splitlines()]
 
 
-for row in run("public"):
+for row in run("layers") + run("public"):
     samples[row.pop("kind")].append(row)
 for rate in (2, 16):
     for row in run("floor", "packed", 7, rate, 425, 58):

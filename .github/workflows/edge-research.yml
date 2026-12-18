@@ -35,7 +35,8 @@ jobs:
           dest="$RUNNER_TEMP/replay-plain"
           export CARGO_TARGET_DIR="$PWD/target"
           python3 research/edge/setup.py "$dest"
-          cargo build --manifest-path "$dest/Cargo.toml" --locked --release --example public --example native --example floor
+          cargo test --manifest-path "$dest/Cargo.toml" --locked --release --example layers
+          cargo build --manifest-path "$dest/Cargo.toml" --locked --release --example layers --example public --example native --example floor
           git diff --exit-code -- src/ Cargo.toml Cargo.lock
       - name: Measure on one core
         run: |

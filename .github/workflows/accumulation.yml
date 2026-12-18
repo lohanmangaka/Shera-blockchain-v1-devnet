@@ -1,0 +1,39 @@
+name: Accumulation research
+on:
+  push:
+    branches: [research/accumulation]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Produce nine certified full-target blocks with ordinary Shera
+        run: |
+          cargo build --release --locked --bin shera
+          python3 scripts/amm_bench.py target/release/shera --blocks 9 --swaps-per-block 936 \
+            --traders 4 --block-ms 100 --state-dir pool
+      - name: Build paired replay examples outside the source checkout
+        run: |
+          export CARGO_TARGET_DIR="$PWD/target"
+          for mode in plain probes; do
+            dest="$RUNNER_TEMP/replay-$mode"
+            python3 research/accumulation/prepare.py "$dest" "$mode"
+            cargo build --manifest-path "$dest/Cargo.toml" --release --locked --example replay
+            cp target/release/examples/replay "$mode"
+          done
+          git diff --exit-code -- src/
+      - name: Verify replay, time the split and extract the slice
+        run: python3 research/accumulation/phase0.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: accumulation-replay
+          path: |
+            phase0.json
+            pool/results.json
+            slice.bin
+          if-no-files-found: error

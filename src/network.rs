@@ -990,32 +990,57 @@ fn route(ledger: &mut Ledger, cx: &Serving<'_>, r: &Incoming) -> Result<Vec<u8>>
             out.body(true)
         }
         (true, ["", "v1", route @ ("precommit-q" | "commit-q")]) => {
+            use witness::Answer;
+            ensure!(witness::enabled(), "compact certificates disabled");
             let m: witness::Packet = r.parse()?;
             let reference = m.proposal;
-            let proposal = cx.cache.find(reference)?;
+            let head = ledger.head()?;
+            let voting = *route == "precommit-q";
+            // A stale vote cannot be repaired by re-uploading the block.
+            // A final certificate remains valid after the voting window.
+            if head.height >= reference.height
+                || (voting
+                    && (head.next_height()? != reference.height
+                        || active_round(&head, ledger.genesis(), now()?) != Some(reference.round)))
+            {
+                return out.body(Answer::<()>::Stale);
+            }
+            let Ok(proposal) = cx.cache.find(reference) else {
+                return out.body(Answer::<()>::NeedBlock);
+            };
             let set = ledger.committee()?;
             ensure!(
                 set.id()? == proposal.block.header.validators,
                 "changed committee"
             );
-            if *route == "precommit-q" {
+            let phase = if voting {
+                Phase::Prevote
+            } else {
+                Phase::Precommit
+            };
+            let Ok(votes) = cx.cache.1.unpack(&set, m, phase) else {
+                return out.body(Answer::<()>::NeedVotes);
+            };
+            if voting {
                 let k = cx.key.context("node has no validator key")?;
-                check_clock(ledger, &proposal)?;
+                if check_clock(ledger, &proposal).is_err() {
+                    return out.body(Answer::<()>::Stale);
+                }
                 let prevotes = PrevoteCertificate {
                     round: reference.round,
-                    votes: cx.cache.1.unpack(&set, m, Phase::Prevote)?,
+                    votes,
                 };
                 let approval = ledger.precommit_proposal(k, &proposal, &prevotes)?;
                 cx.cache
                     .1
                     .publish(ledger, reference, Phase::Precommit, &approval);
-                out.body(approval)
+                out.body(Answer::Accepted(approval))
             } else {
                 let mut block = proposal.block.clone();
                 block.final_round = Some(reference.round);
-                block.certificate = cx.cache.1.unpack(&set, m, Phase::Precommit)?;
+                block.certificate = votes;
                 ledger.accept(&block)?;
-                out.body(block.header.id()?)
+                out.body(Answer::Accepted(block.header.id()?))
             }
         }
         (true, ["", "v1", "precommit-ref"]) => {
@@ -1618,8 +1643,7 @@ fn tick(
             }
         }),
     )?;
-    let prevotes = witness::select(&current, reference, prevotes)?;
-    let delivery = witness::Delivery::new(&current, reference, &prevotes)?;
+    let (prevotes, delivery) = witness::Delivery::prepare(&current, reference, prevotes)?;
     let request = PrecommitRequest {
         proposal,
         prevotes: PrevoteCertificate {
@@ -1630,9 +1654,9 @@ fn tick(
     let mine = ledger.precommit(key, &request)?;
     let fallback = OnceLock::new();
     let votes = ask_peers(peers, |peer| {
-        match delivery.send(peer, client, Phase::Prevote) {
-            Ok(vote) => Ok(vote),
-            Err(_) => {
+        match delivery.send(peer, client, Phase::Prevote)? {
+            Some(vote) => Ok(vote),
+            None => {
                 let bytes =
                     fallback.get_or_init(|| encode(&request).expect("encoding a bounded proposal"));
                 let result = peer.send(client, "precommit", bytes);
@@ -1650,20 +1674,21 @@ fn tick(
         mine,
         votes,
     )?;
-    block.certificate = witness::select(&current, reference, block.certificate)?;
+    let (certificate, delivery) =
+        witness::Delivery::prepare(&current, reference, block.certificate)?;
+    block.certificate = certificate;
     block.final_round = Some(round);
     ledger.accept(&block)?;
     let mut recipients = all_peers.into_iter().collect::<BTreeSet<_>>();
     if let Some(next) = &block.next_committee {
         recipients.extend(active_peers(&[], next, me));
     }
-    let delivery = witness::Delivery::new(&current, reference, &block.certificate)?;
     let fallback = OnceLock::new();
     ask_peers(
         &recipients.into_iter().collect::<Vec<_>>(),
-        |peer| match delivery.send::<Id>(peer, client, Phase::Precommit) {
-            Ok(id) => Ok(id),
-            Err(_) => {
+        |peer| match delivery.send::<Id>(peer, client, Phase::Precommit)? {
+            Some(id) => Ok(id),
+            None => {
                 let bytes =
                     fallback.get_or_init(|| encode(&block).expect("encoding a bounded block"));
                 let result = peer.send::<Id>(client, "commit", bytes);

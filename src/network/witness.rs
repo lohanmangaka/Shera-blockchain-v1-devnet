@@ -6,18 +6,21 @@ use crate::{
     quorum,
 };
 
+const LOCAL: u8 = 0x21;
 const XOR: u8 = 0x20;
 const SLOTS: usize = 4;
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Mode {
     Legacy,
     Packed,
+    Local,
     Repair,
 }
 
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("SHERA_QUORUM").as_deref() {
+        Ok("local") => Mode::Local,
         Ok("packed") => Mode::Packed,
         Ok("repair") => Mode::Repair,
         _ => Mode::Legacy,
@@ -55,11 +58,7 @@ fn order(set: &ValidatorSet, r: ProposalRef) -> impl Iterator<Item = Id> + '_ {
         .map(|v| v.key)
 }
 
-pub(super) fn select(
-    set: &ValidatorSet,
-    r: ProposalRef,
-    votes: Vec<Approval>,
-) -> Result<Vec<Approval>> {
+fn select(set: &ValidatorSet, r: ProposalRef, votes: Vec<Approval>) -> Result<Vec<Approval>> {
     match mode() {
         Mode::Legacy => Ok(votes),
         Mode::Repair if eligible(set) => {
@@ -180,6 +179,10 @@ impl Relay {
     // Only after the ledger persists a local vote. No retransmission on
     // duplicate RPCs. If the worker is busy, let the leader handle repair.
     pub(super) fn publish(&self, ledger: &Ledger, r: ProposalRef, phase: Phase, vote: &Approval) {
+        if mode() == Mode::Local {
+            let _ = self.insert(r, phase, vote.clone());
+            return;
+        }
         if mode() != Mode::Repair {
             return;
         }
@@ -236,6 +239,21 @@ impl Relay {
         phase: Phase,
     ) -> Result<Vec<Approval>> {
         ensure!(mode() != Mode::Legacy, "compact certificates disabled");
+        if m.data.first() == Some(&LOCAL) {
+            ensure!(mode() == Mode::Local, "local votes disabled");
+            // This mode accepts no inbound shares. The only possible entry
+            // for this proposal and phase is our own durable vote.
+            let local = self
+                .cache
+                .lock()
+                .map_err(|_| anyhow!("vote cache poisoned"))?
+                .iter()
+                .find(|b| b.proposal == m.proposal && b.phase == phase)
+                .and_then(|b| b.votes.values().next())
+                .cloned()
+                .context("missing local vote")?;
+            return quorum::decode_with_local(set, &m.data[1..], Some(local));
+        }
         if m.data.first() != Some(&XOR) {
             return quorum::decode_votes(set, &m.data);
         }
@@ -290,60 +308,137 @@ impl Relay {
     }
 }
 
+/// All peers in a group can reuse the same partial witness. Its signers
+/// exclude that whole group. Each recipient adds the vote it already cast.
+/// For 16 available votes, groups of 6, 6, 4 need only three encodings.
+fn local_packets(
+    set: &ValidatorSet,
+    proposal: ProposalRef,
+    all: &[Approval],
+) -> Result<BTreeMap<Id, Arc<[u8]>>> {
+    let mut packets = BTreeMap::new();
+    if !eligible(set) {
+        return Ok(packets);
+    }
+    let need = threshold(set) - 1;
+    // With few responders, cap the number of encodings and send the
+    // independent witness to everyone else.
+    ensure!(all.len() > need, "insufficient local votes");
+    for group in all.chunks(all.len() - need).take(3) {
+        let rest: Vec<_> = all
+            .iter()
+            .filter(|a| !group.iter().any(|b| a.key == b.key))
+            .take(need)
+            .cloned()
+            .collect();
+        let mut data = vec![LOCAL];
+        data.extend(quorum::encode_votes(set, &rest)?);
+        let packet: Arc<[u8]> = encode(&Packet { proposal, data })?.into();
+        for a in group {
+            packets.insert(a.key, packet.clone());
+        }
+    }
+    Ok(packets)
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) enum Answer<T> {
+    Accepted(T),
+    NeedVotes,
+    NeedBlock,
+    Stale,
+}
+
+pub(super) fn enabled() -> bool {
+    mode() != Mode::Legacy
+}
+
 pub(super) struct Delivery {
+    local: BTreeMap<Id, Arc<[u8]>>,
     legacy: Vec<u8>,
     packed: Option<Vec<u8>>,
     repair: Option<Vec<u8>>,
 }
 impl Delivery {
-    pub(super) fn new(
+    pub(super) fn prepare(
         set: &ValidatorSet,
         proposal: ProposalRef,
-        votes: &[Approval],
-    ) -> Result<Self> {
+        all: Vec<Approval>,
+    ) -> Result<(Vec<Approval>, Self)> {
+        let local = if mode() == Mode::Local {
+            local_packets(set, proposal, &all)?
+        } else {
+            BTreeMap::new()
+        };
+        let votes = select(set, proposal, all)?;
         let legacy = encode(&CertificateMessage {
             proposal,
-            votes: votes.to_vec(),
+            votes: votes.clone(),
         })?;
         let wrap = |data| encode(&Packet { proposal, data });
         let packed = if mode() != Mode::Legacy {
-            Some(wrap(quorum::encode_votes(set, votes)?)?)
+            Some(wrap(quorum::encode_votes(set, &votes)?)?)
         } else {
             None
         };
         let repair = if mode() == Mode::Repair && eligible(set) {
-            Some(wrap(parity(set, votes)?)?)
+            Some(wrap(parity(set, &votes)?)?)
         } else {
             None
         };
-        Ok(Self {
-            legacy,
-            packed,
-            repair,
-        })
+        Ok((
+            votes,
+            Self {
+                legacy,
+                packed,
+                repair,
+                local,
+            },
+        ))
     }
     pub(super) fn send<T: DeserializeOwned>(
         &self,
         peer: &Peer,
         client: &Agent,
         phase: Phase,
-    ) -> Result<T> {
+    ) -> Result<Option<T>> {
         let (compact, legacy) = match phase {
             Phase::Prevote => ("precommit-q", "precommit-ref"),
             Phase::Precommit => ("commit-q", "commit-ref"),
         };
-        for (kind, body) in [("repair", &self.repair), ("packed", &self.packed)] {
+        let local = peer
+            .validator
+            .and_then(|id| self.local.get(&id))
+            .map(AsRef::as_ref);
+        for (kind, body) in [
+            ("local", local),
+            ("repair", self.repair.as_deref()),
+            ("packed", self.packed.as_deref()),
+        ] {
             if let Some(data) = body {
-                let result = peer.send(client, compact, data);
-                stats(kind, 1, data.len(), usize::from(result.is_ok()));
-                if result.is_ok() {
-                    return result;
+                let result = peer.send::<Answer<T>>(client, compact, data);
+                stats(
+                    kind,
+                    1,
+                    data.len(),
+                    usize::from(matches!(result, Ok(Answer::Accepted(_)))),
+                );
+                match result {
+                    Ok(Answer::Accepted(value)) => return Ok(Some(value)),
+                    Ok(Answer::Stale) => {
+                        stats("stale", 1, 0, 0);
+                        bail!("peer left voting round");
+                    }
+                    Ok(Answer::NeedBlock) => return Ok(None),
+                    Ok(Answer::NeedVotes) => continue,
+                    // Older nodes only know the standard reference request.
+                    Err(_) => break,
                 }
             }
         }
         let result = peer.send(client, legacy, &self.legacy);
         stats("legacy", 1, self.legacy.len(), usize::from(result.is_ok()));
-        result
+        Ok(result.ok())
     }
 }
 
@@ -351,9 +446,8 @@ impl Delivery {
 mod tests {
     use super::*;
     use crate::chain::Validator;
-    #[test]
-    fn quorum_recovery_needs_all_but_one_matching_vote() -> Result<()> {
-        let keys: Vec<_> = (0..7)
+    fn fixture(n: u8) -> (Vec<SigningKey>, ValidatorSet, ProposalRef) {
+        let keys: Vec<_> = (0..n)
             .map(|i| SigningKey::from_seed_with(Scheme::FnDsa512, &[i; 32]))
             .collect();
         let set = ValidatorSet {
@@ -371,6 +465,55 @@ mod tests {
             round: 1,
             digest: Id([6; 32]),
         };
+        (keys, set, proposal)
+    }
+
+    #[test]
+    fn quorum_local_groups_exclude_every_recipient() -> Result<()> {
+        let (keys, set, proposal) = fixture(16);
+        let msg = Phase::Precommit.message(proposal.digest, proposal.round);
+        let mut all: Vec<_> = keys.iter().map(|k| Approval::new(k, msg)).collect();
+        all.sort_unstable_by_key(|v| v.key);
+        let packets = local_packets(&set, proposal, &all)?;
+        assert_eq!(packets.len(), 16);
+        assert_eq!(packets.values().collect::<BTreeSet<_>>().len(), 3);
+        for local in &all {
+            let m: Packet = decode(&packets[&local.key])?;
+            assert_eq!(m.data[0], LOCAL);
+            let partial = &m.data[1..];
+            assert!(quorum::decode_votes(&set, partial).is_err());
+            let votes = quorum::decode_with_local(&set, partial, Some(local.clone()))?;
+            assert_eq!(votes.len(), threshold(&set));
+            for v in &votes {
+                set.verify_validator(v, msg)?;
+                if v.key != local.key {
+                    assert!(quorum::decode_with_local(&set, partial, Some(v.clone())).is_err());
+                }
+            }
+        }
+        // Sparse participation must leave an independent fallback path.
+        assert_eq!(local_packets(&set, proposal, &all[..11])?.len(), 3);
+        assert!(local_packets(&set, proposal, &all[..10]).is_err());
+        for (reply, expected) in [
+            (Answer::<()>::Stale, 0),
+            (Answer::NeedVotes, 1),
+            (Answer::NeedBlock, 2),
+        ] {
+            let decoded: Answer<Approval> = decode(&encode(&reply)?)?;
+            let status = match decoded {
+                Answer::Stale => 0,
+                Answer::NeedVotes => 1,
+                Answer::NeedBlock => 2,
+                Answer::Accepted(_) => 3,
+            };
+            assert_eq!(status, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quorum_recovery_needs_all_but_one_matching_vote() -> Result<()> {
+        let (keys, set, proposal) = fixture(7);
         let phase = Phase::Prevote;
         let msg = phase.message(proposal.digest, proposal.round);
         let mut votes: Vec<_> = keys

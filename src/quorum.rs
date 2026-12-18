@@ -133,6 +133,17 @@ pub(crate) fn encode_votes(set: &ValidatorSet, votes: &[Approval]) -> Result<Vec
 }
 
 pub(crate) fn decode_votes(set: &ValidatorSet, bytes: &[u8]) -> Result<Vec<Approval>> {
+    decode_with_local(set, bytes, None)
+}
+
+// A locally persisted vote may complete a peer-specific partial witness.
+// Never allow it to count twice. As with decode_votes, callers must verify
+// the complete result against the exact header, phase and round.
+pub(crate) fn decode_with_local(
+    set: &ValidatorSet,
+    bytes: &[u8],
+    local: Option<Approval>,
+) -> Result<Vec<Approval>> {
     set.validate()?;
     ensure!(
         (PREFIX..=MAX_CERT_BYTES).contains(&bytes.len()),
@@ -146,6 +157,21 @@ pub(crate) fn decode_votes(set: &ValidatorSet, bytes: &[u8]) -> Result<Vec<Appro
         "unknown signer bit"
     );
     let mut power = 0u128;
+    if let Some(vote) = &local {
+        let (i, v) = set
+            .members
+            .iter()
+            .enumerate()
+            .find(|(_, v)| v.key == vote.key)
+            .context("unknown local signer")?;
+        ensure!(
+            mask & member_bit(i) == 0
+                && vote.signature.scheme() == v.public_key.scheme()
+                && vote.public_key.is_none(),
+            "invalid or duplicate local signer"
+        );
+        power = u128::from(v.power);
+    }
     let mut ml = 0;
     for (i, v) in set.members.iter().enumerate() {
         if mask & member_bit(i) != 0 {
@@ -165,7 +191,8 @@ pub(crate) fn decode_votes(set: &ValidatorSet, bytes: &[u8]) -> Result<Vec<Appro
         ensure!(fn_bytes.len() == fn_size, "invalid raw signature length");
         None
     };
-    let mut votes = Vec::with_capacity(mask.count_ones() as usize);
+    let mut votes = Vec::with_capacity(mask.count_ones() as usize + usize::from(local.is_some()));
+    votes.extend(local);
     for (i, v) in set.members.iter().enumerate() {
         if mask & member_bit(i) == 0 {
             continue;

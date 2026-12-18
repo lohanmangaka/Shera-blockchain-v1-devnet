@@ -643,7 +643,7 @@ def main():
                         help="submit only to the first N validators (default: all)")
     parser.add_argument("--fanout", type=int,
                         help="validators each node relays a batch to (default: the node's)")
-    parser.add_argument("--quorum-mode", choices=("legacy", "packed", "repair"),
+    parser.add_argument("--quorum-mode", choices=("legacy", "packed", "local", "repair"),
                         help="instrument leader and side-vote deliveries")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--keep", action="store_true", help="keep the state directory")

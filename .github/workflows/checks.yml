@@ -122,8 +122,8 @@ jobs:
           tps=200
           if [ "$PROFILE" = wifi ]; then tps=500; fi
           for trial in 1 2; do
-            modes="legacy packed repair"
-            if [ "$trial" = 2 ]; then modes="repair packed legacy"; fi
+            modes="legacy packed local repair"
+            if [ "$trial" = 2 ]; then modes="repair local packed legacy"; fi
             for mode in $modes; do
               file="qc-$PROFILE-$trial-$mode.json"
               sudo python3 scripts/net_bench.py ./shera --validators 16 --profile "$PROFILE" \

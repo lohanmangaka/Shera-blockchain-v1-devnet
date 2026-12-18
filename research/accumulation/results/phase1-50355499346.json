@@ -1,0 +1,312 @@
+{
+  "commit": "3dc3df59e5e8ae0eacd8febf490538ee373f5f84",
+  "run": "50355499346",
+  "arch": "aarch64",
+  "results": {
+    "arc2": {
+      "wall_s": 7.719339770000033,
+      "cpu_s": 7.718399,
+      "median_ms": {
+        "blake3_ns": 94.295161,
+        "poseidon2_ns": 1426.566052,
+        "rs_blake3_ns": 115.563645,
+        "rs_ns": 21.314961,
+        "rs_poseidon2_ns": 1448.011518
+      },
+      "hwm_kib": 13024,
+      "samples": [
+        {
+          "blake3": "9fb62fb29a698783c956079b340663b81cdf208aad4205d14e86f632e2055fff",
+          "blake3_ns": 94405389,
+          "cells": 193024,
+          "hwm_kib": 13024,
+          "kind": "arc",
+          "poseidon2": [
+            10850690710419356969,
+            17901941525270943841,
+            3141869781300956678,
+            10313385452560859461
+          ],
+          "poseidon2_ns": 1426948373,
+          "rate_den": 2,
+          "rs_blake3_ns": 118833897,
+          "rs_ns": 24428508,
+          "rs_poseidon2_ns": 1451376881,
+          "symbols": 524288,
+          "trial": 0
+        },
+        {
+          "blake3": "9fb62fb29a698783c956079b340663b81cdf208aad4205d14e86f632e2055fff",
+          "blake3_ns": 94295161,
+          "cells": 193024,
+          "hwm_kib": 13024,
+          "kind": "arc",
+          "poseidon2": [
+            10850690710419356969,
+            17901941525270943841,
+            3141869781300956678,
+            10313385452560859461
+          ],
+          "poseidon2_ns": 1426566052,
+          "rate_den": 2,
+          "rs_blake3_ns": 116722050,
+          "rs_ns": 22426889,
+          "rs_poseidon2_ns": 1448992941,
+          "symbols": 524288,
+          "trial": 1
+        },
+        {
+          "blake3": "9fb62fb29a698783c956079b340663b81cdf208aad4205d14e86f632e2055fff",
+          "blake3_ns": 94304736,
+          "cells": 193024,
+          "hwm_kib": 13024,
+          "kind": "arc",
+          "poseidon2": [
+            10850690710419356969,
+            17901941525270943841,
+            3141869781300956678,
+            10313385452560859461
+          ],
+          "poseidon2_ns": 1426762401,
+          "rate_den": 2,
+          "rs_blake3_ns": 115553853,
+          "rs_ns": 21249117,
+          "rs_poseidon2_ns": 1448011518,
+          "symbols": 524288,
+          "trial": 2
+        },
+        {
+          "blake3": "9fb62fb29a698783c956079b340663b81cdf208aad4205d14e86f632e2055fff",
+          "blake3_ns": 94248684,
+          "cells": 193024,
+          "hwm_kib": 13024,
+          "kind": "arc",
+          "poseidon2": [
+            10850690710419356969,
+            17901941525270943841,
+            3141869781300956678,
+            10313385452560859461
+          ],
+          "poseidon2_ns": 1426548124,
+          "rate_den": 2,
+          "rs_blake3_ns": 115563645,
+          "rs_ns": 21314961,
+          "rs_poseidon2_ns": 1447863085,
+          "symbols": 524288,
+          "trial": 3
+        },
+        {
+          "blake3": "9fb62fb29a698783c956079b340663b81cdf208aad4205d14e86f632e2055fff",
+          "blake3_ns": 94198359,
+          "cells": 193024,
+          "hwm_kib": 13024,
+          "kind": "arc",
+          "poseidon2": [
+            10850690710419356969,
+            17901941525270943841,
+            3141869781300956678,
+            10313385452560859461
+          ],
+          "poseidon2_ns": 1426494984,
+          "rate_den": 2,
+          "rs_blake3_ns": 115456931,
+          "rs_ns": 21258572,
+          "rs_poseidon2_ns": 1447753556,
+          "symbols": 524288,
+          "trial": 4
+        }
+      ]
+    },
+    "neo": {
+      "wall_s": 5.251340408000033,
+      "cpu_s": 5.2504100000000005,
+      "median_ms": {
+        "expansion_ns": 675.195573,
+        "online_ns": 374.47238,
+        "streamed_ns": 1049.737203
+      },
+      "hwm_kib": 4988,
+      "samples": [
+        {
+          "cells": 193024,
+          "commit_bytes": 6912,
+          "digest_of_commitment": "2e86b77f9780f1ea9219536d35df19a9a66dd619b1c6e8c70b01631c83c11d30",
+          "expanded_bytes": 492231168,
+          "expansion_ns": 675187380,
+          "hwm_kib": 4988,
+          "kind": "neo",
+          "nonzero": 71214,
+          "online_ns": 374549823,
+          "streamed_ns": 1049737203,
+          "trial": 0
+        },
+        {
+          "cells": 193024,
+          "commit_bytes": 6912,
+          "digest_of_commitment": "2e86b77f9780f1ea9219536d35df19a9a66dd619b1c6e8c70b01631c83c11d30",
+          "expanded_bytes": 492231168,
+          "expansion_ns": 675286970,
+          "hwm_kib": 4988,
+          "kind": "neo",
+          "nonzero": 71214,
+          "online_ns": 374472380,
+          "streamed_ns": 1049759350,
+          "trial": 1
+        },
+        {
+          "cells": 193024,
+          "commit_bytes": 6912,
+          "digest_of_commitment": "2e86b77f9780f1ea9219536d35df19a9a66dd619b1c6e8c70b01631c83c11d30",
+          "expanded_bytes": 492231168,
+          "expansion_ns": 675408134,
+          "hwm_kib": 4988,
+          "kind": "neo",
+          "nonzero": 71214,
+          "online_ns": 374386745,
+          "streamed_ns": 1049794879,
+          "trial": 2
+        },
+        {
+          "cells": 193024,
+          "commit_bytes": 6912,
+          "digest_of_commitment": "2e86b77f9780f1ea9219536d35df19a9a66dd619b1c6e8c70b01631c83c11d30",
+          "expanded_bytes": 492231168,
+          "expansion_ns": 675103567,
+          "hwm_kib": 4988,
+          "kind": "neo",
+          "nonzero": 71214,
+          "online_ns": 374499722,
+          "streamed_ns": 1049603289,
+          "trial": 3
+        },
+        {
+          "cells": 193024,
+          "commit_bytes": 6912,
+          "digest_of_commitment": "2e86b77f9780f1ea9219536d35df19a9a66dd619b1c6e8c70b01631c83c11d30",
+          "expanded_bytes": 492231168,
+          "expansion_ns": 675195573,
+          "hwm_kib": 4988,
+          "kind": "neo",
+          "nonzero": 71214,
+          "online_ns": 374357199,
+          "streamed_ns": 1049552772,
+          "trial": 4
+        }
+      ]
+    },
+    "arc16": {
+      "wall_s": 61.91833898699997,
+      "cpu_s": 61.919993,
+      "median_ms": {
+        "blake3_ns": 754.484629,
+        "poseidon2_ns": 11410.304338,
+        "rs_blake3_ns": 965.992033,
+        "rs_ns": 211.346889,
+        "rs_poseidon2_ns": 11621.951758
+      },
+      "hwm_kib": 70372,
+      "samples": [
+        {
+          "blake3": "f2e80e4da2d9531370849e372f530e68404b4f47c93b0b4aea80d42984fc987e",
+          "blake3_ns": 754317236,
+          "cells": 193024,
+          "hwm_kib": 70372,
+          "kind": "arc",
+          "poseidon2": [
+            16577323391818723778,
+            2140348919062959799,
+            17182512811194968798,
+            6302774022891633966
+          ],
+          "poseidon2_ns": 11411115507,
+          "rate_den": 16,
+          "rs_blake3_ns": 981332892,
+          "rs_ns": 227015656,
+          "rs_poseidon2_ns": 11638131163,
+          "symbols": 4194304,
+          "trial": 0
+        },
+        {
+          "blake3": "f2e80e4da2d9531370849e372f530e68404b4f47c93b0b4aea80d42984fc987e",
+          "blake3_ns": 754909820,
+          "cells": 193024,
+          "hwm_kib": 70372,
+          "kind": "arc",
+          "poseidon2": [
+            16577323391818723778,
+            2140348919062959799,
+            17182512811194968798,
+            6302774022891633966
+          ],
+          "poseidon2_ns": 11410304338,
+          "rate_den": 16,
+          "rs_blake3_ns": 965613523,
+          "rs_ns": 210703703,
+          "rs_poseidon2_ns": 11621008041,
+          "symbols": 4194304,
+          "trial": 1
+        },
+        {
+          "blake3": "f2e80e4da2d9531370849e372f530e68404b4f47c93b0b4aea80d42984fc987e",
+          "blake3_ns": 754645144,
+          "cells": 193024,
+          "hwm_kib": 70372,
+          "kind": "arc",
+          "poseidon2": [
+            16577323391818723778,
+            2140348919062959799,
+            17182512811194968798,
+            6302774022891633966
+          ],
+          "poseidon2_ns": 11410604869,
+          "rate_den": 16,
+          "rs_blake3_ns": 965992033,
+          "rs_ns": 211346889,
+          "rs_poseidon2_ns": 11621951758,
+          "symbols": 4194304,
+          "trial": 2
+        },
+        {
+          "blake3": "f2e80e4da2d9531370849e372f530e68404b4f47c93b0b4aea80d42984fc987e",
+          "blake3_ns": 754212189,
+          "cells": 193024,
+          "hwm_kib": 70372,
+          "kind": "arc",
+          "poseidon2": [
+            16577323391818723778,
+            2140348919062959799,
+            17182512811194968798,
+            6302774022891633966
+          ],
+          "poseidon2_ns": 11410071953,
+          "rate_den": 16,
+          "rs_blake3_ns": 966193982,
+          "rs_ns": 211981793,
+          "rs_poseidon2_ns": 11622053746,
+          "symbols": 4194304,
+          "trial": 3
+        },
+        {
+          "blake3": "f2e80e4da2d9531370849e372f530e68404b4f47c93b0b4aea80d42984fc987e",
+          "blake3_ns": 754484629,
+          "cells": 193024,
+          "hwm_kib": 70372,
+          "kind": "arc",
+          "poseidon2": [
+            16577323391818723778,
+            2140348919062959799,
+            17182512811194968798,
+            6302774022891633966
+          ],
+          "poseidon2_ns": 11410276428,
+          "rate_den": 16,
+          "rs_blake3_ns": 965584898,
+          "rs_ns": 211100269,
+          "rs_poseidon2_ns": 11621376697,
+          "symbols": 4194304,
+          "trial": 4
+        }
+      ]
+    }
+  }
+}

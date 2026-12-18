@@ -53,7 +53,8 @@ fn measure(name: &str, source: &str, call: Call<'_>, private: &[u64]) -> Result<
         size = bytes.len();
     }
     println!(
-        "| {name} | {steps} | {height} | {size} | {:.1} | {:.2} |",
+        "| {name} | {steps} | {height} | {} | {size} | {:.1} | {:.2} |",
+        prepared.trace_width(),
         median(&mut prove_ms),
         median(&mut verify_ms)
     );
@@ -65,8 +66,8 @@ fn main() -> Result<()> {
         "Private template proofs on {}, median of {REPEATS} runs\n",
         std::env::consts::ARCH
     );
-    println!("| Template | Steps | Rows | Proof bytes | Prove ms | Verify ms |");
-    println!("| --- | ---: | ---: | ---: | ---: | ---: |");
+    println!("| Template | Steps | Rows | Columns | Proof bytes | Prove ms | Verify ms |");
+    println!("| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
     measure(
         "field_add",
         "LOAD r0 pub0\nLOAD r1 pub1\nADD r0 r0 r1\nWRITE r0\nHALT\n",

@@ -63,14 +63,77 @@ pub(crate) enum Math {
     Mul,
     Fold,
     Accumulate,
-    Half,
 }
 #[derive(Clone, Debug)]
 pub(crate) enum Step {
     Math(Math, usize, Operand, usize),
     Assert(usize, Operand),
     Jump(usize, usize),
+    /// One row of a range check: the source register, the bits this row
+    /// takes as four two-bit limbs (at most eight), and whether more rows
+    /// follow. A row with more to come takes eight bits and leaves the rest
+    /// in the scratch register.
+    Range(usize, u8, bool),
     Poseidon(Round),
+}
+impl Step {
+    /// The operand this step reads.
+    pub(crate) fn operand(&self) -> Option<Operand> {
+        match *self {
+            Self::Math(_, _, a, _) | Self::Assert(_, a) => Some(a),
+            Self::Jump(flag, _) => Some(Operand::Reg(flag)),
+            Self::Range(source, ..) => Some(Operand::Reg(source)),
+            Self::Poseidon(_) => None,
+        }
+    }
+    /// The second register this step reads.
+    pub(crate) fn rhs(&self) -> Option<usize> {
+        match *self {
+            Self::Math(Math::Add | Math::Sub | Math::Mul | Math::Fold, _, _, b)
+            | Self::Assert(b, _) => Some(b),
+            _ => None,
+        }
+    }
+    /// The register this step writes.
+    pub(crate) fn dest(&self) -> Option<usize> {
+        match *self {
+            Self::Math(_, d, ..) => Some(d),
+            Self::Range(_, _, true) => Some(TEMP),
+            _ => None,
+        }
+    }
+}
+/// What one step produced for its trace row.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Effect {
+    /// The value written to the destination register.
+    pub val: F,
+    /// The two-bit limbs of a range check row, lowest first.
+    pub limbs: [F; 4],
+}
+impl Default for Effect {
+    fn default() -> Self {
+        Self {
+            val: F::ZERO,
+            limbs: [F::ZERO; 4],
+        }
+    }
+}
+/// Tests set this to build traces that claim out-of-range values, which the
+/// constraints must then reject.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FORGE_RANGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+fn forging_ranges() -> bool {
+    #[cfg(test)]
+    {
+        FORGE_RANGES.get()
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Round {
@@ -240,12 +303,16 @@ pub fn compile(src: &str, resolve: &impl Fn(Id) -> Result<Program>) -> Result<Pr
                 ("RANGE_CHECK", [a, n]) => {
                     let bits: usize = n.parse()?;
                     ensure!((1..=63).contains(&bits), "range width must be 1..63");
-                    p.steps
-                        .push(Step::Math(Math::Load, TEMP, Operand::Reg(reg(a)?), 0));
-                    p.steps.extend(
-                        (0..bits).map(|_| Step::Math(Math::Half, TEMP, Operand::Reg(TEMP), 0)),
-                    );
-                    Step::Assert(TEMP, Operand::Imm(F::ZERO))
+                    let source = reg(a)?;
+                    // Eight bits per row. The last row takes what is left and
+                    // passes nothing on.
+                    let rows = bits.div_ceil(8);
+                    for row in 0..rows - 1 {
+                        p.steps
+                            .push(Step::Range(if row == 0 { source } else { TEMP }, 8, true));
+                    }
+                    let last = (bits - 8 * (rows - 1)) as u8;
+                    Step::Range(if rows == 1 { source } else { TEMP }, last, false)
                 }
                 ("POSEIDON", []) => {
                     p.steps.push(Step::Poseidon(Round::Initial));
@@ -317,10 +384,11 @@ impl Machine {
         public: &[F],
         private: &[F],
         env: &[F; ENV_FIELDS],
-    ) -> Result<F> {
+    ) -> Result<Effect> {
+        let mut effect = Effect::default();
         if self.skip > 0 {
             self.skip -= 1;
-            return Ok(F::ZERO);
+            return Ok(effect);
         }
         let read = |v: Operand| match v {
             Operand::Reg(i) => self.regs[i],
@@ -329,23 +397,20 @@ impl Machine {
             Operand::Public(i) => public[i],
             Operand::Environment(i) => env[i],
         };
-        let mut bit = F::ZERO;
         match *step {
             Step::Math(op, d, a, b) => {
                 let a = read(a);
                 let b = self.regs[b];
-                self.regs[d] = match op {
+                let value = match op {
                     Math::Load => a,
                     Math::Add => a + b,
                     Math::Sub => a - b,
                     Math::Mul => a * b,
                     Math::Accumulate => self.regs[d] + a,
                     Math::Fold => self.regs[d] + a * b,
-                    Math::Half => {
-                        bit = F::from_u64(a.as_canonical_u64() & 1);
-                        (a - bit).halve()
-                    }
                 };
+                self.regs[d] = value;
+                effect.val = value;
             }
             Step::Assert(b, a) => ensure!(self.regs[b] == read(a), "template assertion failed"),
             Step::Jump(flag, n) => {
@@ -355,11 +420,33 @@ impl Machine {
                     self.skip = n
                 }
             }
+            Step::Range(source, bits, more) => {
+                let x = self.regs[source].as_canonical_u64();
+                let low = if more {
+                    x & 0xff
+                } else {
+                    ensure!(
+                        forging_ranges() || x >> bits == 0,
+                        "template range check failed"
+                    );
+                    x
+                };
+                // An honest top limb is below four. A forged one keeps the excess.
+                effect.limbs = std::array::from_fn(|j| {
+                    let limb = low >> (2 * j);
+                    F::from_u64(if j == 3 { limb } else { limb & 3 })
+                });
+                if more {
+                    let rest = F::from_u64(x >> 8);
+                    self.regs[TEMP] = rest;
+                    effect.val = rest;
+                }
+            }
             Step::Poseidon(round) => {
                 let x = std::array::from_fn(|i| self.regs[i]);
                 self.regs[..8].copy_from_slice(&round.apply(x));
             }
         }
-        Ok(bit)
+        Ok(effect)
     }
 }

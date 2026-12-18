@@ -19,10 +19,10 @@ use crate::types::hash;
 use leaf_config::{LeafConfig, PERMUTATION};
 
 use super::{
-    Call, CircuitAir, Environment, F, Id, LOG_BLOWUP, MAX_PROOF, PrimeCharacteristicRing,
-    PrimeField64, Program, Proof, QUERIES, RowMajorMatrix, STATE_CELLS, SeedableRng, StdRng, WIDTH,
-    call_values, execute, private_rng, prove_with_preprocessed, setup_preprocessed,
-    verify_with_preprocessed,
+    Call, CircuitAir, Environment, F, FULL_LAYOUT, Id, LOG_BLOWUP, MAX_PROOF,
+    PrimeCharacteristicRing, PrimeField64, Program, Proof, QUERIES, RowMajorMatrix, STATE_CELLS,
+    SeedableRng, StdRng, call_values, execute, private_rng, prove_with_preprocessed,
+    setup_preprocessed, verify_with_preprocessed,
 };
 
 pub const MAX_CLAIMS: usize = 16;
@@ -98,13 +98,14 @@ pub fn prove_leaf(
     let public_setup = leaf_config()?;
     let (data, _) = setup(program, &public_setup)?;
     let call = invocation.call();
-    let mut trace = F::zero_vec(program.height() * WIDTH);
-    let new = execute(program, call, witness, Some(&mut trace))?;
+    let layout = &*FULL_LAYOUT;
+    let mut trace = F::zero_vec(program.height() * layout.width);
+    let new = execute(program, call, witness, Some((layout, &mut trace[..])))?;
     let config = LeafConfig::new(private_rng()?, QUERIES)?;
     let proof = prove_with_preprocessed(
         &config,
         &CircuitAir(Some(program)),
-        RowMajorMatrix::new(trace, WIDTH),
+        RowMajorMatrix::new(trace, layout.width),
         &call_values(call, new)?,
         Some(&data),
     )

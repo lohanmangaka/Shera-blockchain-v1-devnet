@@ -124,7 +124,7 @@ There are eight accumulators, `r0` through `r7`. Field values are below `1844674
 | `ACCUMULATE d a` | Add a to d |
 | `READ d [i]`, `WRITE [i] a` | Read or write state cell i, numbered 0 to 3. The default cell is 0 |
 | `ASSERT r a` | Require equality between the register and operand |
-| `RANGE_CHECK r bits` | Require an unsigned range of 1 to 63 bits |
+| `RANGE_CHECK r bits` | Require an unsigned range of 1 to 63 bits, at one proof row per eight bits |
 | `JUMP r label` | Forward branch on a boolean register |
 | `POSEIDON` | Apply the width-eight Poseidon2 permutation to all eight accumulators |
 | `TEMPLATE_CALL id` | Inline an existing private template with shared registers, inputs and cells |
@@ -132,7 +132,7 @@ There are eight accumulators, `r0` through `r7`. Field values are below `1844674
 
 Calls expand at compile time and are acyclic. An expanded program has at most 2,047 steps. Deployment compiles a template once and stores the result. Each call reuses it with no per-call setup.
 
-One set of constraints describes the register machine for every template. The program enters as public periodic columns: opcode and operand selectors, immediates, jump spans and Poseidon2 round constants, one row per expanded step. The verifier rebuilds them from the registered source, so a proof carries no program data. A column that is zero on every row is a constant, so a template that never hashes or multiplies has lower-degree constraints and a smaller, faster proof. Plonky3 binds only the number of periodic columns into its transcript, so each call's transcript starts from a BLAKE3 digest of the full program table. That digest is the template's verification key. A proof made for one program fails against another, even when both produce the same outputs.
+One set of constraints describes the register machine for every template. The program enters as public periodic columns: opcode and operand selectors, immediates, jump spans, Poseidon2 round constants and range check limb widths, one row per expanded step. The verifier rebuilds them from the registered source, so a proof carries no program data. The trace has a column only for each register, private input and helper the program uses, so a small template has a narrow trace. A range check row splits eight bits into four two-bit limbs and passes the rest to the next row. A template that multiplies or jumps also commits its operand values. Without Poseidon2 no constraint then exceeds degree four, and a proof carries eight quotient chunks. Poseidon2 rounds have degree eight, which doubles the chunks. A state cell the template never names keeps its value. Plonky3 binds only the number of periodic columns into its transcript, so each call's transcript starts from a BLAKE3 digest of the full program table. That digest is the template's verification key. A proof made for one program fails against another, even when both produce the same outputs.
 
 Plonky3 supplies a hiding FRI commitment with BLAKE3, a cubic extension, a factor-16 domain expansion, folding by eight to a four-coefficient final polynomial, 39 queries and 16 bits of query grinding. That is about 172 bits of conjectured security and about 94 bits provable. These are devnet parameters.
 

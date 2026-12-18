@@ -32,7 +32,7 @@ def measure(mode, *args):
     group = dict(wall_s=time.monotonic() - start,
                  cpu_s=cpu1.ru_utime + cpu1.ru_stime - cpu0.ru_utime - cpu0.ru_stime,
                  median_ms={k: statistics.median(s[k] for s in samples) / 1e6
-                            for k in samples[0] if k.endswith("_ns")},
+                            for k in samples[0] if k.endswith("_ns") and samples[0][k] is not None},
                  hwm_kib=max(s["hwm_kib"] for s in samples))
     print(key, json.dumps(group), flush=True)
     groups[key] = dict(**group, samples=samples)
@@ -49,5 +49,9 @@ for rate in (2, 16):
             measure("packed", rate, cells, width)
 
 result = dict(commit=os.environ["GITHUB_SHA"], run=os.environ["GITHUB_RUN_ID"],
-              arch=os.uname().machine, results=groups)
+              arch=os.uname().machine, cpu=min(os.sched_getaffinity(0)),
+              model={item["field"].rstrip(":"): item["data"] for item in
+                     json.loads(subprocess.check_output(["lscpu", "--json"]))["lscpu"]
+                     if item["field"] in {"Model name:", "Vendor ID:", "CPU(s):", "Architecture:"}},
+              results=groups)
 Path("phase1.json").write_text(json.dumps(result, indent=2) + "\n")

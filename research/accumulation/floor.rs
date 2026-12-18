@@ -161,11 +161,23 @@ fn packed(w: &[u64], rate_den: usize, per_call: usize, width: usize, reps: usize
         ));
         let poseidon = ns(start);
         ensure!(prior.replace((b, h)).is_none_or(|old| old == (b, h)));
+        // WARP 10.4 step 3(f) commits to a single word of the same
+        // length as one column. Time only an ordinary scalar BLAKE3
+        // tree on that many symbols. No folding or merge is performed.
+        let column_root = if width == CALLS {
+            let column: Vec<_> = evals.iter().step_by(CALLS).copied().collect();
+            let start = Instant::now();
+            black_box(tree(&column, b3_leaf, b3_node));
+            Some(ns(start))
+        } else {
+            None
+        };
         println!(
             "{}",
             json!({
                 "kind":if width == CALLS { "stacked" } else { "adjacent" },
                 "width":width,"rate_den":rate_den,"trial":trial,"cells":cells,
+                "column_root_ns":column_root,
                 "symbols":evals.len(),"rs_ns":rs,"blake3_ns":b3,"poseidon2_ns":poseidon,
                 "rs_blake3_ns":rs+b3,"rs_poseidon2_ns":rs+poseidon,
                 "blake3":hex::encode(b),"poseidon2":h.map(|x|x.as_canonical_u64()),"hwm_kib":peak_kib()

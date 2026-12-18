@@ -294,7 +294,7 @@ impl Header {
         Ok(hash("Shera v4 block proposal", &[&self.id()?.0]))
     }
     pub fn vote_message(&self, round: u32, phase: Phase) -> Result<Id> {
-        Ok(hash(phase.domain(), &[&self.id()?.0, &round.to_le_bytes()]))
+        Ok(phase.message(self.id()?, round))
     }
     pub fn child_fee(&self) -> Result<u128> {
         let Amount(fee) = self.base_fee;
@@ -528,6 +528,9 @@ pub enum Phase {
     Precommit,
 }
 impl Phase {
+    pub(crate) fn message(self, digest: Id, round: u32) -> Id {
+        hash(self.domain(), &[&digest.0, &round.to_le_bytes()])
+    }
     fn domain(self) -> &'static str {
         match self {
             Self::Prevote => "Shera v4 prevote",

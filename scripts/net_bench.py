@@ -234,6 +234,8 @@ def bench(args):
     link = PROFILES[args.profile]
     count = args.validators
     env = {key: value for key, value in os.environ.items() if not key.startswith("SHERA_")}
+    if args.quorum_mode:
+        env.update(SHERA_QUORUM=args.quorum_mode, SHERA_QUORUM_STATS="1")
     state = Path(tempfile.mkdtemp(prefix="shera-net-"))
     net = state / "net"
     processes = []
@@ -464,7 +466,16 @@ def bench(args):
 
         def log_summary(index):
             lines = (state / f"validator-{index}.log").read_text(errors="replace").splitlines()
-            problems = [line for line in lines if "listening at" not in line and line.strip()]
+            traffic = {}
+            for line in lines:
+                if line.startswith("qc-stats "):
+                    _, kind, count, size, ok = line.split()
+                    row = traffic.setdefault(kind, {"attempts": 0, "body_bytes": 0, "successes": 0})
+                    row["attempts"] += int(count)
+                    row["body_bytes"] += int(size)
+                    row["successes"] += int(ok)
+            problems = [line for line in lines if "listening at" not in line
+                        and not line.startswith("qc-stats ") and line.strip()]
             recent = []
             for line in reversed(problems):
                 if line not in recent:
@@ -472,6 +483,7 @@ def bench(args):
                 if len(recent) == 5:
                     break
             return {
+                "quorum_traffic_since_start": traffic,
                 "log_lines": len(problems),
                 "gossip_errors": sum("gossip" in line for line in problems),
                 "timeouts": sum("timed out" in line or "timeout" in line.lower() for line in problems),
@@ -516,6 +528,7 @@ def bench(args):
             })
         result = {
             "profile": args.profile,
+            "quorum_mode": args.quorum_mode or "legacy",
             "link": link,
             "validators": count,
             "entry_validators": entry,
@@ -630,6 +643,8 @@ def main():
                         help="submit only to the first N validators (default: all)")
     parser.add_argument("--fanout", type=int,
                         help="validators each node relays a batch to (default: the node's)")
+    parser.add_argument("--quorum-mode", choices=("legacy", "packed", "repair"),
+                        help="instrument leader and side-vote deliveries")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--keep", action="store_true", help="keep the state directory")
     parser.add_argument("--summarize", type=Path, nargs="+", metavar="RESULT")

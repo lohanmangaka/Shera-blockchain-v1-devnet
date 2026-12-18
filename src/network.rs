@@ -16,6 +16,7 @@
 //! Requests for a committee member name it in a header, and the hub passes
 //! them through that poll. Consensus messages carry their own signatures,
 //! so a hub can delay them but cannot forge them.
+mod witness;
 pub use crate::light::LightClient;
 use crate::transport::{
     CANONICAL, MAX_HEADER_BYTES, MAX_ROUND_BYTES, fetch, json_limit, read_canonical, url,
@@ -145,8 +146,9 @@ impl Peer {
             request = request.header(VALIDATOR_HEADER, v.to_string());
         }
         let limit = match path {
-            "prevote" | "prevote-ids" | "prevote-fill" | "precommit" | "precommit-ref" => 8192,
-            "commit" | "commit-ref" => 128,
+            "prevote" | "prevote-ids" | "prevote-fill" | "precommit" | "precommit-ref"
+            | "precommit-q" => 8192,
+            "commit" | "commit-ref" | "commit-q" | "vote-share" => 128,
             _ => MAX_ROUND_BYTES,
         };
         read_canonical(request.send(data)?.into_body().into_reader(), limit)
@@ -771,9 +773,12 @@ fn gossip(ledger: Ledger, state: Arc<Gossip>, me: Option<Id>) {
 }
 /// Verified proposals are sent once. Later phases name the exact cached header and round.
 #[derive(Default)]
-struct ProposalCache(Mutex<Option<(ProposalRef, Arc<RoundProposal>)>>);
+struct ProposalCache(
+    Mutex<Option<(ProposalRef, Arc<RoundProposal>)>>,
+    witness::Relay,
+);
 impl ProposalCache {
-    fn remember(&self, proposal: RoundProposal) -> Result<()> {
+    fn remember(&self, proposal: RoundProposal) -> Result<ProposalRef> {
         let r = ProposalRef::new(&proposal)?;
         let mut cache = self
             .0
@@ -785,7 +790,7 @@ impl ProposalCache {
         {
             *cache = Some((r, Arc::new(proposal)));
         }
-        Ok(())
+        Ok(r)
     }
     fn find(&self, r: ProposalRef) -> Result<Arc<RoundProposal>> {
         let cache = self
@@ -839,7 +844,8 @@ fn body_limit(url: &str) -> usize {
         "prevote" | "prevote-ids" | "prevote-fill" | "precommit" | "commit" | "relay" => {
             MAX_ROUND_BYTES
         }
-        "precommit-ref" | "commit-ref" => MAX_CERT_BYTES,
+        "precommit-ref" | "commit-ref" | "precommit-q" | "commit-q" => MAX_CERT_BYTES,
+        "vote-share" => 1024,
         "receipts" => 40 * MAX_BLOCK_TXS,
         "nodes" => 40 * IMPORT_BATCH,
         _ => 0,
@@ -974,8 +980,43 @@ fn route(ledger: &mut Ledger, cx: &Serving<'_>, r: &Incoming) -> Result<Vec<u8>>
             let proposal: RoundProposal = r.parse()?;
             check_clock(ledger, &proposal)?;
             let vote = ledger.prevote(k, &proposal)?;
-            cx.cache.remember(proposal)?;
+            let reference = cx.cache.remember(proposal)?;
+            cx.cache.1.publish(ledger, reference, Phase::Prevote, &vote);
             out.body(vote)
+        }
+        (true, ["", "v1", "vote-share"]) => {
+            cx.key.context("node has no validator key")?;
+            cx.cache.1.receive(ledger, r.parse()?)?;
+            out.body(true)
+        }
+        (true, ["", "v1", route @ ("precommit-q" | "commit-q")]) => {
+            let m: witness::Packet = r.parse()?;
+            let reference = m.proposal;
+            let proposal = cx.cache.find(reference)?;
+            let set = ledger.committee()?;
+            ensure!(
+                set.id()? == proposal.block.header.validators,
+                "changed committee"
+            );
+            if *route == "precommit-q" {
+                let k = cx.key.context("node has no validator key")?;
+                check_clock(ledger, &proposal)?;
+                let prevotes = PrevoteCertificate {
+                    round: reference.round,
+                    votes: cx.cache.1.unpack(&set, m, Phase::Prevote)?,
+                };
+                let approval = ledger.precommit_proposal(k, &proposal, &prevotes)?;
+                cx.cache
+                    .1
+                    .publish(ledger, reference, Phase::Precommit, &approval);
+                out.body(approval)
+            } else {
+                let mut block = proposal.block.clone();
+                block.final_round = Some(reference.round);
+                block.certificate = cx.cache.1.unpack(&set, m, Phase::Precommit)?;
+                ledger.accept(&block)?;
+                out.body(block.header.id()?)
+            }
         }
         (true, ["", "v1", "precommit-ref"]) => {
             let k = cx.key.context("node has no validator key")?;
@@ -986,14 +1027,21 @@ fn route(ledger: &mut Ledger, cx: &Serving<'_>, r: &Incoming) -> Result<Vec<u8>>
                 round: m.proposal.round,
                 votes: m.votes,
             };
-            out.body(ledger.precommit_proposal(k, &proposal, &prevotes)?)
+            let approval = ledger.precommit_proposal(k, &proposal, &prevotes)?;
+            cx.cache
+                .1
+                .publish(ledger, m.proposal, Phase::Precommit, &approval);
+            out.body(approval)
         }
         (true, ["", "v1", "precommit"]) => {
             let k = cx.key.context("node has no validator key")?;
             let vote: PrecommitRequest = r.parse()?;
             check_clock(ledger, &vote.proposal)?;
             let approval = ledger.precommit(k, &vote)?;
-            cx.cache.remember(vote.proposal)?;
+            let reference = cx.cache.remember(vote.proposal)?;
+            cx.cache
+                .1
+                .publish(ledger, reference, Phase::Precommit, &approval);
             out.body(approval)
         }
         (true, ["", "v1", "commit-ref"]) => {
@@ -1038,7 +1086,8 @@ fn prevote_compact(
     };
     check_clock(ledger, &proposal)?;
     let vote = ledger.prevote(key, &proposal)?;
-    cx.cache.remember(proposal)?;
+    let reference = cx.cache.remember(proposal)?;
+    cx.cache.1.publish(ledger, reference, Phase::Prevote, &vote);
     out.body(CompactReply::Prevote(vote))
 }
 
@@ -1569,11 +1618,8 @@ fn tick(
             }
         }),
     )?;
-    let compact = CertificateMessage {
-        proposal: reference,
-        votes: prevotes.clone(),
-    };
-    let payload = encode(&compact)?;
+    let prevotes = witness::select(&current, reference, prevotes)?;
+    let delivery = witness::Delivery::new(&current, reference, &prevotes)?;
     let request = PrecommitRequest {
         proposal,
         prevotes: PrevoteCertificate {
@@ -1584,12 +1630,14 @@ fn tick(
     let mine = ledger.precommit(key, &request)?;
     let fallback = OnceLock::new();
     let votes = ask_peers(peers, |peer| {
-        match peer.send(client, "precommit-ref", &payload) {
+        match delivery.send(peer, client, Phase::Prevote) {
             Ok(vote) => Ok(vote),
             Err(_) => {
                 let bytes =
                     fallback.get_or_init(|| encode(&request).expect("encoding a bounded proposal"));
-                peer.send(client, "precommit", bytes)
+                let result = peer.send(client, "precommit", bytes);
+                witness::stats("full", 1, bytes.len(), usize::from(result.is_ok()));
+                result
             }
         }
     });
@@ -1602,26 +1650,25 @@ fn tick(
         mine,
         votes,
     )?;
+    block.certificate = witness::select(&current, reference, block.certificate)?;
     block.final_round = Some(round);
     ledger.accept(&block)?;
     let mut recipients = all_peers.into_iter().collect::<BTreeSet<_>>();
     if let Some(next) = &block.next_committee {
         recipients.extend(active_peers(&[], next, me));
     }
-    let seal = CertificateMessage {
-        proposal: reference,
-        votes: block.certificate.clone(),
-    };
-    let payload = encode(&seal)?;
+    let delivery = witness::Delivery::new(&current, reference, &block.certificate)?;
     let fallback = OnceLock::new();
     ask_peers(
         &recipients.into_iter().collect::<Vec<_>>(),
-        |peer| match peer.send::<Id>(client, "commit-ref", &payload) {
+        |peer| match delivery.send::<Id>(peer, client, Phase::Precommit) {
             Ok(id) => Ok(id),
             Err(_) => {
                 let bytes =
                     fallback.get_or_init(|| encode(&block).expect("encoding a bounded block"));
-                peer.send::<Id>(client, "commit", bytes)
+                let result = peer.send::<Id>(client, "commit", bytes);
+                witness::stats("full", 1, bytes.len(), usize::from(result.is_ok()));
+                result
             }
         },
     );

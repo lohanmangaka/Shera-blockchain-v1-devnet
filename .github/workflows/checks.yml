@@ -95,6 +95,49 @@ jobs:
           name: network-${{ matrix.run }}
           path: net-${{ matrix.run }}.json
           if-no-files-found: ignore
+  quorum-network:
+    needs: validate
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [wifi, 4g]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: shera-linux-arm64
+      - run: tar -xzf shera-linux-arm64.tar.gz
+      - name: Load the link emulator
+        run: |
+          sudo modprobe sch_netem || {
+            sudo apt-get update -q
+            sudo apt-get install -yq "linux-modules-extra-$(uname -r)"
+            sudo modprobe sch_netem
+          }
+      - name: Compare certificate transports on the same runner
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          tps=200
+          if [ "$PROFILE" = wifi ]; then tps=500; fi
+          for trial in 1 2; do
+            modes="legacy packed repair"
+            if [ "$trial" = 2 ]; then modes="repair packed legacy"; fi
+            for mode in $modes; do
+              file="qc-$PROFILE-$trial-$mode.json"
+              sudo python3 scripts/net_bench.py ./shera --validators 16 --profile "$PROFILE" \
+                --entry 1 --fanout 4 --tps "$tps" --seconds 15 --block-ms 500 \
+                --quorum-mode "$mode" --out "$file" > /dev/null
+              jq '{quorum_mode, finalized_tps, finalized, failed, dropped, unfinalized, finality_ms}' "$file"
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quorum-network-${{ matrix.profile }}
+          path: qc-*.json
+          if-no-files-found: error
   network-summary:
     needs: network
     if: always()

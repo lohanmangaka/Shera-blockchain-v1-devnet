@@ -29,6 +29,8 @@ jobs:
             quorum.jsonl
           if-no-files-found: error
       - run: cargo test --release --locked
+      - name: Measure private template proofs
+        run: cargo run --release --locked --example template_bench | tee -a "$GITHUB_STEP_SUMMARY"
       - run: cargo build --release --locked
       - run: cargo build --release --locked --no-default-features --features light --bin shera-light
       - name: Profile ARM64 node and light client

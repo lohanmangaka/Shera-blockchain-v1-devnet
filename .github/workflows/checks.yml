@@ -52,7 +52,7 @@ jobs:
         # transaction to one validator, once relayed to all others directly
         # (fan-out 15) and once through relay trees (fan-out 4).
         run: [lan-500, lan-1000, lan-2000, wifi-250, wifi-500, wifi-1000, 4g-100, 4g-250, 4g-500,
-              wifi-500-16-1-15, wifi-500-16-1-4, 4g-200-16-1-15, 4g-200-16-1-4]
+              wifi-500-16-1-15, wifi-500-16-1-4, 4g-200-16-1-15, 4g-200-16-1-4, wifi-300-32-1-4]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -142,4 +142,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --release --locked --features recursion --test recursion
+      - run: cargo test --release --locked --features recursion --test recursion -- --nocapture

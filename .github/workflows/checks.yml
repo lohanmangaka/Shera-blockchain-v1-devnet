@@ -142,4 +142,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --release --locked --features recursion --test recursion
+      - run: cargo test --release --locked --features recursion --test recursion -- --nocapture

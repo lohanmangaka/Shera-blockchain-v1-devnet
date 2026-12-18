@@ -133,6 +133,26 @@ The same run proved the private range-and-add template in 531 ms and verified it
 
 Build `d1a7685` moves the program out of the proof into verifier-built periodic columns and leaves all-zero columns out. On the same phone, `shera bench` proved the same template in 202 ms and verified it in 6.1 ms. Its proof was 85,479 bytes, 59 percent smaller than before. The template never hashes or multiplies, so its constraints dropped to degree 4. Templates that use Poseidon2 keep degree 9 and save less.
 
+### A leaner private template trace
+
+Codex found the template trace to be the main cost of proving on an edge device. Branch `lean-trace` changes three things:
+- A range check takes eight bits per row as four two-bit limbs, instead of one bit per row.
+- The trace has a column only for each register, private input and helper the template uses.
+- Templates that multiply or jump commit their operand values, which keeps every constraint at degree four or less. Poseidon2 rounds are now degree eight instead of nine.
+
+Fewer quotient chunks shrink every proof. [`examples/template_bench.rs`](examples/template_bench.rs) proved each template five times on CI's ARM64 runner, before (run [50378807942](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/actions/runs/50378807942), `44ecef3`) and after (run [50386276490](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/actions/runs/50386276490), `2768fa6`):
+
+| Template | Steps | Columns | Proof bytes | Prove ms (median) | Verify ms (median) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `field_add` | 4 → 4 | 26 → 4 | 84,359 → 73,399 | 21.1 → 12.5 | 0.85 → 0.58 |
+| `private_range` | 20 → 4 | 26 → 9 | 84,967 → 77,663 | 18.8 → 13.1 | 0.86 → 0.59 |
+| `identity_age` | 91 → 49 | 26 → 19 | 164,479 → 108,087 | 51.3 → 22.9 | 1.75 → 0.96 |
+| `swap_quote` | 85 → 25 | 26 → 17 | 111,567 → 80,415 | 31.0 → 16.6 | 1.13 → 0.63 |
+| `eight_ranges` | 274 → 34 | 26 → 9 | 102,369 → 78,175 | 75.0 → 14.8 | 1.08 → 0.59 |
+| `branch` | 15 → 6 | 26 → 16 | 112,367 → 82,423 | 30.2 → 14.6 | 1.10 → 0.60 |
+
+`eight_ranges` fell from 512 rows to 128, the minimum that zero knowledge needs at 39 queries. `swap_quote` is Codex's sizing fixture for a swap's arithmetic: it is now 25 steps over 17 columns, 425 cells against the 512-cell target in `RESEARCH.md`. The fixture leaves out the hashing, storage access and comparisons a real swap needs. The x86 runner showed the same proof sizes and proved about twice as fast. Keys change with the circuit, so the branch needs a new genesis.
+
 ## December 13, 2026 · compact storage and execution
 
 The ARM64 phone finalized **25,000 individually signed token swaps per run** in 62.39 seconds and 81.80 seconds using build [`1aa3473`](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/actions/runs/49114616612). The wallet, benchmark harness and one fixed validator shared the device. Four traders used a single pool. The script checked every fill, the closing reserves, all five wallets including the provider and both token supplies. Each 500-swap batch filled 30 million gas. The minimum slot was 250 ms. Both builds enforced the same gas cap and signature and proof rules.

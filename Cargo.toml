@@ -28,6 +28,10 @@ required-features = ["recursion"]
 name = "finality_bench"
 required-features = ["node"]
 
+[[example]]
+name = "template_bench"
+required-features = ["node"]
+
 [features]
 default = ["node"]
 light = ["dep:clap", "dep:tempfile", "dep:ureq"]

@@ -75,6 +75,21 @@ With four validators a node sends each batch to all three others, so relay trees
 
 Relay trees cut the busiest validator's upload by about three times and raised throughput 2.6 times on Wi-Fi and 1.6 times on 4G. Every transfer finalized in all four runs, and peak validator memory stayed under 63 MiB. On 4G the next limit is consensus. With 16 validators a block took a median 1.5 seconds, against about 0.6 seconds with four, because the leader sends every validator the proposal and two certificates of more than ten signatures each. Validators sending their votes to each other directly, instead of through the leader, would spread that load. The result files are in [`benchmarks/network/7-relay-trees`](benchmarks/network/7-relay-trees).
 
+### Votes sent directly between validators
+
+Commit `8630f13` replaced the leader's certificates with votes that each validator sends straight to every other one. A validator precommits once it holds prevotes from more than two thirds of voting power and finalizes once it holds precommits from more than two thirds. Each vote is about 800 bytes and its signature is checked on arrival. Commit `5f097a2` let one thread at a time act on held votes, after every validator in the first run logged a harmless race between two workers finalizing the same block. The 16-validator runs repeated on that commit:
+
+| Link | Fan-out | Finalized TPS | Median / p95 finality | Median time between blocks | CPU per validator |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Wi-Fi, 500 offered | 4 | 441 → 399 | 2.03 / 3.80 → 1.56 / 3.40 s | 0.75 → 0.68 s | 1.85 → 2.70 s |
+| Wi-Fi, 500 offered | 15 | 168 → 167 | 2.38 / 3.93 → 3.11 / 4.25 s | 1.18 → 1.30 s | 1.67 → 3.65 s |
+| 4G, 200 offered | 4 | 85 → 90 | 3.30 / 4.58 → 2.16 / 3.17 s | 1.48 → 0.88 s | 1.54 → 2.59 s |
+| 4G, 200 offered | 15 | 52 → 52 | 4.17 / 9.62 → 4.14 / 8.26 s | 1.74 → 1.52 s | 1.92 → 3.13 s |
+
+On 4G with relay trees a block now takes a median 0.88 seconds against 1.48 seconds, and the first run on `8630f13` measured 0.94 seconds. Throughput did not change, because the validator every client uses is limited by uploading their transactions, not by voting. The Wi-Fi run with fan-out 15 was slower in both runs on the new code. Each validator now receives about 60 votes per block instead of three requests from the leader and checks every signature, so CPU per validator roughly doubled, and sixteen validators share the runner's four cores. A phone validator would spend about 17 ms per block on these checks with 32 validators. With four validators finality changed little.
+
+A new run puts 32 validators on simulated Wi-Fi with every client on the first. It finalized all 6,000 transfers at 167 of 300 offered TPS, with median and p95 finality of 3.84 and 7.09 seconds and 1.5 seconds between blocks. Five of its 15 blocks needed a later round. Thirty-two validators used about 4 CPU seconds each on four cores, so the runner itself limits this run. The first attempt failed before any transfer: the harness gave up after five seconds while the first validator admitted the funding batch, and the repeat passed. The result files are in [`benchmarks/network/8-direct-votes`](benchmarks/network/8-direct-votes).
+
 ### The same phone after these changes
 
 The Kirin 710 phone from the earlier sections ran `shera bench --samples 3 --batch-size 500` from build `1fad6e4` at the lowest priority, once per scheme. The benchmark process saw three of its eight cores. Each figure is the median of three 500-transfer blocks:

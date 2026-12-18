@@ -1,0 +1,383 @@
+{
+  "profile": "lan",
+  "link": null,
+  "validators": 4,
+  "entry_validators": 4,
+  "relay_fanout": null,
+  "block_ms": 500,
+  "offered_tps": 1000,
+  "seconds": 20.0,
+  "senders": 32,
+  "transfer_bytes": 827.8,
+  "signing_seconds": 2.1,
+  "signed": 20000,
+  "accepted": 20000,
+  "dropped": 0,
+  "finalized": 20000,
+  "unfinalized": 0,
+  "failed": 0,
+  "submission_seconds": 19.9,
+  "window_seconds": 20.7,
+  "accepted_tps": 1004.8,
+  "finalized_tps": 966.0,
+  "finality_ms": {
+    "p50": 378,
+    "p95": 678,
+    "max": 1273
+  },
+  "blocks": 38,
+  "blocks_with_transactions": 37,
+  "late_round_blocks": 0,
+  "mean_transactions_per_busy_block": 540.5,
+  "final_height": 40,
+  "block_log": [
+    [
+      3,
+      0.351,
+      100,
+      0,
+      2
+    ],
+    [
+      4,
+      0.902,
+      600,
+      0,
+      3
+    ],
+    [
+      5,
+      1.523,
+      0,
+      0,
+      0
+    ],
+    [
+      6,
+      1.973,
+      1200,
+      0,
+      1
+    ],
+    [
+      7,
+      2.424,
+      500,
+      0,
+      2
+    ],
+    [
+      8,
+      3.076,
+      600,
+      0,
+      3
+    ],
+    [
+      9,
+      3.577,
+      600,
+      0,
+      0
+    ],
+    [
+      10,
+      4.078,
+      500,
+      0,
+      1
+    ],
+    [
+      11,
+      4.629,
+      500,
+      0,
+      2
+    ],
+    [
+      12,
+      5.229,
+      600,
+      0,
+      3
+    ],
+    [
+      13,
+      5.78,
+      500,
+      0,
+      0
+    ],
+    [
+      14,
+      6.281,
+      600,
+      0,
+      1
+    ],
+    [
+      15,
+      6.882,
+      600,
+      0,
+      2
+    ],
+    [
+      16,
+      7.383,
+      500,
+      0,
+      3
+    ],
+    [
+      17,
+      8.034,
+      600,
+      0,
+      0
+    ],
+    [
+      18,
+      8.534,
+      500,
+      0,
+      1
+    ],
+    [
+      19,
+      8.985,
+      500,
+      0,
+      2
+    ],
+    [
+      20,
+      9.486,
+      500,
+      0,
+      3
+    ],
+    [
+      21,
+      10.087,
+      600,
+      0,
+      0
+    ],
+    [
+      22,
+      10.688,
+      600,
+      0,
+      1
+    ],
+    [
+      23,
+      11.288,
+      500,
+      0,
+      2
+    ],
+    [
+      24,
+      11.839,
+      600,
+      0,
+      3
+    ],
+    [
+      25,
+      12.34,
+      500,
+      0,
+      0
+    ],
+    [
+      26,
+      12.891,
+      600,
+      0,
+      1
+    ],
+    [
+      27,
+      13.491,
+      500,
+      0,
+      2
+    ],
+    [
+      28,
+      13.942,
+      500,
+      0,
+      3
+    ],
+    [
+      29,
+      14.593,
+      600,
+      0,
+      0
+    ],
+    [
+      30,
+      15.144,
+      600,
+      0,
+      1
+    ],
+    [
+      31,
+      15.747,
+      600,
+      0,
+      2
+    ],
+    [
+      32,
+      16.197,
+      500,
+      0,
+      3
+    ],
+    [
+      33,
+      16.748,
+      500,
+      0,
+      0
+    ],
+    [
+      34,
+      17.349,
+      600,
+      0,
+      1
+    ],
+    [
+      35,
+      17.8,
+      500,
+      0,
+      2
+    ],
+    [
+      36,
+      18.377,
+      500,
+      0,
+      3
+    ],
+    [
+      37,
+      18.978,
+      600,
+      0,
+      0
+    ],
+    [
+      38,
+      19.479,
+      500,
+      0,
+      1
+    ],
+    [
+      39,
+      19.979,
+      500,
+      0,
+      2
+    ],
+    [
+      40,
+      20.58,
+      100,
+      0,
+      3
+    ]
+  ],
+  "validator_stats": [
+    {
+      "index": 0,
+      "sent_mb": 16.056,
+      "received_mb": 19.92,
+      "submissions_mb": 4.139,
+      "sent_bytes_per_tx": 803,
+      "received_bytes_per_tx": 789,
+      "mean_upload_mbit": 6.2,
+      "peak_upload_mbit": 11.22,
+      "cpu_seconds": 2.01,
+      "peak_rss_mib": 44.6,
+      "blocks_led": 9,
+      "rejected_submissions": 0,
+      "dropped_transactions": 0,
+      "last_rejection": null,
+      "log_lines": 0,
+      "gossip_errors": 0,
+      "timeouts": 0,
+      "recent_log": []
+    },
+    {
+      "index": 1,
+      "sent_mb": 15.636,
+      "received_mb": 18.01,
+      "submissions_mb": 4.139,
+      "sent_bytes_per_tx": 782,
+      "received_bytes_per_tx": 694,
+      "mean_upload_mbit": 6.04,
+      "peak_upload_mbit": 11.48,
+      "cpu_seconds": 1.95,
+      "peak_rss_mib": 43.7,
+      "blocks_led": 9,
+      "rejected_submissions": 0,
+      "dropped_transactions": 0,
+      "last_rejection": null,
+      "log_lines": 0,
+      "gossip_errors": 0,
+      "timeouts": 0,
+      "recent_log": []
+    },
+    {
+      "index": 2,
+      "sent_mb": 14.632,
+      "received_mb": 18.54,
+      "submissions_mb": 4.139,
+      "sent_bytes_per_tx": 732,
+      "received_bytes_per_tx": 720,
+      "mean_upload_mbit": 5.65,
+      "peak_upload_mbit": 10.32,
+      "cpu_seconds": 1.95,
+      "peak_rss_mib": 42.9,
+      "blocks_led": 10,
+      "rejected_submissions": 0,
+      "dropped_transactions": 0,
+      "last_rejection": null,
+      "log_lines": 0,
+      "gossip_errors": 0,
+      "timeouts": 0,
+      "recent_log": []
+    },
+    {
+      "index": 3,
+      "sent_mb": 14.228,
+      "received_mb": 18.954,
+      "submissions_mb": 4.139,
+      "sent_bytes_per_tx": 711,
+      "received_bytes_per_tx": 741,
+      "mean_upload_mbit": 5.5,
+      "peak_upload_mbit": 8.55,
+      "cpu_seconds": 1.95,
+      "peak_rss_mib": 43.9,
+      "blocks_led": 10,
+      "rejected_submissions": 0,
+      "dropped_transactions": 0,
+      "last_rejection": null,
+      "log_lines": 0,
+      "gossip_errors": 0,
+      "timeouts": 0,
+      "recent_log": []
+    }
+  ]
+}

@@ -148,7 +148,7 @@ fn main() -> Result<()> {
             if n == 0 {
                 for tx in &b.transactions {
                     wallets.entry(tx.intent.sender).or_insert_with(|| {
-                        SigningKey::from_seed_with(&tx.intent.sender.0, Scheme::FnDsa512)
+                        SigningKey::generate_with(Scheme::FnDsa512).expect("research key")
                     });
                 }
                 ensure!(wallets.len() == 4);

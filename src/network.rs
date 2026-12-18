@@ -41,8 +41,8 @@ use crate::{
     auth::{PublicKey, Signature, SigningKey},
     chain::{
         Approval, Block, CertifiedHeader, Genesis, Header, LockedBlock, MAX_BLOCK_BYTES,
-        MAX_BLOCK_TXS, MAX_CERT_BYTES, MAX_TX_BYTES, MAX_VALIDATORS, Phase, PrecommitRequest,
-        PrevoteCertificate, RoundProposal, SignedTx, Template, Token, ValidatorSet, encoded_len,
+        MAX_BLOCK_TXS, MAX_CERT_BYTES, MAX_TX_BYTES, Phase, PrecommitRequest, PrevoteCertificate,
+        RoundProposal, SignedTx, Template, Token, ValidatorSet, encoded_len, vote_message,
     },
     ledger::Ledger,
     merkle::{IMPORT_BATCH, NodeRecord},
@@ -67,8 +67,8 @@ const GOSSIP_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_RELAY_FANOUT: usize = 4;
 /// Relayed batches waiting to be passed on before the oldest is dropped.
 const MAX_RELAY_QUEUE: usize = 256;
-/// Proposals whose votes a node holds at once, so junk cannot fill memory.
-const MAX_VOTE_PROPOSALS: usize = 64;
+/// Votes held here from one validator. An honest validator casts two a round.
+const MAX_KEY_VOTES: usize = 8;
 /// A validator sends its open votes again this often until their height is
 /// final, so a lost vote is replaced.
 const VOTE_RESEND: Duration = Duration::from_millis(1500);
@@ -816,16 +816,119 @@ struct VoteMessage {
     precommit: bool,
     vote: Approval,
 }
+impl VoteMessage {
+    fn phase(&self) -> Phase {
+        if self.precommit {
+            Phase::Precommit
+        } else {
+            Phase::Prevote
+        }
+    }
+}
+/// Delivery of this node's votes to one other validator.
+#[derive(Default)]
+struct Outbox {
+    /// When each own vote was last sent there, by sequence number.
+    sent: BTreeMap<u64, Instant>,
+    /// A send is in flight, so a slow validator holds up only its own votes.
+    busy: bool,
+    /// After a failed send, when to try again and the current delay.
+    retry: Option<(Instant, Duration)>,
+}
+/// Own votes for one validator, with their sequence numbers.
+struct VoteJob {
+    key: Id,
+    sequences: Vec<u64>,
+    votes: Vec<VoteMessage>,
+}
 #[derive(Default)]
 struct VoteState {
-    /// Votes by proposal and phase, one per validator key.
+    /// Votes by proposal and phase, one per validator key, sorted by key as
+    /// certificates require.
     votes: BTreeMap<(ProposalRef, bool), BTreeMap<Id, Approval>>,
-    /// This node's own votes and when each was last sent.
-    own: Vec<(VoteMessage, Option<Instant>)>,
+    /// This node's latest votes, oldest first, by sequence number.
+    own: VecDeque<(u64, VoteMessage)>,
+    sequence: u64,
     /// Heights at or below this are final here.
     final_height: u64,
-    /// When to try a validator again after a failed send, and the current delay.
-    retry: BTreeMap<Id, (Instant, Duration)>,
+    peers: BTreeMap<Id, Outbox>,
+    last_error: Option<String>,
+}
+impl VoteState {
+    /// Keep a vote. Each validator has at most MAX_KEY_VOTES held, and its
+    /// votes from the latest rounds win, so a validator that floods votes
+    /// crowds out only its own.
+    fn insert(&mut self, m: VoteMessage) -> bool {
+        if m.proposal.height <= self.final_height {
+            return false;
+        }
+        let key = m.vote.key;
+        let slot = (m.proposal, m.precommit);
+        if self.votes.get(&slot).is_some_and(|v| v.contains_key(&key)) {
+            return false;
+        }
+        let held: Vec<(ProposalRef, bool)> = self
+            .votes
+            .iter()
+            .filter(|(_, v)| v.contains_key(&key))
+            .map(|(s, _)| *s)
+            .collect();
+        if held.len() >= MAX_KEY_VOTES {
+            let Some(oldest) = held.into_iter().min_by_key(|(p, _)| (p.height, p.round)) else {
+                return false;
+            };
+            if (m.proposal.height, m.proposal.round) <= (oldest.0.height, oldest.0.round) {
+                return false;
+            }
+            let emptied = self.votes.get_mut(&oldest).is_some_and(|v| {
+                v.remove(&key);
+                v.is_empty()
+            });
+            if emptied {
+                self.votes.remove(&oldest);
+            }
+        }
+        self.votes.entry(slot).or_default().insert(key, m.vote);
+        true
+    }
+    /// Own votes each validator has not received within VOTE_RESEND. A
+    /// validator with a send in flight, or one in its retry delay, waits.
+    fn jobs(&mut self, targets: &[Id], now: Instant) -> Vec<VoteJob> {
+        let live: BTreeSet<u64> = self.own.iter().map(|(s, _)| *s).collect();
+        self.peers.retain(|key, _| targets.contains(key));
+        let mut jobs = Vec::new();
+        for key in targets {
+            let outbox = self.peers.entry(*key).or_default();
+            outbox.sent.retain(|s, _| live.contains(s));
+            if outbox.busy || outbox.retry.is_some_and(|(at, _)| now < at) {
+                continue;
+            }
+            let mut job = VoteJob {
+                key: *key,
+                sequences: Vec::new(),
+                votes: Vec::new(),
+            };
+            for (sequence, m) in &self.own {
+                if outbox
+                    .sent
+                    .get(sequence)
+                    .is_none_or(|t| now.duration_since(*t) >= VOTE_RESEND)
+                {
+                    job.sequences.push(*sequence);
+                    job.votes.push(m.clone());
+                }
+            }
+            if job.votes.is_empty() {
+                continue;
+            }
+            for sequence in &job.sequences {
+                outbox.sent.insert(*sequence, now);
+            }
+            outbox.busy = true;
+            jobs.push(job);
+        }
+        jobs
+    }
 }
 /// Votes that validators send each other directly. Every validator builds
 /// the certificates itself, so no leader uploads them to the whole committee.
@@ -840,41 +943,6 @@ impl VoteBook {
             .lock()
             .map_err(|_| anyhow!("vote state poisoned"))
     }
-    /// Keep a vote. Votes for final heights are dropped, and the votes of
-    /// the oldest proposal make room when too many proposals are open.
-    fn add(&self, m: VoteMessage) -> Result<()> {
-        let mut state = self.lock()?;
-        if m.proposal.height <= state.final_height {
-            return Ok(());
-        }
-        let slot = (m.proposal, m.precommit);
-        if !state.votes.contains_key(&slot)
-            && state.votes.len() >= MAX_VOTE_PROPOSALS
-            && let Some(oldest) = state.votes.keys().next().copied()
-        {
-            state.votes.remove(&oldest);
-        }
-        let votes = state.votes.entry(slot).or_default();
-        if votes.len() < 2 * MAX_VALIDATORS {
-            votes.entry(m.vote.key).or_insert(m.vote);
-        }
-        Ok(())
-    }
-    /// Keep this node's own vote and send it to every other validator.
-    fn own(&self, m: VoteMessage) -> Result<()> {
-        self.add(m.clone())?;
-        let mut state = self.lock()?;
-        if !state
-            .own
-            .iter()
-            .any(|(o, _)| o.proposal == m.proposal && o.precommit == m.precommit)
-        {
-            state.own.push((m, None));
-        }
-        drop(state);
-        self.wake.notify_one();
-        Ok(())
-    }
     fn has(&self, proposal: ProposalRef, precommit: bool, key: Id) -> Result<bool> {
         Ok(self
             .lock()?
@@ -882,113 +950,115 @@ impl VoteBook {
             .get(&(proposal, precommit))
             .is_some_and(|votes| votes.contains_key(&key)))
     }
-    /// The votes of more than two thirds of the committee for this phase,
-    /// once they are held and their signatures check. A vote that fails its
-    /// own check is dropped.
+    /// Keep a committee member's vote once its signature checks. Votes for
+    /// the next height count, and those for the one after wait, since the
+    /// sender may have finalized a block a moment before this node.
+    fn add(&self, current: &ValidatorSet, next: u64, m: VoteMessage) -> Result<bool> {
+        if !(next..=next.saturating_add(1)).contains(&m.proposal.height)
+            || self.has(m.proposal, m.precommit, m.vote.key)?
+        {
+            return Ok(false);
+        }
+        let message = vote_message(m.proposal.digest, m.proposal.round, m.phase());
+        if current.verify_validator(&m.vote, message).is_err() {
+            return Ok(false);
+        }
+        Ok(self.lock()?.insert(m))
+    }
+    /// Keep this node's own vote and send it to every other validator.
+    fn own(&self, m: VoteMessage) -> Result<()> {
+        let mut state = self.lock()?;
+        if !state.insert(m.clone()) {
+            return Ok(());
+        }
+        state.sequence += 1;
+        let sequence = state.sequence;
+        state.own.push_back((sequence, m));
+        while state.own.len() > MAX_KEY_VOTES {
+            state.own.pop_front();
+        }
+        drop(state);
+        self.wake.notify_all();
+        Ok(())
+    }
+    /// The votes of more than two thirds of the committee's power for this
+    /// phase, once held. The ledger checks the certificate again.
     fn certificate(
         &self,
         current: &ValidatorSet,
-        header: &Header,
         proposal: ProposalRef,
         precommit: bool,
     ) -> Result<Option<Vec<Approval>>> {
-        let mut state = self.lock()?;
-        let Some(stored) = state.votes.get_mut(&(proposal, precommit)) else {
+        let state = self.lock()?;
+        let Some(stored) = state.votes.get(&(proposal, precommit)) else {
             return Ok(None);
         };
         let total: u128 = current.members.iter().map(|v| u128::from(v.power)).sum();
-        let signed: u128 = stored
-            .keys()
-            .filter_map(|key| current.validator(*key).ok())
-            .map(|v| u128::from(v.power))
-            .sum();
-        if signed * 3 <= total * 2 {
-            return Ok(None);
+        let mut signed = 0u128;
+        let mut votes = Vec::new();
+        for (key, vote) in stored {
+            if let Some(member) = current.members.iter().find(|v| v.key == *key) {
+                signed += u128::from(member.power);
+                votes.push(vote.clone());
+            }
         }
-        let phase = if precommit {
-            Phase::Precommit
-        } else {
-            Phase::Prevote
-        };
-        let members: Vec<Approval> = stored
-            .values()
-            .filter(|v| current.validator(v.key).is_ok())
-            .cloned()
-            .collect();
-        if current
-            .verify_votes(header, proposal.round, phase, &members)
-            .is_ok()
-        {
-            return Ok(Some(members));
-        }
-        let message = header.vote_message(proposal.round, phase)?;
-        stored.retain(|_, v| current.verify_validator(v, message).is_ok());
-        let checked: Vec<Approval> = stored.values().cloned().collect();
-        Ok(current
-            .verify_votes(header, proposal.round, phase, &checked)
-            .is_ok()
-            .then_some(checked))
+        Ok((signed * 3 > total * 2).then_some(votes))
     }
     /// Forget votes for heights that are final.
     fn prune(&self, height: u64) -> Result<()> {
         let mut state = self.lock()?;
-        state.final_height = state.final_height.max(height);
-        state.votes.retain(|(p, _), _| p.height > height);
-        state.own.retain(|(m, _)| m.proposal.height > height);
+        if height > state.final_height {
+            state.final_height = height;
+            state.votes.retain(|(p, _), _| p.height > height);
+            state.own.retain(|(_, m)| m.proposal.height > height);
+        }
         Ok(())
     }
-    /// Own votes that are new or were last sent at least VOTE_RESEND ago,
-    /// waiting up to `wait` for one, and the validators to skip for now.
-    fn due(&self, wait: Duration) -> Result<(Vec<VoteMessage>, BTreeSet<Id>)> {
-        let ready = |state: &VoteState, now: Instant| {
-            state
-                .own
-                .iter()
-                .any(|(_, sent)| sent.is_none_or(|t| now.duration_since(t) >= VOTE_RESEND))
-        };
+    /// Own votes due to each target, waiting up to `wait` for any.
+    fn jobs(&self, targets: &[Id], wait: Duration) -> Result<Vec<VoteJob>> {
         let mut state = self.lock()?;
-        if !ready(&state, Instant::now()) {
-            state = self
-                .wake
-                .wait_timeout(state, wait)
-                .map_err(|_| anyhow!("vote state poisoned"))?
-                .0;
+        let jobs = state.jobs(targets, Instant::now());
+        if !jobs.is_empty() {
+            return Ok(jobs);
         }
-        let now = Instant::now();
-        let mut due = Vec::new();
-        for (m, sent) in &mut state.own {
-            if sent.is_none_or(|t| now.duration_since(t) >= VOTE_RESEND) {
-                *sent = Some(now);
-                due.push(m.clone());
-            }
-        }
-        due.truncate(MAX_VOTE_BATCH);
-        let blocked = state
-            .retry
-            .iter()
-            .filter(|(_, (at, _))| now < *at)
-            .map(|(key, _)| *key)
-            .collect();
-        Ok((due, blocked))
+        state = self
+            .wake
+            .wait_timeout(state, wait)
+            .map_err(|_| anyhow!("vote state poisoned"))?
+            .0;
+        Ok(state.jobs(targets, Instant::now()))
     }
-    /// Back off from validators a send missed, doubling the delay to 30 seconds.
-    fn record(&self, targets: &[Id], reached: &BTreeSet<Id>) -> Result<()> {
-        let now = Instant::now();
+    /// Record a send. Votes a validator missed go again after a delay that
+    /// doubles up to 30 seconds.
+    fn finish(&self, job: &VoteJob, delivered: bool) -> Result<()> {
         let mut state = self.lock()?;
-        for key in targets {
-            if reached.contains(key) {
-                state.retry.remove(key);
-                continue;
-            }
-            let delay = state
-                .retry
-                .get(key)
-                .map_or(Duration::from_secs(1), |(_, d)| {
-                    (*d * 2).min(GOSSIP_BACKOFF)
+        if let Some(outbox) = state.peers.get_mut(&job.key) {
+            outbox.busy = false;
+            if delivered {
+                outbox.retry = None;
+            } else {
+                for sequence in &job.sequences {
+                    outbox.sent.remove(sequence);
+                }
+                let delay = outbox.retry.map_or(Duration::from_millis(250), |(_, d)| {
+                    (d * 2).min(GOSSIP_BACKOFF)
                 });
-            state.retry.insert(*key, (now + delay, delay));
+                outbox.retry = Some((Instant::now() + delay, delay));
+            }
         }
+        drop(state);
+        self.wake.notify_all();
         Ok(())
+    }
+    /// Log an error once, so a repeated failure does not flood the log.
+    fn note(&self, e: &anyhow::Error) {
+        let text = format!("votes: {e:#}");
+        if let Ok(mut state) = self.lock()
+            && state.last_error.as_ref() != Some(&text)
+        {
+            eprintln!("{text}");
+            state.last_error = Some(text);
+        }
     }
 }
 /// What workers, the relay client and the main loop share.
@@ -1012,31 +1082,18 @@ fn advance(
     if proposal.height <= head.height {
         return votes.prune(head.height);
     }
-    let Ok(cached) = cache.find(proposal) else {
-        return Ok(());
-    };
     if proposal.height != head.next_height()? {
         return Ok(());
     }
+    let Ok(cached) = cache.find(proposal) else {
+        return Ok(());
+    };
     let current = ledger.committee()?;
-    let header = &cached.block.header;
-    for _ in 0..2 {
-        if let Some(certificate) = votes.certificate(&current, header, proposal, true)? {
-            let mut block = cached.block.clone();
-            block.final_round = Some(proposal.round);
-            block.certificate = certificate;
-            ledger.accept(&block)?;
-            return votes.prune(proposal.height);
-        }
-        let Some(key) = key else {
-            return Ok(());
-        };
-        if votes.has(proposal, true, public(key))? || check_clock(ledger, &cached).is_err() {
-            return Ok(());
-        }
-        let Some(prevotes) = votes.certificate(&current, header, proposal, false)? else {
-            return Ok(());
-        };
+    if let Some(key) = key
+        && !votes.has(proposal, true, public(key))?
+        && check_clock(ledger, &cached).is_ok()
+        && let Some(prevotes) = votes.certificate(&current, proposal, false)?
+    {
         let certificate = PrevoteCertificate {
             round: proposal.round,
             votes: prevotes,
@@ -1048,48 +1105,54 @@ fn advance(
             vote,
         })?;
     }
+    if let Some(certificate) = votes.certificate(&current, proposal, true)? {
+        let mut block = cached.block.clone();
+        block.final_round = Some(proposal.round);
+        block.certificate = certificate;
+        ledger.accept(&block)?;
+        votes.prune(proposal.height)?;
+    }
     Ok(())
 }
 /// Send this node's votes to every other validator, and again every
-/// VOTE_RESEND until their height is final.
+/// VOTE_RESEND until their height is final. Each validator gets its own
+/// short-lived sender, so an unreachable one delays nobody else's votes.
 fn broadcast_votes(ledger: Ledger, shared: Arc<Shared>, me: Id) {
     let client = agent();
     loop {
-        if let Ok(head) = ledger.head() {
-            let _ = shared.votes.prune(head.height);
+        if let Ok(head) = ledger.head()
+            && let Err(e) = shared.votes.prune(head.height)
+        {
+            shared.votes.note(&e);
         }
-        let (due, blocked) = match shared.votes.due(Duration::from_millis(500)) {
-            Ok(work) => work,
+        let Ok(set) = ledger.committee() else {
+            thread::sleep(Duration::from_millis(250));
+            continue;
+        };
+        let targets = Routes::new(&set, Some(me)).peers;
+        let keys: Vec<Id> = targets.keys().copied().collect();
+        let jobs = match shared.votes.jobs(&keys, Duration::from_millis(250)) {
+            Ok(jobs) => jobs,
             Err(e) => {
-                eprintln!("votes: {e:#}");
-                thread::sleep(Duration::from_millis(500));
+                shared.votes.note(&e);
+                thread::sleep(Duration::from_millis(250));
                 continue;
             }
         };
-        if due.is_empty() {
-            continue;
+        for job in jobs {
+            let peer = targets.get(&job.key).cloned();
+            let (client, shared) = (client.clone(), shared.clone());
+            thread::spawn(move || {
+                let delivered = peer.is_some_and(|peer| {
+                    encode(&job.votes)
+                        .and_then(|body| peer.send::<u64>(&client, "vote", &body))
+                        .is_ok()
+                });
+                if let Err(e) = shared.votes.finish(&job, delivered) {
+                    shared.votes.note(&e);
+                }
+            });
         }
-        let Ok(set) = ledger.committee() else {
-            continue;
-        };
-        let routes = Routes::new(&set, Some(me));
-        let targets: Vec<(Id, Peer)> = routes
-            .peers
-            .into_iter()
-            .filter(|(key, _)| !blocked.contains(key))
-            .collect();
-        let Ok(body) = encode(&due) else {
-            continue;
-        };
-        let peers: Vec<Peer> = targets.iter().map(|(_, peer)| peer.clone()).collect();
-        let reached: BTreeSet<Id> = ask_peers(&peers, |peer| {
-            peer.send::<u64>(&client, "vote", &body)?;
-            peer.validator.context("vote target without a key")
-        })
-        .into_iter()
-        .collect();
-        let keys: Vec<Id> = targets.iter().map(|(key, _)| *key).collect();
-        let _ = shared.votes.record(&keys, &reached);
     }
 }
 
@@ -1280,13 +1343,18 @@ fn route(ledger: &mut Ledger, cx: &Serving<'_>, r: &Incoming) -> Result<Vec<u8>>
                 batch.len() <= MAX_VOTE_BATCH,
                 "too many votes in one message"
             );
-            let proposals: BTreeSet<ProposalRef> = batch.iter().map(|m| m.proposal).collect();
+            let next = ledger.head()?.next_height()?;
+            let current = ledger.committee()?;
+            let mut fresh = BTreeSet::new();
             for m in batch {
-                cx.votes.add(m)?;
+                let proposal = m.proposal;
+                if cx.votes.add(&current, next, m)? {
+                    fresh.insert(proposal);
+                }
             }
-            for proposal in proposals {
+            for proposal in fresh {
                 if let Err(e) = advance(ledger, cx.key, cx.cache, cx.votes, proposal) {
-                    eprintln!("votes: {e:#}");
+                    cx.votes.note(&e);
                 }
             }
             out.body(1u64)
@@ -1372,7 +1440,7 @@ fn share_prevote(
         vote: vote.clone(),
     })?;
     if let Err(e) = advance(ledger, Some(key), cx.cache, cx.votes, reference) {
-        eprintln!("votes: {e:#}");
+        cx.votes.note(&e);
     }
     Ok(())
 }
@@ -1906,32 +1974,41 @@ fn tick(
         }
     });
     for vote in replies {
-        shared.votes.add(VoteMessage {
+        let m = VoteMessage {
             proposal: reference,
             precommit: false,
             vote,
-        })?;
+        };
+        shared.votes.add(&current, reference.height, m)?;
     }
     advance(ledger, Some(key), &shared.cache, &shared.votes, reference)?;
     // Precommits reach the workers, which finalize the block. Wait for that
-    // within the round, so the next tick does not send the proposal again.
+    // within the round, so the next tick does not propose again.
     while ledger.head()?.height < reference.height
         && active_round(&head, ledger.genesis(), now()?) == Some(round)
     {
         thread::sleep(Duration::from_millis(20));
     }
-    // A block that hands the committee over goes to incoming members at once.
-    if let Some(next) = &proposal.block.next_committee
+    // Nodes that receive no votes get the block: configured peers outside
+    // the committee, and members joining at a handover.
+    let mut outside: BTreeSet<Peer> = peers
+        .iter()
+        .filter(|peer| peer.validator.is_none())
+        .cloned()
+        .collect();
+    if let Some(next) = &proposal.block.next_committee {
+        outside.extend(
+            active_peers(&[], next, me)
+                .into_iter()
+                .filter(|peer| !peers.contains(peer)),
+        );
+    }
+    if !outside.is_empty()
         && let Some(block) = ledger.block(reference.height)?
     {
-        let incoming: Vec<Peer> = active_peers(&[], next, me)
-            .into_iter()
-            .filter(|peer| !peers.contains(peer))
-            .collect();
-        if !incoming.is_empty() {
-            let bytes = encode(&block)?;
-            ask_peers(&incoming, |peer| peer.send::<Id>(client, "commit", &bytes));
-        }
+        let bytes = encode(&block)?;
+        let outside: Vec<Peer> = outside.into_iter().collect();
+        ask_peers(&outside, |peer| peer.send::<Id>(client, "commit", &bytes));
     }
     Ok(())
 }
@@ -1999,6 +2076,88 @@ mod tests {
         assert_eq!(active_round(&parent, &g, start + 62_000 + 32_000), Some(6));
         g.block_millis = 2_000;
         assert_eq!(round_base(&g), 12_000);
+    }
+
+    #[test]
+    fn votes_need_their_signature_and_each_validator_holds_a_few() {
+        use crate::{auth::Scheme, chain::Validator};
+        let keys: Vec<SigningKey> = (1..=4u8)
+            .map(|n| SigningKey::from_seed_with(Scheme::FnDsa512, &[n; 32]))
+            .collect();
+        let set = ValidatorSet {
+            members: keys
+                .iter()
+                .map(|k| Validator::new(k.verifying_key().clone(), 1))
+                .collect(),
+        };
+        let at = |round: u32, digest: u8| ProposalRef {
+            height: 5,
+            round,
+            digest: Id([digest; 32]),
+        };
+        let vote = |key: &SigningKey, proposal: ProposalRef, precommit: bool| {
+            let phase = if precommit {
+                Phase::Precommit
+            } else {
+                Phase::Prevote
+            };
+            let message = vote_message(proposal.digest, proposal.round, phase);
+            VoteMessage {
+                proposal,
+                precommit,
+                vote: Approval::new(key, message),
+            }
+        };
+        let book = VoteBook::default();
+        let proposal = at(0, 7);
+        // A vote signed for another block cannot take its signer's place.
+        let mut forged = vote(&keys[0], at(0, 8), false);
+        forged.proposal = proposal;
+        assert!(!book.add(&set, 5, forged).unwrap());
+        assert!(book.add(&set, 5, vote(&keys[0], proposal, false)).unwrap());
+        assert!(!book.add(&set, 5, vote(&keys[0], proposal, false)).unwrap());
+        // Outsiders and heights that are final or too far ahead are ignored.
+        let outsider = SigningKey::from_seed_with(Scheme::FnDsa512, &[9; 32]);
+        assert!(!book.add(&set, 5, vote(&outsider, proposal, false)).unwrap());
+        assert!(!book.add(&set, 3, vote(&keys[1], proposal, false)).unwrap());
+        assert!(!book.add(&set, 6, vote(&keys[1], proposal, false)).unwrap());
+        // A vote one height ahead waits for this node to catch up.
+        assert!(book.add(&set, 4, vote(&keys[1], proposal, false)).unwrap());
+        assert!(book.certificate(&set, proposal, false).unwrap().is_none());
+        assert!(book.add(&set, 5, vote(&keys[2], proposal, false)).unwrap());
+        let certificate = book.certificate(&set, proposal, false).unwrap().unwrap();
+        assert_eq!(certificate.len(), 3);
+        let sorted = certificate.windows(2).all(|w| w[0].key < w[1].key);
+        assert!(sorted, "certificates list votes by key");
+        assert!(book.certificate(&set, proposal, true).unwrap().is_none());
+        // One validator's later rounds push out its own oldest votes only.
+        let flooder = &keys[3];
+        for round in 1..=MAX_KEY_VOTES as u32 {
+            assert!(
+                book.add(&set, 5, vote(flooder, at(round, 1), false))
+                    .unwrap()
+            );
+        }
+        assert!(!book.add(&set, 5, vote(flooder, proposal, false)).unwrap());
+        let late = at(MAX_KEY_VOTES as u32 + 1, 1);
+        assert!(book.add(&set, 5, vote(flooder, late, false)).unwrap());
+        assert!(
+            !book
+                .has(at(1, 1), false, flooder.verifying_key().id())
+                .unwrap()
+        );
+        assert!(book.has(late, false, flooder.verifying_key().id()).unwrap());
+        assert_eq!(
+            book.certificate(&set, proposal, false)
+                .unwrap()
+                .unwrap()
+                .len(),
+            3
+        );
+        // Finalizing the height forgets its votes and refuses new ones.
+        book.prune(5).unwrap();
+        assert!(book.certificate(&set, proposal, false).unwrap().is_none());
+        assert!(!book.add(&set, 5, vote(&keys[3], proposal, false)).unwrap());
     }
 
     #[test]

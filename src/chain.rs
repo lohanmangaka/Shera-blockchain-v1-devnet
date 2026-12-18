@@ -294,7 +294,7 @@ impl Header {
         Ok(hash("Shera v4 block proposal", &[&self.id()?.0]))
     }
     pub fn vote_message(&self, round: u32, phase: Phase) -> Result<Id> {
-        Ok(hash(phase.domain(), &[&self.id()?.0, &round.to_le_bytes()]))
+        Ok(vote_message(self.id()?, round, phase))
     }
     pub fn child_fee(&self) -> Result<u128> {
         let Amount(fee) = self.base_fee;
@@ -521,6 +521,11 @@ impl CertifiedHeader {
     }
 }
 
+/// What a validator signs to vote in a phase and round for the block whose
+/// header has this identifier.
+pub fn vote_message(block: Id, round: u32, phase: Phase) -> Id {
+    hash(phase.domain(), &[&block.0, &round.to_le_bytes()])
+}
 /// Prevotes identify the block a quorum considers valid. Only precommits finalize it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {

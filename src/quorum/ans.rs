@@ -69,14 +69,13 @@ impl<'a> Decoder<'a> {
     pub fn new(bytes: &'a [u8]) -> Result<Self> {
         let (stack, state) = bytes
             .split_last_chunk::<4>()
-            .map(|(s, b)| (b, s))
             .context("missing rANS state")?;
         let state = u32::from_le_bytes(*state);
         ensure!((LOWER..LOWER * 256).contains(&state), "invalid rANS state");
         Ok(Self { state, stack })
     }
     pub fn pop(&mut self) -> Result<Signature> {
-        let (prefix, rest) = self
+        let (rest, prefix) = self
             .stack
             .split_last_chunk::<PREFIX>()
             .context("short FN-DSA header")?;

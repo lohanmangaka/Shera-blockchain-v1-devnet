@@ -61,9 +61,27 @@ Polkadot's ELVES protocol ([ePrint 2024/961](https://eprint.iacr.org/2024/961)),
 
 This uses known techniques, not new mathematics. It is the edge-only way to stop every phone from re-running everything.
 
+### 5. Would a leaner or provable VM pass phase one?
+
+Codex ran phase one of the accumulation bet on branch [`research/accumulation`](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/tree/research/accumulation). Phase one asks what it costs just to commit to one validator's share of a block, 58 of 936 swaps, before any proving or merging. On two ARM64 runners, uninstrumented replay of the whole block took E = 33.3 and 55.6 ms, so the early-stop limits E/20 were 1.67 and 2.78 ms. Codex's stacked Reed–Solomon and BLAKE3 commitment measured:
+
+| Values per call, padded | Commitment for 58 calls (runs 50367477220 and 50368095039) | Passes E/20? |
+| --- | ---: | --- |
+| 512 | 1.03 and 1.38 ms | Yes |
+| 1,024 | 2.14 and 2.90 ms | No |
+| 4,096 (the old template trace) | 9.53 and 12.66 ms | No |
+
+So a call must fit in about 512 committed values. The [lean template trace](EDGE_RESULTS.md#a-leaner-private-template-trace) brings Codex's swap fixture to 425 (25 steps × 17 columns). But that fixture only checks a swap's quote arithmetic in the template VM. Real swaps run in the u128 contract VM, which has no proof circuit.
+
+**A general provable contract VM cannot reach 512.** The swap path of [`examples/amm.shera`](examples/amm.shera) runs 33 to 36 instructions. They read about 41 register values and write about 21. In a provable VM every one of those values is committed, and a 128-bit value needs at least 16 range-checked byte limbs. That alone is roughly 1,000 values per swap. Comparisons, lookup or range check helpers, proven storage reads and writes, MULDIV's 256-bit intermediate and three storage-key hashes come on top. Realistic designs would commit 2,000 to 4,000 values, four to eight times over the limit. Moving several calls into one trace, dropping zero knowledge for public execution, and sharing one circuit across contracts change padding and layout, not the values each call must commit. This is a sizing argument from measured limits, not a built circuit.
+
+**Only per-contract circuits could fit.** A field-native circuit written for one contract, registered under limited permissions, could plausibly stay under 512. Codex's scenario puts a ten-times-smaller circuit at 1.75 ms for commitment and merge roots together. Signatures would still block an end-to-end win. They are about 38 percent of replay, and no circuit shrinks them unless signature checking is also shared or aggregated.
+
 ### Decision
 
 Shera does not build block proofs while merging needs a powerful machine. Direct vote broadcast comes next, because consensus messages limit 16 validators on 4G today. The accumulation prototype is a research track with a stop rule. Random audits follow once slashing exists.
+
+December 18, 2026: Shera does not build a provable contract VM, for the reasons in section 5. The lean template trace stays, because it makes private proofs two to five times faster to produce on its own. Codex's open-ended search for cheaper edge checking continues on [`research/edge-proof-paths`](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/tree/research/edge-proof-paths).
 
 ### Sources
 

@@ -12,8 +12,13 @@ type E = CubicTrinomialExtensionField<F>;
 const P: u64 = 0xffff_ffff_0000_0001;
 const DEPTH: usize = 24;
 const DOMAIN: &str = "Shera unreviewed public layer cost v1: Goldilocks X^3-X-1, BLAKE3 XOF, x*x+x, 17 lanes, zero pad, low bit first, 3 coefficients";
-fn statement(input: &[F], output: &[F]) -> blake3::Hasher {
+fn statement(input: &[F], output: &[F], cross: bool) -> blake3::Hasher {
     let mut tr = blake3::Hasher::new_derive_key(DOMAIN);
+    tr.update(if cross {
+        b"coupled: x[i]^2+x[i xor 2^(layer mod log2(width))]"
+    } else {
+        b"independent"
+    });
     for n in [
         DEPTH,
         input.len(),
@@ -96,41 +101,59 @@ fn suffixes(r: &[E]) -> Vec<Vec<E>> {
     all.reverse();
     all
 }
-fn evaluate(input: &[F]) -> Vec<Vec<F>> {
+fn evaluate(input: &[F], cross: bool) -> Vec<Vec<F>> {
     let mut v = input.to_vec();
     v.resize(input.len().next_power_of_two(), F::ZERO);
     let mut trace = vec![v];
     for i in 0..DEPTH {
-        let next = trace[i].iter().map(|&x| x * x + x).collect();
+        let offset = if cross {
+            1 << (i % trace[0].len().ilog2() as usize)
+        } else {
+            0
+        };
+        let next = trace[i]
+            .iter()
+            .enumerate()
+            .map(|(j, &x)| x * x + trace[i][j ^ offset])
+            .collect();
         trace.push(next);
     }
     trace
 }
-fn prove(trace: &[Vec<F>], n: usize) -> Vec<u8> {
+fn prove(trace: &[Vec<F>], n: usize, cross: bool) -> Vec<u8> {
     let m = trace[0].len().ilog2() as usize;
-    let mut tr = statement(&trace[0][..n], &trace[DEPTH][..n]);
+    let mut tr = statement(&trace[0][..n], &trace[DEPTH][..n], cross);
     let mut r = challenges(&mut tr, m);
-    let mut proof = Vec::with_capacity(DEPTH * (3 * m + 1) * 24);
-    for row in trace[..DEPTH].iter().rev() {
-        let mut v = Vec::with_capacity(row.len() / 2);
+    let mut proof = Vec::with_capacity(DEPTH * (3 * m + 1 + usize::from(cross)) * 24);
+    for (layer, row) in trace[..DEPTH].iter().enumerate().rev() {
+        let offset = if cross { 1 << (layer % m) } else { 0 };
+        let mut u: Vec<E> = Vec::with_capacity(if cross { row.len() / 2 } else { 0 });
+        let mut v: Vec<E> = Vec::with_capacity(row.len() / 2);
         let weights = suffixes(&r);
         for j in 0..m {
             let mut p = [E::ZERO; 3];
-            // Coefficients of f(a+t*d), f(x)=x*x+x. Round zero still has base inputs.
+            // Coefficients of a(t)^2 + b(t). Round zero still has base inputs.
             macro_rules! add {
-                ($w:expr,$a:expr,$b:expr) => {
+                ($w:expr,$a:expr,$b:expr,$c:expr,$e:expr) => {
                     let a = $a;
                     let d = $b - a;
-                    p[0] += $w * (a * a + a);
-                    p[1] += $w * ((a + a) * d + d);
+                    p[0] += $w * (a * a + $c);
+                    p[1] += $w * ((a + a) * d + ($e - $c));
                     p[2] += $w * (d * d);
                 };
             }
             for (i, &w) in weights[j].iter().enumerate() {
                 if j == 0 {
-                    add!(w, row[2 * i], row[2 * i + 1]);
+                    add!(
+                        w,
+                        row[2 * i],
+                        row[2 * i + 1],
+                        row[(2 * i) ^ offset],
+                        row[(2 * i + 1) ^ offset]
+                    );
                 } else {
-                    add!(w, v[2 * i], v[2 * i + 1]);
+                    let other = if cross { &u } else { &v };
+                    add!(w, v[2 * i], v[2 * i + 1], other[2 * i], other[2 * i + 1]);
                 }
             }
             for c in p {
@@ -141,29 +164,49 @@ fn prove(trace: &[Vec<F>], n: usize) -> Vec<u8> {
             let t = challenges(&mut tr, 1)[0];
             r[j] = t;
             if j == 0 {
+                if cross {
+                    for i in (0..row.len()).step_by(2) {
+                        let a = row[i ^ offset];
+                        u.push(E::from(a) + t * (row[(i + 1) ^ offset] - a));
+                    }
+                }
                 v.extend(
                     row.chunks_exact(2)
                         .map(|x| E::from(x[0]) + t * (x[1] - x[0])),
                 );
             } else {
                 fold(&mut v, t);
+                if cross {
+                    fold(&mut u, t);
+                }
             }
         }
         let bytes = pack(v[0]);
         tr.update(&bytes);
         proof.extend(bytes);
+        if cross {
+            let bytes = pack(u[0]);
+            tr.update(&bytes);
+            proof.extend(bytes);
+            // The two child points differ in one coordinate, so interpolation
+            // along the line is affine and the two values determine it.
+            let gamma = challenges(&mut tr, 1)[0];
+            let bit = &mut r[layer % m];
+            *bit += gamma * (E::ONE - *bit - *bit);
+        }
     }
     proof
 }
-fn verify(input: &[F], output: &[F], proof: &[u8]) -> Result<()> {
+fn verify(input: &[F], output: &[F], proof: &[u8], cross: bool) -> Result<()> {
     ensure!((2..=16384).contains(&input.len()) && output.len() == input.len());
+    ensure!(!cross || input.len().is_power_of_two());
     let m = input.len().next_power_of_two().ilog2() as usize;
-    ensure!(proof.len() == DEPTH * (3 * m + 1) * 24);
+    ensure!(proof.len() == DEPTH * (3 * m + 1 + usize::from(cross)) * 24);
     let mut chunks = proof.chunks_exact(24);
-    let mut tr = statement(input, output);
+    let mut tr = statement(input, output, cross);
     let mut r = challenges(&mut tr, m);
     let mut claim = mle(output, &r);
-    for _ in 0..DEPTH {
+    for layer in (0..DEPTH).rev() {
         for coord in &mut r {
             let mut p = [E::ZERO; 3];
             for dst in &mut p {
@@ -180,8 +223,19 @@ fn verify(input: &[F], output: &[F], proof: &[u8]) -> Result<()> {
         let bytes = chunks.next().unwrap();
         tr.update(bytes);
         let x = unpack(bytes)?;
-        ensure!(claim == x * x + x);
-        claim = x;
+        if cross {
+            let bytes = chunks.next().unwrap();
+            tr.update(bytes);
+            let y = unpack(bytes)?;
+            ensure!(claim == x * x + y);
+            let gamma = challenges(&mut tr, 1)[0];
+            let bit = &mut r[layer % m];
+            *bit += gamma * (E::ONE - *bit - *bit);
+            claim = x + gamma * (y - x);
+        } else {
+            ensure!(claim == x * x + x);
+            claim = x;
+        }
     }
     ensure!(claim == mle(input, &r));
     Ok(())
@@ -195,12 +249,12 @@ fn main() -> Result<()> {
             let n = 17 * calls;
             let inputs: Vec<_> = (0..n).map(|j| F::from_usize(2 + j + trial * n)).collect();
             let start = Instant::now();
-            let trace = black_box(evaluate(&inputs));
+            let trace = black_box(evaluate(&inputs, false));
             let trace_ns = elapsed(start);
-            let proof = black_box(prove(&trace, n));
+            let proof = black_box(prove(&trace, n, false));
             let total = elapsed(start);
             let start = Instant::now();
-            verify(&inputs, &trace[DEPTH][..n], &proof)?;
+            verify(&inputs, &trace[DEPTH][..n], &proof, false)?;
             let verify_ns = elapsed(start);
             println!(
                 "{}",
@@ -209,32 +263,96 @@ fn main() -> Result<()> {
             );
         }
     }
+    for cross in [false, true] {
+        for k in [8usize, 16, 32, 64] {
+            for trial in 0..9 {
+                let mut work = vec![];
+                let mut largest = 0;
+                let mut bytes = 0;
+                let mut io = 0;
+                let mut direct = 0;
+                for i in 0..k {
+                    let lo = i * 936 / k;
+                    let active = ((i + 1) * 936 / k - lo) * 17;
+                    let mut inputs: Vec<_> = (0..active)
+                        .map(|j| F::from_usize(2 + j + 17 * (lo + 936 * trial)))
+                        .collect();
+                    if cross {
+                        inputs.resize(active.next_power_of_two(), F::ZERO);
+                    }
+                    let n = inputs.len();
+                    let start = Instant::now();
+                    let trace = black_box(evaluate(&inputs, cross));
+                    direct += elapsed(start);
+                    let proof = black_box(prove(&trace, n, cross));
+                    largest = largest.max(elapsed(start));
+                    bytes += proof.len();
+                    io += n * 16;
+                    work.push((inputs, trace[DEPTH][..n].to_vec(), proof));
+                }
+                let start = Instant::now();
+                for (a, b, p) in &work {
+                    verify(a, b, p, cross)?;
+                }
+                let verify_ns = elapsed(start);
+                println!(
+                    "{}",
+                    serde_json::json!({"kind":format!("bundle-{cross}-{k}"),
+                    "trial":trial,"direct_ns":direct,"slowest_ns":largest,"verify_ns":verify_ns,
+                    "total_ns":largest+verify_ns,"bytes":bytes,"io_bytes":io})
+                );
+            }
+        }
+    }
     Ok(())
 }
 #[test]
 fn compare_to_direct_and_reject_changes() {
     for n in [2, 3, 4, 13, 17, 64, 255, 1003] {
         let mut inputs: Vec<_> = (0..n).map(|j| F::from_usize(7 + j)).collect();
-        let mut trace = evaluate(&inputs);
+        let mut trace = evaluate(&inputs, false);
         let mut outputs: Vec<_> = inputs
             .iter()
             .map(|&x| (0..DEPTH).fold(x, |y, _| y * (y + F::ONE)))
             .collect();
-        let proof = prove(&trace, n);
-        assert!(verify(&inputs, &outputs, &proof).is_ok());
+        let proof = prove(&trace, n, false);
+        assert!(verify(&inputs, &outputs, &proof, false).is_ok());
         trace[9][0] += F::ONE;
-        assert!(verify(&inputs, &outputs, &prove(&trace, n)).is_err());
+        assert!(verify(&inputs, &outputs, &prove(&trace, n, false), false).is_err());
         for idx in [0, 24, proof.len() / 2, proof.len() - 1] {
             let mut bad = proof.clone();
             bad[idx] ^= 1;
-            assert!(verify(&inputs, &outputs, &bad).is_err());
+            assert!(verify(&inputs, &outputs, &bad, false).is_err());
         }
-        assert!(verify(&inputs, &outputs, &proof[1..]).is_err());
-        assert!(verify(&inputs, &outputs, &vec![255; proof.len()]).is_err());
+        assert!(verify(&inputs, &outputs, &proof[1..], false).is_err());
+        assert!(verify(&inputs, &outputs, &vec![255; proof.len()], false).is_err());
         inputs[0] += F::ONE;
-        assert!(verify(&inputs, &outputs, &proof).is_err());
+        assert!(verify(&inputs, &outputs, &proof, false).is_err());
         inputs[0] -= F::ONE;
         outputs[0] += F::ONE;
-        assert!(verify(&inputs, &outputs, &proof).is_err());
+        assert!(verify(&inputs, &outputs, &proof, false).is_err());
+    }
+}
+
+#[test]
+fn coupled_matches_pair_updates() {
+    for m in 1..=10 {
+        let inputs: Vec<_> = (0..1 << m).map(|i| F::from_usize(3 + i)).collect();
+        let trace = evaluate(&inputs, true);
+        let p = prove(&trace, inputs.len(), true);
+        let mut v = inputs.clone();
+        for layer in 0..DEPTH {
+            let stride = 1 << (layer % m);
+            for chunk in v.chunks_exact_mut(2 * stride) {
+                let (a, b) = chunk.split_at_mut(stride);
+                for (x, y) in a.iter_mut().zip(b) {
+                    (*x, *y) = (*x * *x + *y, *y * *y + *x);
+                }
+            }
+        }
+        assert!(verify(&inputs, &v, &p, true).is_ok());
+        assert!(verify(&inputs, &v, &p, false).is_err());
+        v[1] += F::ONE;
+        assert!(verify(&inputs, &v, &p, true).is_err());
     }
 }

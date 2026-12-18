@@ -193,6 +193,8 @@ shera light balance --peer 127.0.0.1:30304 --checkpoint light.json "$alice"
 
 The observer verifies full blocks, including STARKs. The light client trusts its local genesis and verifies quorum certificates and Merkle paths from peers. It applies each committee handoff and then the latest header, so a sync reads a few certificates per epoch. The checkpoint file records its latest verified header. The separate `shera-light` executable accepts the same checkpoint and verifies the same signatures and paths with no ledger database or prover.
 
+The optional [compact sync](COMPACT_CERTIFICATES.md) flag requests the head and its quorum certificate together. Within an epoch this can complete in one request. The verifier uses the regular handoff procedure across epoch boundaries and can sync with older peers.
+
 ### Snapshot sync
 
 A new node can start at a peer's latest certified state instead of replaying every block:
@@ -212,7 +214,7 @@ For a staked chain older than its withdrawal delay, export a recent checkpoint f
 
 ```bash
 cargo build --release --locked --no-default-features --features light --bin shera-light
-target/release/shera-light --checkpoint light.json sync --peer 127.0.0.1:30304
+target/release/shera-light --checkpoint light.json sync --peer 127.0.0.1:30304 --compact
 target/release/shera-light --checkpoint light.json balance "$alice" --peer 127.0.0.1:30304
 ```
 

@@ -41,6 +41,9 @@ enum Command {
         peer: String,
         #[arg(long, default_value_t = 4096, alias = "max-headers")]
         max_handoffs: u64,
+        /// Request the head and a compressed certificate together within an epoch.
+        #[arg(long)]
+        compact: bool,
     },
     Balance {
         address: Id,
@@ -112,8 +115,16 @@ fn main() -> Result<()> {
     }
     match cli.command {
         Command::Status => println!("{}", serde_json::to_string_pretty(&light.header)?),
-        Command::Sync { peer, max_handoffs } => {
-            light.update_bounded(&agent(), &peer, max_handoffs)?;
+        Command::Sync {
+            peer,
+            max_handoffs,
+            compact,
+        } => {
+            if compact {
+                light.update_compact(&agent(), &peer, max_handoffs)?;
+            } else {
+                light.update_bounded(&agent(), &peer, max_handoffs)?;
+            }
             replace_checkpoint(&cli.checkpoint, &light)?;
             println!("{}", serde_json::to_string_pretty(&light.header)?);
         }

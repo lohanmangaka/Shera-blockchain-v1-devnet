@@ -2,12 +2,70 @@
 //! client applies every committee handoff in order and then the latest
 //! header, so it reads a few certificates per epoch instead of every header.
 use crate::{
-    chain::{CertifiedHeader, Genesis, Header, ValidatorSet},
+    chain::{Approval, CertifiedHeader, Genesis, Header, ValidatorSet},
     transport::{HANDOFFS_PER_PAGE, MAX_HEADER_BYTES, fetch},
     types::Id,
 };
 use anyhow::{Result, ensure};
 use ureq::Agent;
+/// A normal head plus an optional compact certificate. No committee can
+/// change strictly between two heights in the same epoch, nor at its start
+/// after the checkpoint at that boundary has already been verified.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CompactTip {
+    header: Header,
+    seal: Option<Seal>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Seal {
+    proposal: Approval,
+    final_round: u32,
+    votes: Vec<u8>,
+}
+
+fn same_epoch(genesis: &Genesis, from: u64, to: u64) -> bool {
+    genesis
+        .staking
+        .as_ref()
+        .is_none_or(|r| from / r.epoch_blocks == to / r.epoch_blocks)
+}
+
+#[cfg(feature = "node")]
+impl CompactTip {
+    pub(crate) fn read(ledger: &crate::ledger::Ledger, from: u64) -> Result<Self> {
+        let header = ledger.head()?;
+        let mut tip = Self { header, seal: None };
+        let height = tip.header.height;
+        if height <= from
+            || !same_epoch(ledger.genesis(), from, height)
+            || tip.header.validators != tip.header.next_validators
+        {
+            return Ok(tip);
+        }
+        let current = ledger.committee()?;
+        // Independent reads can race pruning or a committee change. Send
+        // just the head in that case and let the ordinary sync path run.
+        if tip.header.validators == current.id()?
+            && let Some(c) = ledger.certified_headers(height, 1)?.pop()
+            && c.header == tip.header
+            && c.next_committee.is_none()
+        {
+            // The ledger only stores finalized certificates. The recipient
+            // still verifies every retained signature with verify_skip.
+            let chosen = crate::quorum::select(&current, &c.certificate)?;
+            tip.seal = Some(Seal {
+                proposal: c.proposal,
+                final_round: c.final_round,
+                votes: crate::quorum::encode_votes(&current, &chosen)?,
+            });
+        }
+        Ok(tip)
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LightClient {
@@ -27,6 +85,14 @@ impl LightClient {
     }
     /// Advance to the peer's head, applying at most `max_handoffs` committee changes.
     pub fn update_bounded(&mut self, client: &Agent, peer: &str, max_handoffs: u64) -> Result<()> {
+        self.sync(client, peer, max_handoffs, false)
+    }
+    /// Try one bounded request within an epoch. Older peers and epoch
+    /// crossings use the standard committee handoff path.
+    pub fn update_compact(&mut self, client: &Agent, peer: &str, max_handoffs: u64) -> Result<()> {
+        self.sync(client, peer, max_handoffs, true)
+    }
+    fn sync(&mut self, client: &Agent, peer: &str, max_handoffs: u64, compact: bool) -> Result<()> {
         self.check_checkpoint()?;
         if let Some(rules) = &self.genesis.staking {
             let now = std::time::SystemTime::now()
@@ -42,7 +108,32 @@ impl LightClient {
             (1..=65_536).contains(&max_handoffs),
             "handoff limit outside 1..=65536"
         );
-        let remote: Header = fetch(client, peer, "head", 4096)?;
+        let remote: Header = if compact
+            && let Ok(tip) = fetch::<CompactTip>(
+                client,
+                peer,
+                &format!("compact-tip/{}", self.header.height),
+                MAX_HEADER_BYTES,
+            ) {
+            if let Some(seal) = tip.seal {
+                ensure!(
+                    tip.header.height > self.header.height
+                        && same_epoch(&self.genesis, self.header.height, tip.header.height),
+                    "compact certificate crosses a possible handoff"
+                );
+                let certificate = crate::quorum::decode_votes(&self.committee, &seal.votes)?;
+                return self.apply(CertifiedHeader {
+                    header: tip.header,
+                    proposal: seal.proposal,
+                    final_round: seal.final_round,
+                    certificate,
+                    next_committee: None,
+                });
+            }
+            tip.header
+        } else {
+            fetch(client, peer, "head", 4096)?
+        };
         ensure!(
             remote.genesis == self.genesis.id()?,
             "peer has a different genesis"

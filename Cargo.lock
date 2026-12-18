@@ -303,6 +303,7 @@ dependencies = [
  "chrono",
  "clap",
  "fn-dsa",
+ "fn-dsa-comm",
  "hex",
  "ml-dsa",
  "num-bigint",

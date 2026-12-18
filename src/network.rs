@@ -1271,6 +1271,9 @@ fn route(ledger: &mut Ledger, cx: &Serving<'_>, r: &Incoming) -> Result<Vec<u8>>
     match (r.post, path.as_slice()) {
         (false, ["", "v1", "head"]) => out.body(ledger.head()?),
         (false, ["", "v1", "genesis"]) => out.body(ledger.genesis()),
+        (false, ["", "v1", "compact-tip", from]) => {
+            out.body(crate::light::CompactTip::read(ledger, from.parse()?)?)
+        }
         (false, ["", "v1", "block", h]) => {
             out.body(ledger.block(h.parse()?)?.context("unknown block")?)
         }

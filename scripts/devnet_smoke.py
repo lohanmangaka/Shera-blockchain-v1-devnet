@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise four independent validator databases, proposer failover and light sync."""
+import http.server
 import json
+import threading
 import os
 from pathlib import Path
 import socket
@@ -46,6 +48,66 @@ def wait_for(action, timeout=45):
             pass
         time.sleep(0.3)
     raise RuntimeError("network check timed out")
+
+
+def compact_smoke(peer, light_binary, checkpoint, env, expected):
+    """Replay the exact responses and count requests from the real client."""
+    def body(path):
+        req = urllib.request.Request(f"http://{peer}/v1/{path}", headers={"accept": "application/x-shera"})
+        with urllib.request.urlopen(req, timeout=3) as response:
+            return response.read()
+
+    legacy = ["head", "handoffs/0/16", "header/1"]
+    compact = "compact-tip/0"
+    replies = {path: body(path) for path in [*legacy, compact]}
+    before = checkpoint.read_bytes()
+    paths = []
+
+    class Replay(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            path = self.path.removeprefix("/v1/")
+            paths.append(path)
+            if path not in replies:
+                self.send_error(404)
+                return
+            data = replies[path]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-shera")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    with http.server.HTTPServer(("127.0.0.1", 0), Replay) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            command = [light_binary, "--checkpoint", checkpoint, "sync",
+                       "--peer", f"127.0.0.1:{server.server_port}"]
+            for args, requests in [([], legacy), (["--compact"], [compact])]:
+                paths.clear()
+                checkpoint.write_bytes(before)
+                result = subprocess.check_output(command + args, env=env, timeout=15)
+                assert json.loads(result) == expected and paths == requests, paths
+            legacy_size = sum(len(replies[k]) for k in legacy)
+            packed = replies[compact]
+            assert len(packed) < legacy_size
+            print(f"Light sync response bodies from {legacy_size} bytes in 3 requests to {len(packed)} in 1.")
+            checkpoint.write_bytes(before)
+            replies[compact] = packed[:-1] + bytes([packed[-1] ^ 128])
+            paths.clear()
+            rejected = subprocess.run(command + ["--compact"], env=env, capture_output=True, timeout=15)
+            assert rejected.returncode != 0 and checkpoint.read_bytes() == before and paths == [compact]
+            del replies[compact]
+            paths.clear()
+            result = subprocess.check_output(command + ["--compact"], env=env, timeout=15)
+            assert json.loads(result) == expected and paths == [compact, *legacy], paths
+        finally:
+            server.shutdown()
+            worker.join()
+            checkpoint.write_bytes(before)
 
 
 def smoke(binary, directory, light_binary=None):
@@ -100,6 +162,8 @@ def smoke(binary, directory, light_binary=None):
                 [light_binary, "--checkpoint", checkpoint, *args], cwd=directory, env=env, text=True, timeout=45,
             ).strip()
 
+        if light_binary is not None:
+            compact_smoke(peer, light_binary, checkpoint, env, expected)
         light("sync", "--peer", peer)
         alice_balance = json.loads(light("balance", "--peer", peer, alice))
         bob_balance = json.loads(light("balance", "--peer", peer, bob))
@@ -191,7 +255,7 @@ def stake_smoke(binary, directory, light_binary=None, validators=4):
             head = json.loads(cli("light", "sync", "--peer", newcomer, "--checkpoint", checkpoint))
         else:
             head = json.loads(subprocess.check_output(
-                [light_binary, "--checkpoint", checkpoint, "sync", "--peer", newcomer],
+                [light_binary, "--checkpoint", checkpoint, "sync", "--peer", newcomer, "--compact"],
                 cwd=directory, env=env, text=True, timeout=45,
             ))
         assert head["height"] >= 3

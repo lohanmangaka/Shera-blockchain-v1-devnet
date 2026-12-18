@@ -49,11 +49,19 @@ for rep in range(3):
                                                       finish_ns=finish, total_ns=total))
             samples[name].append(row)
 
+# Separate producers and verifiers so wallet cache entries cannot cross over.
+for count in (16, 32):
+    for _ in range(3):
+        for op in ("build", "check"):
+            for row in run("audit", op, count):
+                samples[row.pop("kind")].append(row)
+    assert len(samples[f"audit-{count}"]) == count * 27
+
 summary = {}
 for name, rows in samples.items():
     stats = {}
     for k in rows[0]:
-        if k.endswith("_ns") or k in {"bytes", "groups"}:
+        if k.endswith("_ns") or k.endswith("bytes") or k in {"nodes", "groups"}:
             v = sorted(r[k] for r in rows)
             stats[k] = [statistics.median(v), v[math.ceil(len(v)*.95)-1]]
     print(name, len(rows), stats, flush=True)

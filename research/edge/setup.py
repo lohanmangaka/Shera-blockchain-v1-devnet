@@ -20,7 +20,19 @@ for name, old, new in [
     p.write_text(contents.replace(old, new))
 with (dest / "src/ledger.rs").open("a") as ledger:
     ledger.write("\n" + (here / "slices.rs").read_text())
-for name in ("native.rs", "public.rs", "layers.rs"):
+    ledger.write("\n" + (here / "packet.rs").read_text())
+merkle = dest / "src/merkle.rs"
+source = merkle.read_text()
+for marker, probe in [
+    ("pub(crate) struct Trie<'a> {", "observed: RefCell<Option<HashSet<Id>>>,"),
+    ("cache: RefCell::default(),", "observed: RefCell::default(),"),
+    ("fn node(&self, id: Id) -> Result<Rc<Node>> {",
+     "if let Some(set)=self.observed.borrow_mut().as_mut() {set.insert(id);}"),
+]:
+    assert source.count(marker) == 1, marker
+    source = source.replace(marker, marker+"\n"+probe)
+merkle.write_text(source+"\n"+(here / "nodes.rs").read_text())
+for name in ("native.rs", "public.rs", "layers.rs", "audit.rs"):
     shutil.copy(here / name, dest / "examples" / name)
 shutil.copy(here.parent / "accumulation/floor.rs", dest / "examples/floor.rs")
 shutil.copy("slice.bin", dest / "examples/slice.bin")

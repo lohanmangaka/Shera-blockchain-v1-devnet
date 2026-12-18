@@ -36,7 +36,7 @@ jobs:
           export CARGO_TARGET_DIR="$PWD/target"
           python3 research/edge/setup.py "$dest"
           cargo test --manifest-path "$dest/Cargo.toml" --locked --release --example layers
-          cargo build --manifest-path "$dest/Cargo.toml" --locked --release --example layers --example public --example native --example floor
+          cargo build --manifest-path "$dest/Cargo.toml" --locked --release --example audit --example layers --example public --example native --example floor
           git diff --exit-code -- src/ Cargo.toml Cargo.lock
       - name: Measure on one core
         run: |

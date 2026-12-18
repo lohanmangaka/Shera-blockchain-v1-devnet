@@ -143,3 +143,21 @@ fn exact_round_trip_for_both_schemes_and_bit_31() {
         );
     }
 }
+
+#[test]
+fn every_single_bit_change_in_a_one_vote_witness_is_rejected() {
+    let (set, h, votes) = fixture(&[Scheme::FnDsa512], &[1]);
+    let packet = pack(&set, &h, 2, Phase::Precommit, &votes).unwrap();
+    assert_eq!(packet[0], ANS);
+    let mut corrupt = packet.clone();
+    for i in 0..packet.len() {
+        for bit in 0..8 {
+            corrupt[i] ^= 1 << bit;
+            assert!(
+                verify(&set, &h, 2, Phase::Precommit, &corrupt).is_err(),
+                "byte {i}, bit {bit}"
+            );
+            corrupt[i] = packet[i];
+        }
+    }
+}

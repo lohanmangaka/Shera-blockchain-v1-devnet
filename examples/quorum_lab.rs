@@ -51,6 +51,7 @@ fn run(
     };
     let mut sizes = Vec::new();
     let mut ordinary = Vec::new();
+    let mut selected_verify = Vec::new();
     let mut full = Vec::new();
     let mut subset = Vec::new();
     let mut raw = Vec::new();
@@ -93,6 +94,9 @@ fn run(
         let start = Instant::now();
         let checked = quorum::verify(&set, &h, 0, phase, &packet)?;
         verify_us.push(start.elapsed().as_micros());
+        let start = Instant::now();
+        set.verify_votes(&h, 0, phase, &checked)?;
+        selected_verify.push(start.elapsed().as_micros());
         ensure!(
             checked.iter().all(|v| votes.contains(v)),
             "changed signature"
@@ -113,6 +117,7 @@ fn run(
         );
     }
     ordinary.sort_unstable();
+    selected_verify.sort_unstable();
     pack_us.sort_unstable();
     verify_us.sort_unstable();
     sizes.sort_unstable();
@@ -124,6 +129,7 @@ fn run(
             "case":name, "members":keys.len(), "samples":samples, "signers":counts[0],
             "full_bytes":full[0], "selected_bytes":subset[0], "raw_signature_bytes":raw[0],
             "packed_p50":sizes[mid], "packed_p95":sizes[high],
+            "selected_verify_us_p50":selected_verify[mid],
             "ordinary_verify_us_p50":ordinary[mid], "verify_and_pack_us_p50":pack_us[mid],
             "unpack_and_verify_us_p50":verify_us[mid], "unpack_and_verify_us_p95":verify_us[high]
         })

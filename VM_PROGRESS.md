@@ -13,3 +13,5 @@ Initial estimate for the public benchmark amounts: 33–36 executed instructions
 d42f5fa passed ARM64 run 50574062851. Checkpoint 3 connects the symbolic engine to real ledger transitions, including nested calls. It adds a stateless verifier and mixed signed block tests. Next measure, optimize and run full CI.
 
 9620f45 proved and verified the real blocks in 50574385000, then strict clippy rejected visibility and iteration style. Fixed those and added one-core measurements in isolated processes. Reproduce via .github/workflows/provable.yml. All active work is on research/provable-vm.
+
+Baseline 2c62aca passed run 50574755417. ARM64 58 calls took 48.833 ms to prove including 8.653 ms for the separately re-timed first commitment. The new checkpoint shares comparison results, packs comparison checks alongside already opened words and shares zero public columns. Compare the same four workloads, then finalize security notes and checks.

@@ -116,7 +116,7 @@ impl Ledger {
             b,
             Some(Engine::default()),
         )?;
-        let tape = engine.expect("prover engine").into_inner();
+        let tape = engine.expect("prover engine").into_inner().finish()?;
         let nodes = tree.witness()?;
         ensure!(
             nodes.len() <= MAX_NODES && tape.hints.len() <= MAX_HINTS,
@@ -209,7 +209,7 @@ pub fn verify(
     let engine = Engine::new(Tape::verifier(hints));
     let (_, receipts, engine) = execute_block(&tree, g, parent, set, b, Some(engine))?;
     ensure!(tree.complete(), "missing state witness");
-    let tape = engine.expect("verification engine").into_inner();
+    let tape = engine.expect("verification engine").into_inner().finish()?;
     let air = machine(&tape, id, public)?;
     let start = Instant::now();
     air.verify(proof)?;

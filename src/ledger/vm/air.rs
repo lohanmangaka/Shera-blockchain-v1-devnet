@@ -26,7 +26,8 @@ pub(super) const MAX_ROWS: usize = 16384;
 const STRIDE: usize = LANES + 2; // literal, current 32-bit output, registers
 const WRITE: usize = 6 * STRIDE;
 const SHOW: usize = WRITE + LANES;
-const WIDE: usize = SHOW + 2;
+const FIXED: usize = SHOW + 2;
+const WIDE: usize = FIXED + 2;
 const COLS: usize = WIDE + 33;
 
 #[derive(Copy, Clone, Debug)]
@@ -44,12 +45,22 @@ pub(super) struct Products {
     pub constant: i64,
 }
 
+/// A publicly bound pair with an asserted equality or strict ordering.
+/// A strict comparison must still prove a 32-bit unsigned difference.
+#[derive(Clone, Copy)]
+pub(super) struct Comparison {
+    pub lo: u32,
+    pub hi: u32,
+    pub strict: bool,
+}
+
 pub(super) struct Row {
     /// a*b + c = d*e + f, with optional public wide products on the left.
     pub operands: [Wire; 6],
     pub products: Option<Box<Products>>,
     pub write: Option<usize>,
     pub expose: Option<u32>,
+    pub side: Option<Comparison>,
     /// Only the prover fills this. Never consumed by the verifier or config.
     pub witness: u32,
 }
@@ -61,6 +72,7 @@ impl Row {
             products: None,
             write: None,
             expose: None,
+            side: None,
             witness,
         }
     }
@@ -68,6 +80,7 @@ impl Row {
 
 pub(super) struct Machine {
     tape: Vec<Vec<F>>,
+    columns: [usize; COLS],
     domain: Vec<u8>,
     pub height: usize,
 }
@@ -78,18 +91,36 @@ impl Machine {
         let height = rows.len().next_power_of_two().max(8);
         let mut tape = vec![vec![F::ZERO; height]; COLS];
         for (i, row) in rows.iter().enumerate() {
+            // With a bound output there is no need to prove its width twice.
+            // Substitute the u32 in both the equation and the register update.
+            // This frees all 16 range digits for an independent comparison.
+            let fixed = row
+                .side
+                .map(|_| row.expose.expect("only pack an exposed word"));
             for (j, src) in row.operands.iter().enumerate() {
                 let at = STRIDE * j;
                 match src {
                     Wire::Lit(x) => tape[at][i] = F::from_u32(*x),
-                    Wire::Out => tape[at + 1][i] = F::ONE,
+                    Wire::Out => {
+                        if let Some(value) = fixed {
+                            tape[at][i] = F::from_u32(value);
+                        } else {
+                            tape[at + 1][i] = F::ONE;
+                        }
+                    }
                     Wire::Lane(r) => tape[at + 2 + r][i] = F::ONE,
                 }
             }
             if let Some(r) = row.write {
                 tape[WRITE + r][i] = F::ONE;
             }
-            if let Some(x) = row.expose {
+            if let (Some(value), Some(cmp)) = (fixed, row.side) {
+                tape[FIXED][i] = F::ONE;
+                tape[FIXED + 1][i] = F::from_u32(value);
+                tape[SHOW][i] = F::from_bool(cmp.strict);
+                tape[SHOW + 1][i] =
+                    F::from_u32(cmp.hi) - F::from_u32(cmp.lo) - F::from_bool(cmp.strict);
+            } else if let Some(x) = row.expose {
                 tape[SHOW][i] = F::ONE;
                 tape[SHOW + 1][i] = F::from_u32(x);
             }
@@ -101,17 +132,30 @@ impl Machine {
             }
         }
         let mut h = blake3::Hasher::new_derive_key(
-            "Shera public integer VM v1 / Goldilocks cubic / BLAKE3 / FRI log4 final2 arity3 queries43 grind0",
+            "Shera public integer VM v2 / Goldilocks cubic / BLAKE3 / FRI log4 final2 arity3 queries43 grind0",
         );
         h.update(&context.0);
         for n in [WIDTH, COLS, rows.len(), height] {
             h.update(&(n as u64).to_le_bytes());
         }
-        for x in tape.iter().flatten() {
-            h.update(&x.as_canonical_u64().to_le_bytes());
+        // One canonical zero column covers every unused public selector.
+        // Logical column order, witness width, and AIR are program independent.
+        let mut columns = [0; COLS];
+        let mut packed = vec![vec![F::ZERO; height]];
+        for (slot, col) in columns.iter_mut().zip(tape) {
+            let used = col.iter().any(|&x| x != F::ZERO);
+            h.update(&[u8::from(used)]);
+            if used {
+                for x in &col {
+                    h.update(&x.as_canonical_u64().to_le_bytes());
+                }
+                *slot = packed.len();
+                packed.push(col);
+            }
         }
         Ok(Self {
-            tape,
+            tape: packed,
+            columns,
             height,
             domain: h.finalize().as_bytes().to_vec(),
         })
@@ -123,8 +167,12 @@ impl Machine {
         for (i, dst) in data.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
             dst[..LANES].copy_from_slice(&lanes);
             if let Some(row) = rows.get(i) {
+                let digits = row.side.map_or(row.witness, |c| {
+                    c.hi.saturating_sub(c.lo)
+                        .saturating_sub(u32::from(c.strict))
+                });
                 for (j, d) in dst[LANES..].iter_mut().enumerate() {
-                    *d = F::from_u32((row.witness >> (2 * j)) & 3);
+                    *d = F::from_u32((digits >> (2 * j)) & 3);
                 }
                 if let Some(r) = row.write {
                     lanes[r] = F::from_u32(row.witness);
@@ -132,6 +180,12 @@ impl Machine {
             }
         }
         RowMajorMatrix::new(data, WIDTH)
+    }
+
+    #[cfg(test)]
+    pub(super) fn valid_rows(rows: &[Row]) -> bool {
+        let machine = Self::new(rows, Id::default()).unwrap();
+        p3_air::check_all_constraints(&machine, &machine.trace(rows), &[], Some(1)).is_ok()
     }
 
     /// Repeat only the first PCS commitment on the real padded matrix.
@@ -181,7 +235,7 @@ impl BaseAir<F> for Machine {
         WIDTH
     }
     fn num_periodic_columns(&self) -> usize {
-        COLS
+        self.tape.len()
     }
     fn periodic_columns(&self) -> Cow<'_, [Vec<F>]> {
         Cow::Borrowed(&self.tape)
@@ -197,12 +251,8 @@ where
         let main = b.main();
         let cur = main.current_slice();
         let next = main.next_slice();
-        let p: Vec<E<B>> = b
-            .periodic_values()
-            .iter()
-            .copied()
-            .map(Into::into)
-            .collect();
+        let values = b.periodic_values();
+        let p: [E<B>; COLS] = self.columns.map(|i| values[i].into());
         let mut out = E::<B>::ZERO;
         for &digit in cur[LANES..].iter().rev() {
             let x: E<B> = digit.into();
@@ -211,12 +261,13 @@ where
             b.assert_zero(v * w);
             out = out * E::<B>::from_u8(4) + x;
         }
+        let write_value = p[FIXED + 1].clone() + (E::<B>::ONE - p[FIXED].clone()) * out.clone();
         for r in 0..LANES {
             let old: E<B> = cur[r].into();
             b.when_first_row().assert_zero(old.clone());
             b.when_transition().assert_eq(
                 next[r],
-                old.clone() + p[WRITE + r].clone() * (out.clone() - old),
+                old.clone() + p[WRITE + r].clone() * (write_value.clone() - old),
             );
         }
         b.assert_eq(p[SHOW].clone() * out.clone(), p[SHOW + 1].clone());

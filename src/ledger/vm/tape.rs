@@ -2,7 +2,7 @@
 //! A verifier word is a reference to an AIR definition, never a claimed
 //! register file. Resolve it only at a public port or after a register spill.
 use super::air::{
-    MAX_ROWS, ONE, Products, Row, SLOTS, TEMP,
+    Comparison, MAX_ROWS, ONE, Products, Row, SLOTS, TEMP,
     Wire::{self, Lane, Lit, Out},
     ZERO,
 };
@@ -41,6 +41,8 @@ pub(in crate::ledger) struct Tape {
     poisoned: bool,
     owners: [Option<usize>; SLOTS],
     slot: usize,
+    pending: Vec<Comparison>,
+    previous: Option<(u32, u32, Ordering)>,
 }
 
 pub(in crate::ledger) type Engine = RefCell<Tape>;
@@ -76,6 +78,27 @@ impl Tape {
         );
         ensure!(self.rows.len() <= MAX_ROWS, "too many arithmetic rows");
         Ok(())
+    }
+    pub(super) fn finish(mut self) -> Result<Self> {
+        self.check()?;
+        // These comparisons depend only on constants or words already
+        // opened at public ports. Moving their checks cannot affect liveness.
+        for row in &mut self.rows {
+            if self.pending.is_empty() {
+                break;
+            }
+            if row.expose.is_some() {
+                row.side = self.pending.pop();
+            }
+        }
+        for cmp in self.pending.drain(..) {
+            let mut row = Row::new([ZERO; 6], 0);
+            row.expose = Some(0);
+            row.side = Some(cmp);
+            self.rows.push(row);
+        }
+        self.check()?;
+        Ok(self)
     }
     fn hint(&mut self, produce: impl FnOnce() -> Hint) -> Result<Hint> {
         if let Some(i) = self.cursor.as_mut() {
@@ -125,24 +148,51 @@ impl Tape {
         }
     }
 
+    fn known(&self, w: Word) -> Option<u32> {
+        match w.def {
+            Some(i) => self.rows[i].expose,
+            None => u32::try_from(w.value).ok(),
+        }
+    }
+    fn comparison_hint(&mut self, a: u128, b: u128) -> Result<Ordering> {
+        match self.hint(|| Hint::Order(a.cmp(&b) as i8))? {
+            Hint::Order(-1) => Ok(Ordering::Less),
+            Hint::Order(0) => Ok(Ordering::Equal),
+            Hint::Order(1) => Ok(Ordering::Greater),
+            _ => bail!("bad ordering"),
+        }
+    }
     fn compare(&mut self, op: Op, a: Word, b: Word) -> Result<Word> {
         let order = if a.value.max(b.value) > u32::MAX.into() {
             // Only literals can be wider than one scalar.
             self.resolve(a)?.cmp(&self.resolve(b)?)
+        } else if let (Some(x), Some(y)) = (self.known(a), self.known(b)) {
+            if let Some((l, r, ord)) = self.previous
+                && (l, r) == (x, y)
+            {
+                ord
+            } else {
+                let ord = self.comparison_hint(x.into(), y.into())?;
+                let (lo, hi) = if ord.is_gt() { (y, x) } else { (x, y) };
+                self.pending.push(Comparison {
+                    lo,
+                    hi,
+                    strict: !ord.is_eq(),
+                });
+                self.previous = Some((x, y, ord));
+                ord
+            }
         } else {
-            let Hint::Order(sign) = self.hint(|| Hint::Order(a.value.cmp(&b.value) as i8))? else {
-                bail!("expected comparison")
-            };
+            let ord = self.comparison_hint(a.value, b.value)?;
             let (x, y) = (self.src(a)?, self.src(b)?);
             let diff = (a.value.abs_diff(b.value) as u32).saturating_sub(1);
-            let (eq, ord) = match sign {
-                -1 => ([x, ONE, Out, y, ONE, ZERO], Ordering::Less),
-                0 => ([x, ONE, ZERO, y, ONE, ZERO], Ordering::Equal),
-                1 => ([y, ONE, Out, x, ONE, ZERO], Ordering::Greater),
-                _ => bail!("bad ordering"),
+            let eq = match ord {
+                Ordering::Less => [x, ONE, Out, y, ONE, ZERO],
+                Ordering::Equal => [x, ONE, ZERO, y, ONE, ZERO],
+                Ordering::Greater => [y, ONE, Out, x, ONE, ZERO],
             };
             let mut row = Row::new(eq, diff);
-            if sign != 0 {
+            if !ord.is_eq() {
                 // smaller + 1 + nonnegative slack = larger
                 row.products = Some(Box::new(Products {
                     constant: 1,
@@ -175,7 +225,10 @@ impl Tape {
     }
 
     fn compile(&mut self, op: Op, a: Word, b: Word, c: Word) -> Result<Option<Word>> {
-        ensure!(self.rows.len() < MAX_ROWS, "trace bound");
+        ensure!(
+            self.rows.len() < MAX_ROWS && self.pending.len() < MAX_ROWS,
+            "trace bound"
+        );
         match op {
             Op::Eq | Op::Lt | Op::Le | Op::Min | Op::Max => {
                 return self.compare(op, a, b).map(Some);
@@ -393,12 +446,52 @@ mod tests {
     fn opaque_and_wide_words_match_native() -> Result<()> {
         let writer = Engine::default();
         let expected = program(&writer)?;
-        let t = writer.into_inner();
+        let t = writer.into_inner().finish()?;
         let air = Machine::new(&t.rows, Id::default())?;
         let proof = air.prove(&t.rows)?;
         let reader = Engine::new(Tape::verifier(t.hints));
         assert_eq!(expected, program(&reader)?);
-        Machine::new(&reader.into_inner().rows, Id::default())?.verify(&proof)
+        Machine::new(&reader.into_inner().finish()?.rows, Id::default())?.verify(&proof)
+    }
+
+    #[test]
+    fn forged_order_carry_remainder_and_packed_output_fail() -> Result<()> {
+        let w = Engine::default();
+        let lit = Word::from;
+        let q = w.apply(Op::MulDiv, lit(17), lit(7), lit(4))?.unwrap();
+        assert_eq!(w.open(q)?, 29);
+        for op in [Op::Eq, Op::Lt, Op::Min, Op::Max] {
+            w.apply(op, q, lit(30), lit(0))?;
+        }
+        w.apply(Op::Add, q, lit(10), lit(0))?;
+        w.apply(Op::MulDiv, lit(u128::MAX), lit(7), lit(8))?;
+        let mut rows = w.into_inner().finish()?.rows;
+        assert_eq!(rows.len(), 20);
+        assert!(Machine::valid_rows(&rows));
+        for i in [0, 1, 3, 4, 10, 18] {
+            rows[i].witness ^= 1;
+            assert!(!Machine::valid_rows(&rows), "bad digit row {i}");
+            rows[i].witness ^= 1;
+        }
+        let original = rows[2].side.expect("comparison packed into quotient");
+        for bad in [
+            Comparison {
+                lo: 30,
+                hi: 29,
+                strict: true,
+            },
+            Comparison {
+                strict: false,
+                ..original
+            },
+        ] {
+            rows[2].side = Some(bad);
+            assert!(!Machine::valid_rows(&rows));
+        }
+        rows[2].side = Some(original);
+        rows[2].expose = Some(28);
+        assert!(!Machine::valid_rows(&rows));
+        Ok(())
     }
 
     #[test]

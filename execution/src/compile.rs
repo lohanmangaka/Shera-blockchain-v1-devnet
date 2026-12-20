@@ -657,7 +657,15 @@ impl Emit {
 
 pub fn build(code: &[Contract]) -> Result<Program> {
     ensure!((1..=CONTRACTS).contains(&code.len()), "bad registry size");
+    ensure!(
+        code.iter().map(Contract::len).sum::<usize>() <= 512,
+        "page exceeds instruction budget"
+    );
     let source = Emit::default().driver(code)?;
+    ensure!(
+        source.len() <= 2 * 1024 * 1024,
+        "compiled page exceeds budget"
+    );
     let lib = CoreLibrary::default();
     let assembler = Assembler::default()
         .with_package(lib.package(), Linkage::Dynamic)

@@ -44,3 +44,4 @@ jobs:
           done
       - name: Public VM tests
         run: cargo test --release --locked -- --test-threads=1 --skip swap_edge --skip swaps_two --skip swaps_four
+      - run: cargo clippy --release --locked --all-targets -- -D warnings

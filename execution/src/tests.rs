@@ -193,3 +193,136 @@ fn full_width_and_failure_gas() -> Result<()> {
     assert_eq!(r[2].events, [0, 2, 3]);
     Ok(())
 }
+
+#[test]
+fn public_chain_and_adversarial_claims() -> Result<()> {
+    let alice = SigningKey::generate_with(Scheme::FnDsa512)?;
+    let bob = SigningKey::generate_with(Scheme::FnDsa512)?;
+    let keys = [alice.verifying_key().clone(), bob.verifying_key().clone()];
+    let genesis = || registry::Chain::new(Id([5; 32]), keys.clone(), [[1000000, 1000000], [0, 0]]);
+    let mut chain = genesis();
+    let mut replica = genesis();
+    let d = chain.propose(0, AMM)?;
+    let mut forged = d.clone();
+    forged.source = AMM.replace("JUMP r14 swap\n", "JUMP 0 swap\n");
+    assert_ne!(forged.source, d.source);
+    assert!(chain.deploy(&forged).is_err());
+    forged = d.clone();
+    forged.image = word(2);
+    assert!(chain.deploy(&forged).is_err());
+    assert_eq!(chain.head(), replica.head());
+    assert_eq!(chain.deploy(&d)?.0, 2);
+    replica.deploy(&d)?;
+    assert!(chain.deploy(&d).is_err());
+    let outer = "LOAD r0 arg0\nCALL 0 4 0 0\nEMIT r0\nHALT";
+    let inner = "SSTORE 1 arg0\nSLOAD r1 1\nEMIT r1\nHALT";
+    let router = chain.propose(0, outer)?;
+    chain.deploy(&router)?;
+    replica.deploy(&router)?;
+    let target = chain.propose(0, inner)?;
+    let (id, p) = chain.deploy(&target)?;
+    assert_eq!(id, 4);
+    replica.deploy(&target)?;
+    assert_eq!(replica.head(), chain.head());
+    let ctx = chain.context(0, 2)?;
+    let code = chain.code(0)?;
+    let mut initial = State::default();
+    initial.set_balance(0, 1, 1_000_000);
+    initial.set_balance(0, 2, 1_000_000);
+    let add = Call {
+        sender: 0,
+        contract: 2,
+        gas: 64000,
+        args: vec![0, 0],
+        deposits: vec![(1, 300000), (2, 400000)],
+    };
+    let mut rejected = swap();
+    rejected.args[2] = 133;
+    let mut via = invoke(3, vec![u128::MAX]);
+    via.sender = 1;
+    let calls = vec![add, swap(), via, rejected];
+    let sigs = ctx
+        .messages(&calls)?
+        .into_iter()
+        .zip(&calls)
+        .map(|(m, c)| {
+            if c.sender == 0 {
+                alice.sign(m)
+            } else {
+                bob.sign(m)
+            }
+        })
+        .collect();
+    let (post, b) = prover::batch(&p, code, ctx, &initial, calls, sigs, 3)?;
+    assert_eq!(b.segments.len(), 2);
+    assert_eq!(b.segments[0].end, 3);
+    assert_eq!(b.receipts[1].events, [132]);
+    assert_eq!(b.receipts[2].events, [u128::MAX]);
+    assert!(!b.receipts[3].ok);
+    assert_eq!(post.balance(0, 1), 699900);
+    assert_eq!(post.balance(0, 2), 600132);
+    assert_eq!(post.lookup(4, None, 1), u128::MAX);
+    let proof = &b.segments[0].proof;
+    let after = b.segments[0].post;
+    let calls = &b.calls[..3];
+    let receipts = &b.receipts[..3];
+    let mut changed = calls.to_vec();
+    changed[1].args[0] = 2;
+    let before = ENTERED.get();
+    assert!(ctx.execution(&changed, after, receipts, proof).is_err());
+    let mut other = ctx;
+    other.image = router.image;
+    assert!(other.execution(calls, after, receipts, proof).is_err());
+    other = ctx;
+    other.pre = word(123);
+    assert!(other.execution(calls, after, receipts, proof).is_err());
+    other = ctx;
+    other.time += 1;
+    assert!(other.execution(calls, after, receipts, proof).is_err());
+    let mut bad_storage = post.clone();
+    bad_storage.store(4, None, 1, 0)?;
+    assert!(
+        ctx.execution(calls, bad_storage.root(), receipts, proof)
+            .is_err()
+    );
+    let mut bad = receipts.to_vec();
+    bad[1].gas += 1;
+    assert!(ctx.execution(calls, after, &bad, proof).is_err());
+    bad = receipts.to_vec();
+    bad[1].payments[0].2 += 1;
+    assert!(ctx.execution(calls, after, &bad, proof).is_err());
+    bad = receipts.to_vec();
+    bad[2].events[0] = 12;
+    assert!(ctx.execution(calls, after, &bad, proof).is_err());
+    let mut corrupt = proof.clone();
+    corrupt[proof.len() / 2] ^= 1;
+    assert!(ctx.execution(calls, after, receipts, &corrupt).is_err());
+    assert!(ctx.execution(calls, after, receipts, &proof[..50]).is_err());
+    let mut extra = proof.clone();
+    extra.push(0);
+    assert!(ctx.execution(calls, after, receipts, &extra).is_err());
+    let mut invalid = b.clone();
+    invalid.signatures.swap(0, 1);
+    assert!(chain.accept(0, 2, &invalid).is_err());
+    invalid = b.clone();
+    invalid.segments.pop();
+    assert!(chain.accept(0, 2, &invalid).is_err());
+    invalid = b.clone();
+    invalid.segments.swap(0, 1);
+    assert!(chain.accept(0, 2, &invalid).is_err());
+    invalid = b.clone();
+    invalid.post = word(123);
+    assert!(chain.accept(0, 2, &invalid).is_err());
+    assert_eq!(replica.head(), chain.head());
+    chain.accept(0, 2, &b)?;
+    replica.accept(0, 2, &b)?;
+    assert_eq!(chain.head(), replica.head());
+    assert_eq!(chain.context(0, 3)?.pre, post.root());
+    assert!(chain.accept(0, 2, &b).is_err());
+    assert_eq!(before, ENTERED.get());
+    let d = chain.propose(1, inner)?;
+    chain.deploy(&d)?;
+    assert_eq!(chain.context(1, 3)?.pre, State::default().root());
+    assert_eq!(chain.context(0, 3)?.pre, post.root());
+    Ok(())
+}

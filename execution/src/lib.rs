@@ -3,6 +3,7 @@ pub mod compile;
 pub mod model;
 pub mod native;
 pub mod prover;
+pub mod registry;
 pub mod verifier;
 
 #[cfg(test)]

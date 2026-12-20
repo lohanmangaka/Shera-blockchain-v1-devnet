@@ -700,12 +700,12 @@ fn earlier_fault_cannot_be_disguised_as_gas_exhaustion() -> Result<()> {
     let r = Registry::new(&BTreeMap::from([
         (
             1,
-            contract::compile("SLOAD r0 7\nADD r0 r0 1\nSSTORE 7 r0\nHALT")?,
+            contract::compile("SLOAD r0 7\nADD r0 r0 1\nSSTORE 7 r0\nSTOP\nHALT")?,
         ),
-        (2, contract::compile("PAY 2 1 0\nHALT")?),
+        (2, contract::compile("PAY 2 1 0\nSTOP\nHALT")?),
     ]))?;
-    // The second call can afford every instruction except HALT. Its
-    // tentative change overflows or has insufficient funds before HALT.
+    // The second call can afford every instruction except STOP. Its
+    // tentative change overflows or has insufficient funds before STOP.
     // A net update containing only the first call would hide that error.
     for (id, pre) in [
         (1, Ledger::from([((1, 0, 7), u128::MAX - 1)])),

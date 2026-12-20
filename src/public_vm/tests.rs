@@ -60,3 +60,38 @@ fn one_swap() -> Result<()> {
             .unwrap_or(1),
     )
 }
+
+#[test]
+fn logic_and_wide() -> Result<()> {
+    let program = "AND r0 arg0 arg1\nOR r1 arg0 arg1\nXOR r2 arg0 arg1\nSHL r3 arg0 arg1\nSHR r4 arg0 arg1\nEMIT r0\nEMIT r1\nEMIT r2\nEMIT r3\nEMIT r4\nMULDIV r5 arg0 arg0 arg0\nEMIT r5\nHALT";
+    let registry = Registry::new(&BTreeMap::from([(42, contract::compile(program)?)]))?;
+    let x = u128::MAX - 1234;
+    let calls = [0, 1, 32, 63, 127, 128, u128::MAX].map(|n| Call {
+        sender: 7,
+        contract: 42,
+        gas: 50000,
+        args: vec![x, n],
+        deposits: vec![],
+    });
+    let pre = Ledger::new();
+    let ctx = Id([4; 32]);
+    let (_, proof) = registry.prove(ctx, &pre, &calls)?;
+    registry
+        .verifier()
+        .verify(ctx, root(&pre), &calls, &proof)?;
+    for (c, r) in calls.iter().zip(proof.receipts) {
+        let n = c.args[1];
+        assert_eq!(
+            r.events,
+            vec![
+                x & n,
+                x | n,
+                x ^ n,
+                if n < 128 { x << n } else { 0 },
+                if n < 128 { x >> n } else { 0 },
+                x
+            ]
+        );
+    }
+    Ok(())
+}

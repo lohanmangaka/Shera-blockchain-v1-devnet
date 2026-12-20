@@ -95,6 +95,7 @@ fn matrix(rows: &[Row], width: usize) -> RowMajorMatrix<F> {
 
 #[derive(Default)]
 struct Tables {
+    logic: Vec<Row>,
     cpu: Vec<Row>,
     add: Vec<Row>,
     wide: Vec<Row>,
@@ -104,6 +105,7 @@ struct Tables {
 }
 #[derive(Clone, Copy)]
 enum Kind {
+    Logic,
     Cpu,
     Add,
     Wide,
@@ -168,6 +170,7 @@ impl<AB: AirBuilder<F = F> + InteractionBuilder> Air<AB> for Table {
         let r = main.current_slice();
         let n = main.next_slice();
         match self.kind {
+            Kind::Logic => eval_logic(b, r),
             Kind::Cpu => cpu(b, r, n),
             Kind::Add => eval_add(b, r),
             Kind::Wide => eval_wide(b, r),
@@ -244,6 +247,7 @@ impl Public {
             Table::public("header", &self.headers, 57),
             Table::public("effects", &self.effects, 13),
             Table::public("state", &self.state, 15),
+            Table::plain(Kind::Logic, LOGIC),
         ]
     }
 }
@@ -279,8 +283,17 @@ impl Registry {
         let mut sizes = vec![3; airs.len()];
         sizes[5] = 8;
         sizes[6] = height(image.rows.len());
-        let data = ProverData::from_airs_and_degrees(&config(&[]), &airs, &sizes)
-            .map_err(|e| anyhow!("{e:?}"))?;
+        let mut budget = vec![0; airs.len()];
+        budget[2] = 9;
+        budget[1] = 5;
+        let data = ProverData::from_airs_and_degrees_with_lookup_budgets(
+            &config(&[]),
+            &airs,
+            &sizes,
+            &budget,
+            4,
+        )
+        .map_err(|e| anyhow!("{e:?}"))?;
         let digest = crate::types::digest(
             "Shera CPU ROM v1",
             &data.common.preprocessed.as_ref().unwrap().commitment,
@@ -329,6 +342,7 @@ impl Registry {
             &public.headers,
             &public.effects,
             &public.state,
+            &t.logic,
         ];
         let traces = input
             .iter()
@@ -381,7 +395,7 @@ impl Verifier<'_> {
                 "trace shape"
             );
             ensure!(
-                d[5..]
+                d[5..10]
                     == [
                         8,
                         self.rom_bits,

@@ -28,7 +28,12 @@ const AWRITE: usize = 21;
 const EMIT: usize = 22;
 const STOP: usize = 23;
 const MOD: usize = 24;
-const OPS: usize = 25;
+const AND: usize = 25;
+const OR: usize = 26;
+const XOR: usize = 27;
+const SHL: usize = 28;
+const SHR: usize = 29;
+const OPS: usize = 30;
 const ZERO: V = V::Imm(0);
 const REG: usize = 20 + OPS;
 const ENV: usize = REG + 64; // 8 arguments, 2 deposits
@@ -137,7 +142,11 @@ pub(super) fn compile(code: &Contract) -> Result<Vec<Inst>> {
                     Op::Hash => HASH_OP,
                     Op::Mul | Op::Div => MULDIV,
                     Op::Mod => MOD,
-                    _ => anyhow::bail!("unsupported {op:?}"),
+                    Op::And => AND,
+                    Op::Or => OR,
+                    Op::Xor => XOR,
+                    Op::Shl => SHL,
+                    Op::Shr => SHR,
                 };
                 match op {
                     Op::Mul => (k, d + 1, a, b, V::Imm(1), 0),
@@ -391,6 +400,21 @@ pub(super) fn run(
                             0
                         }
                     };
+                }
+                AND..=XOR => out = logic(t, a, b, op - AND),
+                SHL | SHR => {
+                    let power = logic(t, a, b, 3);
+                    store(&mut r, OLD, power);
+                    let (q, rem, ov) = if op == SHL {
+                        wide(t, a, power, 1)
+                    } else {
+                        wide(t, a, 1, power)
+                    };
+                    diff = q;
+                    carry = ov;
+                    store(&mut r, REM, rem);
+                    r[CARRY + 9] = F::from_bool(b >= 128);
+                    out = if b >= 128 { 0 } else { q }
                 }
                 MULDIV | MOD => {
                     let (q, rem, ov) = wide(t, a, b, d);
@@ -652,11 +676,34 @@ pub(super) fn cpu<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n: &
     credit.extend(ext::<AB>(&r[TO..CARRY]));
     credit.extend(ext::<AB>(&r[REM..TO]));
     bus(b, "memory", credit, transfer.clone());
-    let mut m = ext::<AB>(&r[X..RES]);
-    m[8] += dz;
+    let shift = op(SHL) + op(SHR);
+    let bit = op(AND) + op(OR) + op(XOR);
+    for j in 0..4 {
+        bus(
+            b,
+            "logic",
+            vec![op(OR) + op(XOR) * F::TWO, e(X + j), e(Y + j), e(RES + j)],
+            bit.clone(),
+        );
+    }
+    let mut m = ext::<AB>(&r[Y..Z]);
+    m.extend(ext::<AB>(&r[OLD..DIFF]));
+    m.push(e(CARRY + 9));
+    bus(b, "power", m, shift.clone());
+    let mut m = ext::<AB>(&r[X..Y]);
+    for j in 0..4 {
+        m.push(wide.clone() * r[Y + j] + op(SHL) * r[OLD + j] + op(SHR) * f(usize::from(j == 0)))
+    }
+    for j in 0..4 {
+        m.push(
+            wide.clone() * r[Z + j]
+                + op(SHR) * r[OLD + j]
+                + (op(SHL) + wide.clone() * dz) * f(usize::from(j == 0)),
+        )
+    }
     m.extend(ext::<AB>(&r[DIFF..TO]));
     m.push(carry.into());
-    bus(b, "wide", m, wide.clone());
+    bus(b, "wide", m, wide.clone() + shift.clone());
     let mut m = ext::<AB>(&r[X..Z]);
     m.extend(ext::<AB>(&r[RES..OLD]));
     bus(b, "hash", m, op(HASH_OP).into());
@@ -695,7 +742,9 @@ pub(super) fn cpu<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n: &
         if j == 0 {
             out += op(LT) * carry + op(LE) * (carry + eq) + op(EQ) * eq
         }
-        b.when(on - op(HASH_OP)).assert_eq(r[RES + j], out);
+        out += shift.clone() * (AB::Expr::ONE - r[CARRY + 9]) * r[DIFF + j];
+        b.when(on - op(HASH_OP) - bit.clone())
+            .assert_eq(r[RES + j], out);
     }
     let oog = r[CARRY + 7];
     let missing = r[CARRY + 8];

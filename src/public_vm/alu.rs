@@ -283,3 +283,84 @@ pub(super) fn byte_counts(t: &Tables) -> Vec<Row> {
     }
     counts
 }
+
+// The same 32-bit rows serve logic and shift-count decoding. A shift is a
+// multiplication or division by an authenticated power of two. The low
+// quotient gives the truncating left shift. Counts >= 128 give zero.
+pub(super) const LOGIC: usize = 78;
+pub(super) fn logic(t: &mut Tables, a: u128, b: u128, k: usize) -> u128 {
+    if k < 3 {
+        for j in 0..4 {
+            let mut r = vec![F::ZERO; LOGIC];
+            r[k] = F::ONE;
+            bits(&mut r[4..36], (a >> (32 * j)) as u32 as u64);
+            bits(&mut r[36..68], (b >> (32 * j)) as u32 as u64);
+            t.logic.push(r);
+        }
+        return [a & b, a | b, a ^ b][k];
+    }
+    let mut r = vec![F::ZERO; LOGIC];
+    r[3] = F::ONE;
+    bits(&mut r[4..36], b as u32 as u64);
+    r[68..71].copy_from_slice(&word(b)[1..]);
+    let sum: F = r[11..36].iter().chain(&r[68..71]).copied().sum();
+    r[71] = inv(sum);
+    r[72] = F::from_bool(b >= 128);
+    let y = if b >= 128 { 1 } else { 1u128 << b };
+    store(&mut r, 73, y);
+    t.logic.push(r);
+    y
+}
+pub(super) fn eval_logic<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var]) {
+    for &x in &r[..4] {
+        b.assert_bool(x)
+    }
+    let on = r[0] + r[1] + r[2];
+    b.assert_bool(on.clone() + r[3]);
+    let a = small::<AB>(b, &r[4..36]);
+    let y = small::<AB>(b, &r[36..68]);
+    let and = (0..32)
+        .rev()
+        .fold(AB::Expr::ZERO, |x, i| x * F::TWO + r[4 + i] * r[36 + i]);
+    let out = r[0] * and.clone()
+        + r[1] * (a.clone() + y.clone() - and.clone())
+        + r[2] * (a.clone() + y.clone() - and * F::TWO);
+    bus(
+        b,
+        "logic",
+        vec![r[1] + r[2] * F::TWO, a.clone(), y, out],
+        -on,
+    );
+    let high: AB::Expr = r[11..36]
+        .iter()
+        .chain(&r[68..71])
+        .map(|&x| Into::<AB::Expr>::into(x))
+        .sum();
+    b.assert_eq(high.clone() * r[71], r[72]);
+    b.assert_zero(high * (AB::Expr::ONE - r[72]));
+    let mut p = AB::Expr::ONE;
+    for i in 0..5 {
+        p *= r[4 + i] * F::from_u64((1u64 << (1 << i)) - 1) + F::ONE
+    }
+    for i in 0..4 {
+        let a = if i & 1 != 0 {
+            r[9].into()
+        } else {
+            AB::Expr::ONE - r[9]
+        };
+        let c = if i & 2 != 0 {
+            r[10].into()
+        } else {
+            AB::Expr::ONE - r[10]
+        };
+        b.when(r[3]).assert_eq(
+            r[73 + i],
+            a * c * p.clone() * (AB::Expr::ONE - r[72]) + r[72] * f(usize::from(i == 0)),
+        );
+    }
+    let mut m = vec![a];
+    m.extend(ext::<AB>(&r[68..71]));
+    m.extend(ext::<AB>(&r[73..77]));
+    m.push(r[72].into());
+    bus(b, "power", m, -Into::<AB::Expr>::into(r[3]));
+}

@@ -42,6 +42,8 @@ struct Plan {
     fixed: Vec<Fixed>,
     branch: Vec<(usize, bool)>,
     guards: Vec<Guard>,
+    required_args: usize,
+    limits: Vec<(u8, Op, Term)>,
     slots: Vec<(usize, Option<Change>)>,
     division: Option<[Linear; 3]>,
     event: Option<Term>,
@@ -101,6 +103,9 @@ struct Group<'a> {
 
 impl Plan {
     fn bind(&self, c: &Call, asset: u64) -> Option<Group<'_>> {
+        if c.args.len() < self.required_args {
+            return None;
+        }
         let mut v: Vec<u128> = Vec::with_capacity(self.fixed.len());
         for x in &self.fixed {
             v.push(match *x {
@@ -258,6 +263,7 @@ fn quotient([a, b, d]: [u128; 3], q: u128) -> bool {
 #[derive(Default)]
 struct Window<'a> {
     ledger: Option<&'a Ledger>,
+    boundary: &'a [(Key, u128, u128)],
     values: BTreeMap<Key, u128>,
 }
 impl Window<'_> {
@@ -265,7 +271,18 @@ impl Window<'_> {
         use std::collections::btree_map::Entry;
         match self.values.entry(key) {
             Entry::Occupied(o) => Some(o.into_mut()),
-            Entry::Vacant(v) => Some(v.insert(*self.ledger?.get(&key).unwrap_or(&0))),
+            Entry::Vacant(v) => {
+                let initial = if let Some(pre) = self.ledger {
+                    *pre.get(&key).unwrap_or(&0)
+                } else {
+                    let pos = self
+                        .boundary
+                        .binary_search_by_key(&key, |entry| entry.0)
+                        .ok()?;
+                    self.boundary[pos].1
+                };
+                Some(v.insert(initial))
+            }
         }
     }
 
@@ -359,6 +376,18 @@ impl Group<'_> {
                 amount: a,
                 quote: q,
             };
+            for &(index, op, t) in &self.plan.limits {
+                let arg = c.args[index as usize];
+                let value = one.total(&self.fixed, t)?;
+                if !match op {
+                    Op::Le => arg <= value,
+                    Op::Lt => arg < value,
+                    Op::Eq => arg == value,
+                    _ => false,
+                } {
+                    return None;
+                }
+            }
             let mut event = None;
             if let Some(t) = self.plan.event {
                 event = Some(one.total(&self.fixed, t)?);
@@ -440,7 +469,14 @@ impl Catalog {
             let mut end = start + 1;
             while end < calls.len()
                 && calls[end].contract == first.contract
-                && calls[end].args == first.args
+                && (calls[end].args == first.args
+                    || (calls[end].args.len() == first.args.len()
+                        && group.plan.fixed.iter().all(|f| match *f {
+                            Fixed::Argument(i) => {
+                                calls[end].args[i as usize] == first.args[i as usize]
+                            }
+                            _ => true,
+                        })))
                 && asset(&calls[end]) == input
             {
                 end += 1;
@@ -508,14 +544,18 @@ impl Catalog {
                 .all(|r| r.events.len() <= 1 && r.payments.len() <= 1),
             "oversized receipt"
         );
-        let mut state = Window::default();
+        let mut state = Window {
+            boundary: &b.delta.entries,
+            ..Window::default()
+        };
         // The verified boundary is the only source of initial values.
         // Even an omitted key with value zero must have an absence proof.
-        for &(key, value, _) in &b.delta.entries {
-            state.values.insert(key, value);
-        }
         self.apply(calls, Some(&b.receipts), &mut state)
             .ok_or_else(|| anyhow!("invalid receipt relation"))?;
+        ensure!(
+            state.values.len() == b.delta.entries.len(),
+            "extraneous key"
+        );
         for &(key, _, value) in &b.delta.entries {
             ensure!(state.values.get(&key) == Some(&value), "wrong final state")
         }
@@ -543,3 +583,6 @@ fn bind(
         &(id, ctx, pre, post, calls, r, d),
     )
 }
+
+#[cfg(test)]
+mod tests;

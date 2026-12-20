@@ -647,7 +647,17 @@ impl<D: std::borrow::Borrow<Common>> Verifier<D> {
     ) -> Result<()> {
         let pre = root(state);
         self.signatures(ctx, pre, calls, keys, signatures)?;
-        self.verify(ctx, pre, calls, batch)?;
+        self.commit_verified(ctx, state, calls, batch)
+    }
+
+    fn commit_verified(
+        &self,
+        ctx: Context,
+        state: &mut Ledger,
+        calls: &[Call],
+        batch: &Batch,
+    ) -> Result<()> {
+        self.verify(ctx, root(state), calls, batch)?;
         let mut post = state.clone();
         for &(k, old, new) in &batch.delta.entries {
             if old != new {
@@ -658,6 +668,68 @@ impl<D: std::borrow::Borrow<Common>> Verifier<D> {
         *state = post;
         Ok(())
     }
+    /// Optional authorization for wallets that consent to ALL their calls
+    /// in this exact proposal. This requires a fresh signature in a separate
+    /// domain. Never infer consent from a per-position signature.
+    pub fn bundle_messages(
+        &self,
+        ctx: Context,
+        pre: Id,
+        calls: &[Call],
+    ) -> Result<BTreeMap<u32, Id>> {
+        ensure!((1..=1024).contains(&calls.len()), "batch size");
+        let mut senders = BTreeMap::new();
+        for c in calls {
+            env(c)?;
+            senders.insert(c.sender, Id([0; 32]));
+        }
+        let proposal = crate::types::digest(
+            "Shera public CPU ordered bundles v1",
+            &(self.digest, ctx, pre, calls),
+        )?;
+        for (&sender, m) in &mut senders {
+            *m = hash(
+                "Shera CPU all positions for sender v1",
+                &[&proposal.0, &sender.to_le_bytes()],
+            );
+        }
+        Ok(senders)
+    }
+
+    /// Check exactly one authorization per distinct sender. Neither signer
+    /// keys nor the set of signers come from an untrusted bundle.
+    pub fn bundles(
+        &self,
+        ctx: Context,
+        pre: Id,
+        calls: &[Call],
+        keys: &BTreeMap<u32, crate::auth::PublicKey>,
+        signatures: &BTreeMap<u32, crate::auth::Signature>,
+    ) -> Result<()> {
+        let messages = self.bundle_messages(ctx, pre, calls)?;
+        ensure!(messages.len() == signatures.len(), "bundle count");
+        for (sender, message) in messages {
+            let sig = signatures
+                .get(&sender)
+                .ok_or_else(|| anyhow!("missing bundle"))?;
+            verify_sender(keys, sender, message, sig)?;
+        }
+        Ok(())
+    }
+
+    pub fn accept_bundled(
+        &self,
+        ctx: Context,
+        state: &mut Ledger,
+        calls: &[Call],
+        batch: &Batch,
+        keys: &BTreeMap<u32, crate::auth::PublicKey>,
+        signatures: &BTreeMap<u32, crate::auth::Signature>,
+    ) -> Result<()> {
+        self.bundles(ctx, root(state), calls, keys, signatures)?;
+        self.commit_verified(ctx, state, calls, batch)
+    }
+
     /// The caller supplies the finalized parent and authenticated account keys.
     /// Each sender signs one position in this exact ordered proposal.
     pub fn messages(&self, ctx: Context, pre: Id, calls: &[Call]) -> Result<Vec<Id>> {
@@ -684,17 +756,24 @@ impl<D: std::borrow::Borrow<Common>> Verifier<D> {
             .zip(self.messages(ctx, pre, calls)?)
             .zip(signatures)
         {
-            let key = keys
-                .get(&c.sender)
-                .ok_or_else(|| anyhow!("unknown sender"))?;
-            ensure!(
-                key.scheme() == crate::auth::Scheme::FnDsa512,
-                "expected FN-DSA-512"
-            );
-            key.verify(m, s)?;
+            verify_sender(keys, c.sender, m, s)?;
         }
         Ok(())
     }
+}
+
+fn verify_sender(
+    keys: &BTreeMap<u32, crate::auth::PublicKey>,
+    sender: u32,
+    message: Id,
+    sig: &crate::auth::Signature,
+) -> Result<()> {
+    let key = keys.get(&sender).ok_or_else(|| anyhow!("unknown sender"))?;
+    ensure!(
+        key.scheme() == crate::auth::Scheme::FnDsa512,
+        "expected FN-DSA-512"
+    );
+    key.verify(message, sig)
 }
 
 #[cfg(test)]

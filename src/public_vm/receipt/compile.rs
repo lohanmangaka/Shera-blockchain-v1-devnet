@@ -15,6 +15,7 @@ pub(super) enum Fixed {
 enum Value {
     Number(Linear),
     Predicate(Guard),
+    Limit(u8, Op, Term),
     Update(usize),
 }
 
@@ -110,6 +111,17 @@ impl Builder {
     fn lower(&mut self, ins: &I) -> Option<()> {
         match *ins {
             I::Load(d, a) => self.regs[d as usize] = self.read(a)?,
+            // A caller can vary a bound checked against an event or deposit.
+            // Other uses still intern the argument and force equality.
+            I::Binary(op @ (Op::Le | Op::Lt | Op::Eq), d, V::Arg(j), V::Reg(i))
+                if matches!(
+                    self.regs[i as usize].step(),
+                    Some(Term(Source::Quote | Source::Amount, _))
+                ) =>
+            {
+                self.plan.required_args = self.plan.required_args.max(usize::from(j) + 1);
+                self.regs[d as usize] = Value::Limit(j, op, self.regs[i as usize].step()?);
+            }
             I::Binary(op, d, a, b) => {
                 let (x, y) = (self.read(a)?, self.read(b)?);
                 self.regs[d as usize] = self.binary(op, x, y)?;
@@ -135,6 +147,10 @@ impl Builder {
                 let g = match self.read(a)? {
                     Value::Number(x) => Guard::Positive(x),
                     Value::Predicate(g) => g,
+                    Value::Limit(j, op, t) => {
+                        self.plan.limits.push((j, op, t));
+                        return Some(());
+                    }
                     _ => return None,
                 };
                 self.plan.guards.push(g);

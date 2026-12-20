@@ -161,7 +161,7 @@ impl Delta {
 
 // Rows per key in increasing processor time. Carry both the settled and
 // tentative value. A reverted call can observe its own earlier writes.
-pub(super) const MEM: usize = 50;
+pub(super) const MEM: usize = 51;
 pub(super) fn finish(t: &mut Tables, pre: &Ledger, post: &Ledger) -> Result<Delta> {
     t.memory
         .sort_by_key(|r| std::array::from_fn::<_, 7, _>(|i| r[i + 1].as_canonical_u64()));
@@ -192,11 +192,11 @@ pub(super) fn finish(t: &mut Tables, pre: &Ledger, post: &Ledger) -> Result<Delt
             r[28] = F::from_bool(same);
             r[29] = inv(r[8] - prev[8]);
             let gap = r[7].as_canonical_u64() - prev[7].as_canonical_u64() - 1;
-            bits(&mut r[30..46], gap);
-            let j = if same || prev[9] == F::ZERO { 46 } else { 14 };
+            bits(&mut r[30..47], gap);
+            let j = if same || prev[9] == F::ZERO { 47 } else { 14 };
             prev[j..j + 4].try_into().unwrap()
         };
-        r[46..50].copy_from_slice(&before);
+        r[47..51].copy_from_slice(&before);
     }
     Delta::new(pre, post, keys)
 }
@@ -221,7 +221,7 @@ pub(super) fn memory<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n
     let mut m = ext::<AB>(&r[1..7]);
     m.extend(ext::<AB>(&r[20..28]));
     bus(b, "state", m, start.into());
-    let gap = small::<AB>(b, &n[30..46]);
+    let gap = small::<AB>(b, &n[30..47]);
     let mut link = b.when_transition();
     let mut link = link.when(on - last);
     for i in (1..7).chain(20..28) {
@@ -232,16 +232,16 @@ pub(super) fn memory<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n
     link.assert_eq(diff.clone() * n[29], AB::Expr::ONE - n[28]);
     link.assert_zero(diff * n[28]);
     for j in 0..4 {
-        let old = r[46 + j];
+        let old = r[47 + j];
         let z = r[14 + j];
         let settled = old + r[9] * (z - old);
-        link.assert_eq(n[46 + j], settled.clone() + n[28] * (old - settled.clone()));
+        link.assert_eq(n[47 + j], settled.clone() + n[28] * (old - settled.clone()));
         link.assert_eq(n[10 + j], settled.clone() + n[28] * (z - settled));
     }
     for j in 0..4 {
         b.when(start).assert_eq(r[20 + j], r[10 + j]);
-        b.when(start).assert_eq(r[20 + j], r[46 + j]);
+        b.when(start).assert_eq(r[20 + j], r[47 + j]);
         b.when(last)
-            .assert_eq(r[24 + j], r[46 + j] + r[9] * (r[14 + j] - r[46 + j]));
+            .assert_eq(r[24 + j], r[47 + j] + r[9] * (r[14 + j] - r[47 + j]));
     }
 }

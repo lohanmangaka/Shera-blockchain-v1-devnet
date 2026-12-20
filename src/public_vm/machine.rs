@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 
 const START: usize = 0;
 const IN: usize = 1;
-const CREDIT: usize = 2;
+
 const PAY: usize = 3;
-const RECEIVE: usize = 4;
+
 const LOAD: usize = 5;
 const ADD_OP: usize = 6;
 const SUB: usize = 7;
@@ -42,7 +42,8 @@ const RES: usize = Z + 4;
 const OLD: usize = RES + 4;
 const DIFF: usize = OLD + 4;
 const REM: usize = DIFF + 4;
-const CARRY: usize = REM + 4;
+const TO: usize = REM + 4;
+const CARRY: usize = TO + 4;
 pub(super) const GASBITS: usize = CARRY + 10;
 const ARGBITS: usize = GASBITS + 4;
 const LIMITBITS: usize = ARGBITS + 4;
@@ -116,11 +117,9 @@ pub(super) fn compile(code: &Contract) -> Result<Vec<Inst>> {
     };
     emit(START, 0, ZERO, ZERO, ZERO, 0, contract::INVOKE_GAS)?;
     for i in 0..2 {
-        for op in [IN, CREDIT] {
-            emit(op, 0, V::DepositAsset(i), V::DepositAmount(i), ZERO, 0, 0)?;
-        }
+        emit(IN, 0, V::DepositAsset(i), V::DepositAmount(i), ZERO, 0, 0)?;
     }
-    let mut pc = 5;
+    let mut pc = 3;
     for ins in code.instructions() {
         pos.push(pc);
         let gas = ins.gas();
@@ -154,24 +153,12 @@ pub(super) fn compile(code: &Contract) -> Result<Vec<Inst>> {
             I::Load128(d, Some(0), k) => (AREAD, d + 1, k, ZERO, ZERO, 0),
             I::Store128(None, k, v) => (WRITE, 0, k, v, ZERO, 0),
             I::Store128(Some(0), k, v) => (AWRITE, 0, k, v, ZERO, 0),
-            I::Pay(a, v, 0) => {
-                emit(PAY, 0, a, v, ZERO, 0, gas)?;
-                pc += 1;
-                (RECEIVE, 0, a, v, ZERO, 0)
-            }
+            I::Pay(a, v, 0) => (PAY, 0, a, v, ZERO, 0),
             I::Emit(a) => (EMIT, 0, a, ZERO, ZERO, 0),
             I::Stop => (STOP, 0, ZERO, ZERO, ZERO, 0),
             _ => anyhow::bail!("unsupported {ins:?}"),
         };
-        emit(
-            op,
-            d as usize,
-            a,
-            b,
-            c,
-            to,
-            if op == RECEIVE { 0 } else { gas },
-        )?;
+        emit(op, d as usize, a, b, c, to, gas)?;
         pc += 1;
     }
     pos.push(pc);
@@ -365,13 +352,12 @@ pub(super) fn run(
             };
             bits(&mut r[LIMITBITS..LIMITBITS + 5], count as u64);
             let mut fault = oog || missing;
-            let mut next = if (op == START && c.deposits.is_empty())
-                || (op == CREDIT && c.deposits.len() == 1)
-            {
-                5
-            } else {
-                pc + 1
-            };
+            let mut next =
+                if (op == START && c.deposits.is_empty()) || (op == IN && c.deposits.len() == 1) {
+                    3
+                } else {
+                    pc + 1
+                };
             let mut out = 0;
             let mut diff = 0;
             let mut carry = false;
@@ -417,9 +403,9 @@ pub(super) fn run(
                 HASH_OP => {
                     out = hash_op(t, a, b);
                 }
-                READ | WRITE | AREAD | AWRITE | IN | CREDIT | PAY | RECEIVE => {
-                    let transfer = op <= RECEIVE;
-                    let who = if matches!(op, IN | RECEIVE | AREAD | AWRITE) {
+                READ | WRITE | AREAD | AWRITE | IN | PAY => {
+                    let transfer = matches!(op, IN | PAY);
+                    let who = if matches!(op, IN | AREAD | AWRITE) {
                         c.sender
                     } else if transfer {
                         c.contract
@@ -431,8 +417,36 @@ pub(super) fn run(
                     store(&mut r, OLD, old);
                     let mut new = old;
                     if transfer {
-                        (diff, carry) = add(t, old, b, op == IN || op == PAY);
-                        fault |= carry || (op == PAY && (b == 0 || count == 16));
+                        (diff, carry) = add(t, old, b, true);
+                        let dest = if op == IN { c.contract } else { c.sender };
+                        let to = (0, dest, a);
+                        let before = if to == key {
+                            diff
+                        } else {
+                            *state.get(&to).unwrap_or(&0)
+                        };
+                        let (after, overflow) = add(t, before, b, false);
+                        store(&mut r, TO, before);
+                        store(&mut r, REM, after);
+                        r[CARRY + 9] = F::from_bool(overflow);
+                        fault |= carry || overflow || (op == PAY && (b == 0 || count == 16));
+                        let mut event = vec![F::ZERO; ledger::MEM];
+                        event[0] = F::ONE;
+                        event[2] = F::from_u32(dest);
+                        store(&mut event, 3, a);
+                        event[7] = r[1] * F::TWO + F::ONE;
+                        event[8] = r[2];
+                        store(&mut event, 10, before);
+                        store(&mut event, 14, after);
+                        t.memory.push(event);
+                        if to != key {
+                            journal.entry(to).or_insert(before);
+                            if after != 0 {
+                                state.insert(to, after);
+                            } else {
+                                state.remove(&to);
+                            }
+                        }
                         new = diff;
                         if op == PAY {
                             rec.payments.push((c.sender, a, b))
@@ -447,12 +461,15 @@ pub(super) fn run(
                     event[1] = F::from_u32(key.0);
                     event[2] = F::from_u32(key.1);
                     store(&mut event, 3, a);
-                    event[7] = r[1];
+                    event[7] = r[1] * F::TWO;
                     event[8] = r[2];
                     store(&mut event, 10, old);
                     store(&mut event, 14, new);
                     t.memory.push(event);
                     journal.entry(key).or_insert(old);
+                    if transfer && c.sender == c.contract {
+                        new = old;
+                    }
                     if new != 0 {
                         state.insert(key, new);
                     } else {
@@ -594,14 +611,14 @@ pub(super) fn cpu<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n: &
         }
     }
     bus(b, "rom", rom, on.into());
-    let transfer = op(IN) + op(CREDIT) + op(PAY) + op(RECEIVE);
+    let transfer = op(IN) + op(PAY);
     let storage = op(READ) + op(WRITE) + op(AREAD) + op(AWRITE);
     let read = op(READ) + op(AREAD);
     let write = op(WRITE) + op(AWRITE);
     let sub =
         op(SUB) + op(LT) + op(LE) + op(EQ) + op(MIN) + op(MAX) + op(ASSERT) + op(IN) + op(PAY);
     let wide = op(MULDIV) + op(MOD);
-    let add = sub.clone() + op(ADD_OP) + op(CREDIT) + op(RECEIVE);
+    let add = sub.clone() + op(ADD_OP);
     let carry = r[CARRY];
     let az = r[CARRY + 1];
     let eq = r[CARRY + 3];
@@ -623,9 +640,21 @@ pub(super) fn cpu<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n: &
     m.extend(ext::<AB>(&r[DIFF..REM]));
     m.push(carry.into());
     bus(b, "add", m, add);
+    let mut credit = vec![AB::Expr::ZERO];
+    credit.extend(ext::<AB>(&r[TO..CARRY]));
+    credit.extend(ext::<AB>(&r[Y..Z]));
+    credit.extend(ext::<AB>(&r[REM..TO]));
+    credit.push(e(CARRY + 9));
+    bus(b, "add", credit, transfer.clone());
+    let mut credit = vec![AB::Expr::ZERO, op(IN) * r[3] + op(PAY) * r[4]];
+    credit.extend(ext::<AB>(&r[X..Y]));
+    credit.extend([r[1] * F::TWO + F::ONE, e(2), e(8)]);
+    credit.extend(ext::<AB>(&r[TO..CARRY]));
+    credit.extend(ext::<AB>(&r[REM..TO]));
+    bus(b, "memory", credit, transfer.clone());
     let mut m = ext::<AB>(&r[X..RES]);
     m[8] += dz;
-    m.extend(ext::<AB>(&r[DIFF..CARRY]));
+    m.extend(ext::<AB>(&r[DIFF..TO]));
     m.push(carry.into());
     bus(b, "wide", m, wide.clone());
     let mut m = ext::<AB>(&r[X..Z]);
@@ -634,10 +663,10 @@ pub(super) fn cpu<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n: &
 
     let mut m = vec![
         storage.clone() * r[3],
-        (op(IN) + op(RECEIVE) + op(AREAD) + op(AWRITE)) * r[4] + (op(CREDIT) + op(PAY)) * r[3],
+        (op(IN) + op(AREAD) + op(AWRITE)) * r[4] + op(PAY) * r[3],
     ];
     m.extend(ext::<AB>(&r[X..Y]));
-    m.extend([e(1), e(2), e(8)]);
+    m.extend([r[1] * F::TWO, e(2), e(8)]);
     m.extend(ext::<AB>(&r[OLD..DIFF]));
     for j in 0..4 {
         m.push(
@@ -680,9 +709,15 @@ pub(super) fn cpu<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n: &
     let count = small::<AB>(b, &r[LIMITBITS..LIMITBITS + 5]);
     b.assert_eq(count, r[16] + op(EMIT) * (r[15] - r[16]));
     let full = r[LIMITBITS + 4];
-    let mut bad = (op(ADD_OP) + op(SUB) + op(CREDIT) + op(RECEIVE) + op(IN)) * carry;
+    let overflow = r[CARRY + 9];
+    b.assert_bool(overflow);
+    let mut bad = (op(ADD_OP) + op(SUB)) * carry + op(IN) * (carry + overflow - carry * overflow);
     bad += op(PAY)
-        * (AB::Expr::ONE - (AB::Expr::ONE - carry) * (AB::Expr::ONE - eq) * (AB::Expr::ONE - full));
+        * (AB::Expr::ONE
+            - (AB::Expr::ONE - carry)
+                * (AB::Expr::ONE - eq)
+                * (AB::Expr::ONE - full)
+                * (AB::Expr::ONE - overflow));
     bad += wide * (carry + dz - carry * dz);
     bad += op(ASSERT) * (AB::Expr::ONE - eq) + op(REQUIRE) * az + op(EMIT) * full;
     b.assert_eq(fault, on - (on - oog) * (on - missing) * (e(0) - bad));
@@ -699,8 +734,8 @@ pub(super) fn cpu<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n: &
         n[12],
         r[12]
             + F::ONE
-            + start * (r[11] - F::ONE) * (r[11] - f(2)) * F::TWO
-            + op(CREDIT) * r[11] * (AB::Expr::from_u8(2) - r[11]) * F::TWO
+            + start * (r[11] - F::ONE) * (r[11] - f(2))
+            + op(IN) * r[11] * (AB::Expr::from_u8(2) - r[11])
             + op(JUMP) * (AB::Expr::ONE - az) * (r[13] - r[12] - F::ONE),
     );
     tr.assert_eq(n[15], r[15] + op(EMIT));

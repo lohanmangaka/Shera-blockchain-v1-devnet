@@ -118,6 +118,7 @@ struct Table {
     kind: Kind,
     width: usize,
     pre: Option<RowMajorMatrix<F>>,
+    columns: usize,
     fixed: Vec<Row>,
 }
 impl Table {
@@ -126,6 +127,7 @@ impl Table {
             kind,
             width,
             pre: None,
+            columns: 0,
             fixed: vec![],
         }
     }
@@ -138,6 +140,7 @@ impl Table {
             kind: Kind::Public(name),
             width,
             pre: None,
+            columns: 0,
             fixed,
         }
     }
@@ -150,7 +153,7 @@ impl BaseAir<F> for Table {
         self.pre.clone()
     }
     fn preprocessed_width(&self) -> usize {
-        self.pre.as_ref().map_or(0, |m| m.width)
+        self.columns
     }
     fn num_periodic_columns(&self) -> usize {
         self.fixed.len()
@@ -188,3 +191,210 @@ impl<AB: AirBuilder<F = F> + InteractionBuilder> Air<AB> for Table {
         }
     }
 }
+
+use crate::types::{Id, hash};
+pub use alu::hash_key;
+pub use ledger::root;
+use std::collections::BTreeMap;
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct Batch {
+    pub post: Id,
+    pub delta: Delta,
+    pub receipts: Vec<Receipt>,
+    pub stark: Vec<u8>,
+}
+pub struct Registry {
+    image: Image,
+    data: ProverData<Config>,
+    digest: Id,
+}
+pub struct Verifier<'a> {
+    common: &'a p3_batch_stark::CommonData<Config>,
+    rom_bits: usize,
+    digest: Id,
+}
+struct Public {
+    headers: Vec<Row>,
+    effects: Vec<Row>,
+    state: Vec<Row>,
+}
+impl Public {
+    fn new(calls: &[Call], receipts: &[Receipt], delta: &Delta) -> Result<Self> {
+        let (headers, effects) = public(calls, receipts)?;
+        Ok(Self {
+            headers,
+            effects,
+            state: delta.rows(),
+        })
+    }
+    fn tables(&self) -> Vec<Table> {
+        let mut rom = Table::plain(Kind::Rom, 1);
+        rom.columns = ROM;
+        let mut byte = Table::plain(Kind::Bytes, 1);
+        byte.columns = 1;
+        vec![
+            Table::plain(Kind::Cpu, CPU),
+            Table::plain(Kind::Add, ADD),
+            Table::plain(Kind::Wide, WIDE),
+            Table::plain(Kind::Hash, HASH),
+            Table::plain(Kind::Memory, ledger::MEM),
+            byte,
+            rom,
+            Table::public("header", &self.headers, 57),
+            Table::public("effects", &self.effects, 13),
+            Table::public("state", &self.state, 15),
+        ]
+    }
+}
+fn scope(id: Id, ctx: Id, pre: Id, b: &Batch, calls: &[Call]) -> Result<Config> {
+    let data = crate::types::encode(&(calls, &b.receipts, &b.delta))?;
+    Ok(config(
+        &hash(
+            "Shera CPU v1 FRI4-39-16 Goldilocks cubic BLAKE3",
+            &[&id.0, &ctx.0, &pre.0, &b.post.0, &data],
+        )
+        .0,
+    ))
+}
+fn height(n: usize) -> usize {
+    n.next_power_of_two().max(8).ilog2() as usize
+}
+impl Registry {
+    /// Run on a deployment, never as part of verifying a call.
+    pub fn new(contracts: &BTreeMap<u32, Contract>) -> Result<Self> {
+        let image = Image::new(contracts)?;
+        ensure!(
+            (1..=65536).contains(&image.rows.len()),
+            "code segment limit"
+        );
+        let mut airs = Public {
+            headers: vec![],
+            effects: vec![],
+            state: vec![],
+        }
+        .tables();
+        airs[5].pre = Some(RowMajorMatrix::new((0..256).map(f).collect(), 1));
+        airs[6].pre = Some(matrix(&image.rows, ROM));
+        let mut sizes = vec![3; airs.len()];
+        sizes[5] = 8;
+        sizes[6] = height(image.rows.len());
+        let data = ProverData::from_airs_and_degrees(&config(&[]), &airs, &sizes)
+            .map_err(|e| anyhow!("{e:?}"))?;
+        let digest = crate::types::digest(
+            "Shera CPU ROM v1",
+            &data.common.preprocessed.as_ref().unwrap().commitment,
+        )?;
+        Ok(Self {
+            image,
+            data,
+            digest,
+        })
+    }
+    pub fn verifier(&self) -> Verifier<'_> {
+        Verifier {
+            common: &self.data.common,
+            rom_bits: height(self.image.rows.len()),
+            digest: self.digest,
+        }
+    }
+    pub fn digest(&self) -> Id {
+        self.digest
+    }
+    pub fn prove(&self, ctx: Id, pre: &Ledger, calls: &[Call]) -> Result<(Ledger, Batch)> {
+        let mut post = pre.clone();
+        let mut t = Tables::default();
+        let receipts = run(&mut t, &self.image, &mut post, calls)?;
+        let delta = ledger::finish(&mut t, pre, &post)?;
+        let mut batch = Batch {
+            post: root(&post),
+            delta,
+            receipts,
+            stark: vec![],
+        };
+        let public = Public::new(calls, &batch.receipts, &batch.delta)?;
+        let airs = public.tables();
+        let input = [
+            &t.cpu,
+            &t.add,
+            &t.wide,
+            &t.hash,
+            &t.memory,
+            &byte_counts(&t),
+            &t.freq,
+            &public.headers,
+            &public.effects,
+            &public.state,
+        ];
+        let traces = input
+            .iter()
+            .zip(&airs)
+            .map(|(rows, air)| matrix(rows, air.width))
+            .collect::<Vec<_>>();
+        #[cfg(test)]
+        eprintln!(
+            "SHAPE {:?}",
+            input
+                .iter()
+                .zip(&traces)
+                .map(|(r, m)| (r.len(), m.width, m.values.len()))
+                .collect::<Vec<_>>()
+        );
+        let instances = airs
+            .iter()
+            .zip(&traces)
+            .map(|(air, trace)| StarkInstance {
+                air,
+                trace,
+                public_values: vec![],
+            })
+            .collect::<Vec<_>>();
+        let proof = prove_batch(
+            &scope(self.digest, ctx, root(pre), &batch, calls)?,
+            &instances,
+            &self.data,
+        )
+        .map_err(|e| anyhow!("{e:?}"))?;
+        batch.stark = crate::types::encode(&proof)?;
+        Ok((post, batch))
+    }
+}
+impl Verifier<'_> {
+    pub fn verify(&self, ctx: Id, pre: Id, calls: &[Call], batch: &Batch) -> Result<()> {
+        ensure!(
+            batch.stark.len() <= 4 << 20
+                && batch.delta.entries.len() <= 65536
+                && batch.delta.frontier.len() <= 65536,
+            "proof budget"
+        );
+        batch.delta.check(pre, batch.post)?;
+        let public = Public::new(calls, &batch.receipts, &batch.delta)?;
+        let airs = public.tables();
+        let cfg = scope(self.digest, ctx, pre, batch, calls)?;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (proof, tail) = postcard::take_from_bytes::<BatchProof<Config>>(&batch.stark)?;
+            let d = &proof.degree_bits;
+            ensure!(
+                tail.is_empty() && d.len() == airs.len() && d.iter().all(|i| (3..=16).contains(i)),
+                "trace shape"
+            );
+            ensure!(
+                d[5..]
+                    == [
+                        8,
+                        self.rom_bits,
+                        height(public.headers.len()),
+                        height(public.effects.len()),
+                        height(public.state.len())
+                    ],
+                "statement shape"
+            );
+            verify_batch(&cfg, &airs, &proof, &vec![vec![]; airs.len()], self.common)
+                .map_err(|e| anyhow!("{e:?}"))
+        }))
+        .map_err(|_| anyhow!("malformed batch"))?
+    }
+}
+
+#[cfg(test)]
+mod tests;

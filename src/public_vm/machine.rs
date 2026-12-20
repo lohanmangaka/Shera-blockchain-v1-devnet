@@ -33,10 +33,9 @@ const ZERO: V = V::Imm(0);
 const REG: usize = 20 + OPS;
 const ENV: usize = REG + 64; // 8 arguments, 2 deposits
 const SEL: usize = ENV + 48;
-const SOURCES: usize = 29; // 16 registers, 12 input words, sender
+const SOURCES: usize = 12; // 16 registers, 12 input words, sender
 const DST: usize = SEL + 3 * SOURCES;
-const IMM: usize = DST + 16;
-const X: usize = IMM + 12;
+const X: usize = DST + 8;
 const Y: usize = X + 4;
 const Z: usize = Y + 4;
 const RES: usize = Z + 4;
@@ -44,8 +43,8 @@ const OLD: usize = RES + 4;
 const DIFF: usize = OLD + 4;
 const REM: usize = DIFF + 4;
 const CARRY: usize = REM + 4;
-const GASBITS: usize = CARRY + 10;
-const ARGBITS: usize = GASBITS + 32;
+pub(super) const GASBITS: usize = CARRY + 10;
+const ARGBITS: usize = GASBITS + 4;
 const LIMITBITS: usize = ARGBITS + 4;
 pub(super) const CPU: usize = LIMITBITS + 5;
 pub(super) const ROM: usize = 22;
@@ -320,11 +319,12 @@ pub(super) fn run(
                 store(&mut r, REG + 4 * j, x)
             }
             if instr.d != 0 {
-                r[DST + instr.d - 1] = F::ONE
+                r[DST + (instr.d - 1) / 4] = F::ONE;
+                r[DST + 4 + (instr.d - 1) % 4] = F::ONE
             }
             let [a, b, d] = std::array::from_fn(|j| {
                 let (i, k) = source(instr.src[j]);
-                store(&mut r, IMM + 4 * j, k);
+
                 let v = match i {
                     0 => k,
                     1..=16 => regs[i - 1],
@@ -332,7 +332,8 @@ pub(super) fn run(
                     _ => c.sender as u128,
                 };
                 if i > 0 {
-                    r[SEL + j * SOURCES + i - 1] = F::ONE
+                    r[SEL + j * SOURCES + (i - 1) / 7] = F::ONE;
+                    r[SEL + j * SOURCES + 5 + (i - 1) % 7] = F::ONE
                 }
                 store(&mut r, X + j * 4, v);
                 v
@@ -345,9 +346,9 @@ pub(super) fn run(
                 };
             let oog = gas > u64::from(c.gas);
             r[CARRY + 7] = F::from_bool(oog);
-            bits(
-                &mut r[GASBITS..GASBITS + 32],
-                (u64::from(c.gas).wrapping_sub(gas)) & 0xffff_ffff,
+            split(
+                &mut r[GASBITS..GASBITS + 4],
+                u128::from(u64::from(c.gas).wrapping_sub(gas) as u32),
             );
             gas = gas.min(u64::from(c.gas));
             r[7] = F::from_u64(gas);
@@ -364,7 +365,13 @@ pub(super) fn run(
             };
             bits(&mut r[LIMITBITS..LIMITBITS + 5], count as u64);
             let mut fault = oog || missing;
-            let mut next = pc + 1;
+            let mut next = if (op == START && c.deposits.is_empty())
+                || (op == CREDIT && c.deposits.len() == 1)
+            {
+                5
+            } else {
+                pc + 1
+            };
             let mut out = 0;
             let mut diff = 0;
             let mut carry = false;
@@ -547,43 +554,43 @@ pub(super) fn cpu<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n: &
     header.extend(ext::<AB>(&r[ENV..SEL]));
     bus(b, "header", header, start.into());
     let mut rom = vec![e(3), e(12)];
-    for selectors in [&r[20..REG], &r[DST..IMM]] {
-        let off = usize::from(selectors.len() == 16);
-        if off == 1 {
-            for &v in selectors {
-                b.assert_bool(v)
-            }
-            b.assert_bool(sum(selectors));
+    rom.push(r[20..REG].iter().enumerate().map(|(i, &v)| v * f(i)).sum());
+    // A selector is a pair of one-hot indices or two all-zero groups
+    // for a literal / absent destination. Both sums are constrained.
+    let mut index = |s: &[AB::Var], split: usize| {
+        for &v in s {
+            b.assert_bool(v)
         }
-        rom.push(
-            selectors
-                .iter()
-                .enumerate()
-                .map(|(i, &v)| v * f(i + off))
-                .sum(),
-        );
-    }
+        let (lo, hi) = s.split_at(split);
+        let used = sum(lo);
+        b.assert_bool(used.clone());
+        b.assert_eq(used.clone(), sum(hi));
+        let mut i = used;
+        for (j, &v) in lo.iter().enumerate() {
+            i += v * f(j * hi.len())
+        }
+        for (j, &v) in hi.iter().enumerate() {
+            i += v * f(j)
+        }
+        i
+    };
+    rom.push(index(&r[DST..X], 4));
     for i in [13, 14, 19] {
         rom.push(e(i))
     }
     for k in 0..3 {
         let s = &r[SEL + k * SOURCES..SEL + (k + 1) * SOURCES];
-        for &v in s {
-            b.assert_bool(v)
-        }
-        b.assert_bool(sum(s));
-        rom.push(s.iter().enumerate().map(|(i, &v)| v * f(i + 1)).sum());
+        rom.push(index(s, 5));
         for j in 0..4 {
-            let lit = r[IMM + k * 4 + j];
-            rom.push(lit.into());
-            let mut val: AB::Expr = lit.into();
+            let mut value = e(X + 4 * k + j);
             for i in 0..28 {
-                val += s[i] * r[REG + 4 * i + j]
+                value -= s[i / 7] * s[5 + i % 7] * r[REG + 4 * i + j]
             }
             if j == 0 {
-                val += s[28] * r[4]
+                value -= s[4] * s[5] * r[4]
             }
-            b.assert_eq(r[X + k * 4 + j], val)
+            // The residual is the committed literal, zero for other sources.
+            rom.push(value)
         }
     }
     bus(b, "rom", rom, on.into());
@@ -664,7 +671,8 @@ pub(super) fn cpu<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n: &
     let oog = r[CARRY + 7];
     let missing = r[CARRY + 8];
     let used = r[6] + r[14] + start * r[11] * F::from_u64(contract::DEPOSIT_GAS);
-    let gas_diff = small::<AB>(b, &r[GASBITS..GASBITS + 32]);
+    bytes(b, &r[GASBITS..GASBITS + 4], on);
+    let gas_diff = radix::<AB>(&r[GASBITS..GASBITS + 4]);
     b.assert_eq(r[5] - used.clone() + oog * F::from_u64(1 << 32), gas_diff);
     b.assert_eq(r[7], used.clone() + oog * (r[5] - used));
     let arg_diff = small::<AB>(b, &r[ARGBITS..ARGBITS + 4]);
@@ -689,14 +697,18 @@ pub(super) fn cpu<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n: &
     tr.assert_eq(n[6], r[7]);
     tr.assert_eq(
         n[12],
-        r[12] + F::ONE + op(JUMP) * (AB::Expr::ONE - az) * (r[13] - r[12] - F::ONE),
+        r[12]
+            + F::ONE
+            + start * (r[11] - F::ONE) * (r[11] - f(2)) * F::TWO
+            + op(CREDIT) * r[11] * (AB::Expr::from_u8(2) - r[11]) * F::TWO
+            + op(JUMP) * (AB::Expr::ONE - az) * (r[13] - r[12] - F::ONE),
     );
     tr.assert_eq(n[15], r[15] + op(EMIT));
     tr.assert_eq(n[16], r[16] + op(PAY));
     for i in 0..64 {
         tr.assert_eq(
             n[REG + i],
-            r[REG + i] + r[DST + i / 4] * (r[RES + i % 4] - r[REG + i]),
+            r[REG + i] + r[DST + i / 16] * r[DST + 4 + (i / 4) % 4] * (r[RES + i % 4] - r[REG + i]),
         );
     }
 }

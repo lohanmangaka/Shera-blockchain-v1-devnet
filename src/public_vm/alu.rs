@@ -13,7 +13,7 @@ use p3_goldilocks::{
 pub(super) fn inv(x: F) -> F {
     x.try_inverse().unwrap_or(F::ZERO)
 }
-fn radix<AB: AirBuilder<F = F>>(v: &[AB::Var]) -> AB::Expr {
+pub(super) fn radix<AB: AirBuilder<F = F>>(v: &[AB::Var]) -> AB::Expr {
     v.iter()
         .rev()
         .fold(AB::Expr::ZERO, |a, &x| a * F::from_u32(256) + x)
@@ -23,7 +23,7 @@ pub(super) fn bytes<AB: InteractionBuilder<F = F>>(b: &mut AB, v: &[AB::Var], on
         bus(b, "byte", vec![x.into()], on.into());
     }
 }
-fn split(r: &mut [F], x: u128) {
+pub(super) fn split(r: &mut [F], x: u128) {
     for (i, v) in r.iter_mut().enumerate() {
         *v = F::from_u8((x >> (8 * i)) as u8);
     }
@@ -269,6 +269,9 @@ pub(super) fn byte_counts(t: &Tables) -> Vec<Row> {
             counts[x.as_canonical_u64() as usize][0] += F::ONE
         }
     };
+    for r in &t.cpu {
+        count(&r[GASBITS..GASBITS + 4]);
+    }
     for r in &t.add {
         count(&r[10..26])
     }

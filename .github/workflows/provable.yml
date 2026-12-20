@@ -26,7 +26,8 @@ jobs:
       - run: cargo test --locked --release --test provable_vm -- --nocapture
       - name: Profile independently signed public blocks
         run: |
-          bin=$(find target/release/deps -name 'provable_vm-*' -type f -executable -printf '%T@ %p\n' | sort -nr | head -1 | cut -d ' ' -f2)
+          bin=$(cargo test --locked --release --test provable_vm --no-run --message-format=json | jq -r 'select(.target.name=="provable_vm" and .executable!=null) | .executable')
+          test -x "$bin"
           python3 scripts/provable_bench.py "$bin"
       - uses: actions/upload-artifact@v4
         with:

@@ -53,5 +53,10 @@ fn sample(n: usize) -> Result<()> {
 }
 #[test]
 fn one_swap() -> Result<()> {
-    sample(1)
+    sample(
+        std::env::var("SHERA_CALLS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1),
+    )
 }

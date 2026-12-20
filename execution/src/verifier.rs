@@ -34,6 +34,14 @@ fn check_encoded(
         .verify(&claim, &proof)
         .map_err(|e| anyhow!("{e:?}"))?;
     ensure!(result.is_complete(), "outstanding proof work");
+    ensure!(
+        result
+            .vm_security_parameters()
+            .instance_shape
+            .log_max_height
+            <= MAX_LOG_HEIGHT,
+        "execution exceeds edge trace limit"
+    );
     let bits = result.vm_security_parameters().conjectured_security_level();
     ensure!(bits >= 96, "below research profile");
     Ok(bits)
@@ -151,7 +159,8 @@ pub(crate) fn outputs(
 }
 
 pub const MAX_BATCH: usize = 936;
-pub const GROUP: usize = 4;
+pub const GROUP: usize = 6;
+pub const MAX_LOG_HEIGHT: u32 = 15;
 
 #[derive(Clone)]
 pub struct Segment {

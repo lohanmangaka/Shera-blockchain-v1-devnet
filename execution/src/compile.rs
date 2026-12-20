@@ -32,7 +32,6 @@ const NP: usize = 164;
 const KEY: usize = 165;
 const VALUE: usize = 166;
 const TAG: usize = 167;
-const FOUND: usize = 168;
 const SRC: usize = 169;
 const DST: usize = 170;
 const ASSET: usize = 171;
@@ -240,8 +239,6 @@ impl Emit {
         if let Some(v) = value {
             self.read(v)?;
             self.store(VALUE)
-        } else {
-            self.init(VALUE, 0)
         }
         self.get(ID);
         match owner {
@@ -252,11 +249,11 @@ impl Emit {
             }
         }
         self.set(TAG);
-        self.assign(FOUND, 0);
+        // A hit skips the suffix. A store uses the first matching or
+        // empty slot. Empty slots are a suffix by construction at genesis
+        // and the program never deletes a tag.
         for k in 0..SLOTS {
             let loc = BAL + 3 * k;
-            self.get(FOUND);
-            self.op("eq.0 if.true");
             self.get(loc);
             self.get(TAG);
             self.op("eq");
@@ -268,7 +265,6 @@ impl Emit {
                 self.op("eq.0 or")
             }
             self.op("if.true");
-            self.assign(FOUND, 1);
             if value.is_some() {
                 self.get(TAG);
                 self.set(loc);
@@ -277,13 +273,17 @@ impl Emit {
             } else {
                 self.copy(loc + 2, VALUE)
             }
-            self.op("end end");
+            self.op("else");
         }
         if value.is_some() {
-            self.get(FOUND);
-            self.op("not");
-            self.fault()
+            self.fail()
         } else {
+            self.init(VALUE, 0)
+        }
+        for _ in 0..SLOTS {
+            self.op("end")
+        }
+        if value.is_none() {
             self.load(VALUE)
         }
         Ok(())
@@ -465,14 +465,11 @@ impl Emit {
         self.store(h)
     }
     fn enter(&mut self) {
-        for i in REG..REG + 16 {
-            self.init(i, 0)
+        self.op("padw");
+        for i in (REG..REG + 16).chain(RETURN..RETURN + if self.depth > 0 { 8 } else { 0 }) {
+            self.op(format!("mem_storew_le.{}", 4 * i))
         }
-        if self.depth > 0 {
-            for i in RETURN..RETURN + 8 {
-                self.init(i, 0)
-            }
-        }
+        self.op("dropw");
         self.assign(NE, 0);
         self.assign(NP, 0);
         self.init(EVENT, EVENT_TAG);
@@ -592,12 +589,12 @@ impl Emit {
         }
         self.assign(OK, 1);
         self.init(PAY, PAY_TAG);
-        self.assign(GAS, 21000);
+        self.assign(GAS, crt_zkvm::contract::INVOKE_GAS as usize);
         for d in [DEP, DEP + 2] {
             self.get(d);
             self.op("neq.0 if.true");
             self.get(GAS);
-            self.op("add.2500");
+            self.op(format!("add.{}", crt_zkvm::contract::DEPOSIT_GAS));
             self.set(GAS);
             self.op("end");
         }

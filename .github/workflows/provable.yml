@@ -39,9 +39,9 @@ jobs:
       - name: One CPU, one test thread
         run: |
           cpu=$(python3 -c "import os;print(min(os.sched_getaffinity(0)))")
-          for bench in swap_edge swaps_two swaps_four; do
+          for bench in swap_edge swaps_two swaps_four swaps_five; do
             taskset -c "$cpu" cargo test --release --locked --lib "tests::$bench" -- --exact --nocapture --test-threads=1
           done
       - name: Public VM tests
-        run: cargo test --release --locked -- --test-threads=1 --skip swap_edge --skip swaps_two --skip swaps_four
+        run: cargo test --release --locked -- --test-threads=1 --skip swap_edge --skip swaps_two --skip swaps_four --skip swaps_five
       - run: cargo clippy --release --locked --all-targets -- -D warnings

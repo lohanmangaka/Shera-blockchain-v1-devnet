@@ -35,7 +35,7 @@ pub(crate) fn witness(
     FastProcessor::new_with_options(
         inputs,
         a,
-        ExecutionOptions::new(Some(65536), 4096, 4096)
+        ExecutionOptions::new(Some(1 << crate::verifier::MAX_LOG_HEIGHT), 4096, 4096)
             .map_err(|e| anyhow!("{e:?}"))?
             .with_overlapped_trace_build(false),
     )

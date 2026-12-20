@@ -53,6 +53,10 @@ fn swaps_two() -> Result<()> {
 fn swaps_four() -> Result<()> {
     bench(4)
 }
+#[test]
+fn swaps_five() -> Result<()> {
+    bench(5)
+}
 fn bench(n: usize) -> Result<()> {
     let code = [contract::compile(AMM)?];
     let state = pool(&code)?;
@@ -123,17 +127,21 @@ fn differential(src: &[&str], mut state: State, calls: &[Call]) -> Result<(State
         .map(|s| contract::compile(s))
         .collect::<Result<Vec<_>>>()?;
     let p = compile::build(&code)?;
-    let ctx = Context {
-        chain: Id([3; 32]),
-        image: p.hash(),
-        pre: state.root(),
-        height: 2,
-        time: 3,
-    };
-    let w = prover::witness(&p, ctx, &state, calls)?;
-    let receipts = native::execute(&code, &mut state, calls, 2, 3)?;
-    let expected = verifier::outputs(ctx.pre, calls, state.root(), &receipts)?;
-    assert_eq!(*w.claim().stack_outputs(), expected, "{receipts:?}");
+    let mut receipts = vec![];
+    for slice in calls.chunks(3) {
+        let ctx = Context {
+            chain: Id([3; 32]),
+            image: p.hash(),
+            pre: state.root(),
+            height: 2,
+            time: 3,
+        };
+        let w = prover::witness(&p, ctx, &state, slice)?;
+        let out = native::execute(&code, &mut state, slice, 2, 3)?;
+        let expected = verifier::outputs(ctx.pre, slice, state.root(), &out)?;
+        assert_eq!(*w.claim().stack_outputs(), expected, "{out:?}");
+        receipts.extend(out);
+    }
     Ok((state, receipts))
 }
 
@@ -324,5 +332,37 @@ fn public_chain_and_adversarial_claims() -> Result<()> {
     chain.deploy(&d)?;
     assert_eq!(chain.context(1, 3)?.pre, State::default().root());
     assert_eq!(chain.context(0, 3)?.pre, post.root());
+    Ok(())
+}
+
+#[test]
+fn arithmetic_and_journal_boundaries() -> Result<()> {
+    let code = "ADD r0 arg0 arg1\nSUB r1 arg0 arg1\nMUL r2 arg0 arg1\nDIV r3 r2 arg1\nMOD r4 arg0 arg1\nEMIT r0\nEMIT r1\nEMIT r2\nEMIT r3\nEMIT r4\nHALT";
+    let pairs = [
+        (17, 3),
+        (u128::MAX, 1),
+        (1, 2),
+        (1, 0),
+        (1 << 97, 1 << 32),
+        (1 << 96, 13),
+        (1 << 64, 1 << 60),
+    ];
+    let calls = pairs
+        .into_iter()
+        .map(|(a, b)| invoke(2, vec![a, b]))
+        .collect::<Vec<_>>();
+    let (_, out) = differential(&[code], State::default(), &calls)?;
+    assert_eq!(out[0].events, [20, 14, 51, 17, 2]);
+    assert!(out[1..5].iter().all(|r| !r.ok));
+    assert!(out[5..].iter().all(|r| r.ok));
+    let code = "ASTORE 0 arg0 arg1\nALOAD r0 0 arg0\nEMIT r0\nHALT";
+    let calls = (0..=SLOTS)
+        .map(|i| invoke(2, vec![i as u128, u128::MAX - i as u128]))
+        .collect::<Vec<_>>();
+    let (s, r) = differential(&[code], State::default(), &calls)?;
+    assert!(!r[SLOTS].ok);
+    assert_eq!(s.lookup(2, Some(0), 0), u128::MAX);
+    let (_, r) = differential(&[code], s, &[invoke(2, vec![0, 100])])?;
+    assert_eq!(r[0].events, [100]);
     Ok(())
 }

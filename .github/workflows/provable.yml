@@ -31,4 +31,5 @@ jobs:
         with:
           name: execution-lock
           path: execution/Cargo.lock
+      - run: cargo test --release --locked --no-run
       - run: cargo test --release --locked -- --nocapture

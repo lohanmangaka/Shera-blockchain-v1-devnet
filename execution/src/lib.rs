@@ -13,7 +13,7 @@ mod tests {
         let p = Assembler::default()
             .assemble_program(
                 "shera",
-                "begin adv_push.1 mem_store.0 mem_load.0 push.5 add swap drop end",
+                "begin adv_push mem_store.0 mem_load.0 push.5 add swap drop end",
             )
             .unwrap()
             .unwrap_program();

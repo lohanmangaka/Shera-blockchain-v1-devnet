@@ -6,10 +6,10 @@ Branch research/provable-vm from f5e6707. All builds, tests, clippy and profilin
 
 The verifier may read public commitments and signed calls. It must never enter the interpreter, construct an instruction tape, or verify a trie path for each access. The earlier Plonky3 implementation in ledger/vm is only an arithmetic baseline. 2c62aca passed ARM64 run 50574755417. Its 58 real swaps cost 48.833 ms proving, 6.748 ms verifying, and 3.074 ms replaying. 065e669 packed arithmetic comparisons (run 50575111207). Neither solves execution verification.
 
-## New design
+## Current implementation plan
 
-Use a transparent universal machine STARK with a program commitment fixed at deployment. Compile the forward-only contract instruction set and a common state-transition driver to Miden VM. One registry image dispatches all its contracts, including nested calls. Prove the batch loop, code, register/gas flow, rollback, balance and storage changes and receipt emission. Hash the pre-state, ordered public calls, post-state and ordered receipts inside the guest. The verifier gets a pinned image digest and public roots. It must never load the compiler or any state witness. Signatures remain a separate native check.
+Execution is isolated in execution/. The first Miden job 50575626749 exposed a syntax mismatch in 5494b40. Miden 0.36.7 takes adv_push without an immediate. The lockfile came from that run.
 
-Use a new bounded edge genesis, checked 32-bit quantities, a deterministic compact state table and a single-threaded CPU prover. This changes the state format and needs independent review. Test against native execution and benchmark growing batches in fresh ARM64 processes. No execution proving claim until all public commitments and the no-replay test pass. The composition is unreviewed math.
+Full u128 words and 256-bit MULDIV intermediates are required. 32-bit limbs are only an encoding. Use a transparent STARK over a common machine. Commit code at deployment, with the authenticated registry digest in the parent state. A deterministic deployment transition accepts anyone’s valid source and recomputes the new commitment on validators at deployment only. A block prover cannot choose this commitment. Contract execution verification consumes public claims and a proof, without code or a state witness. Wallet signatures stay separate.
 
-Next checkpoint: isolate the execution prover and establish an ARM64 guest smoke test, then connect the contracts, native reference and benchmark.
+First measure one signed swap, the proof and a CPU-only memory budget before scaling. If one large Miden trace cannot fit on an edge device, use a compact execution AIR. Report native replay, committed cells, peak RSS, serialized proof and verification separately. Test wrong branch, gas, code, state, proof and receipt. All new composition is unreviewed math. No full execution claim until those checks pass.

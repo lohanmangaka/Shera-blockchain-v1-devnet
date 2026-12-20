@@ -507,16 +507,9 @@ impl Catalog {
             ..Window::default()
         };
         let receipts = self.apply(calls, None, &mut state)?;
-        let mut post = pre.clone();
-        for (&key, &value) in &state.values {
-            if *pre.get(&key).unwrap_or(&0) != value {
-                post.insert(key, value)
-            }
-        }
-        let delta = Delta::new(pre, &post, state.values.into_keys().collect()).ok()?;
+        let (post, delta) = Delta::from_values(pre, state.values).ok()?;
         let before = root(pre);
         let after = root(&post);
-        delta.check(before, after).ok()?;
         let binding = bind(id, ctx, before, after, calls, &receipts, &delta).ok()?;
         Some((
             post,

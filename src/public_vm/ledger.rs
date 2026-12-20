@@ -80,6 +80,57 @@ impl Tree {
             }),
         }
     }
+    // Walk the union of a trusted Patricia tree and a sorted change set.
+    // Every visited branch is rebuilt at most once. A subtree with no
+    // intersecting prefix is shared with the parent and emitted unchanged.
+    fn patch(
+        old: Option<&Arc<Self>>,
+        entries: &[(Key, u128, u128)],
+        frontier: &mut Vec<Node>,
+    ) -> Result<Option<Arc<Self>>> {
+        let Some(&(first, prior, value)) = entries.first() else {
+            if let Some(node) = old {
+                frontier.push(node.node.clone())
+            }
+            return Ok(old.cloned());
+        };
+        let last = entries[entries.len() - 1].0;
+        let lo = old.map_or(first, |t| t.node.lo.min(first));
+        let hi = old.map_or(last, |t| t.node.hi.max(last));
+        if lo == hi {
+            let stored = match old {
+                Some(t) => match t.body {
+                    Body::Value(x) => x,
+                    Body::Fork(..) => return Err(anyhow!("invalid leaf")),
+                },
+                None => 0,
+            };
+            ensure!(stored == prior, "incorrect previous value");
+            return Ok(if prior == value {
+                old.cloned()
+            } else if value == 0 {
+                None
+            } else {
+                Some(Self::leaf(lo, value))
+            });
+        }
+        let depth = common(lo, hi);
+        let mid = entries.partition_point(|e| !right(e.0, depth));
+        let (left, right_tree) = match old {
+            Some(t) => match &t.body {
+                Body::Fork(d, l, r) if *d == depth => (Some(l), Some(r)),
+                _ if right(t.node.lo, depth) => (None, Some(t)),
+                _ => (Some(t), None),
+            },
+            None => (None, None),
+        };
+        let lhs = Self::patch(left, &entries[..mid], frontier)?;
+        let rhs = Self::patch(right_tree, &entries[mid..], frontier)?;
+        Ok(match (lhs, rhs) {
+            (Some(l), Some(r)) => Some(Self::fork(depth, l, r)),
+            (l, r) => l.or(r),
+        })
+    }
     fn collect(&self, keys: &BTreeSet<Key>, out: &mut Vec<Node>) {
         // Also open a branch for insertion *outside* its old endpoints
         // when the new key shares that branch's prefix.
@@ -158,7 +209,7 @@ pub struct Receipt {
     pub events: Vec<u128>,
     pub payments: Vec<(u32, u128, u128)>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Node {
     lo: Key,
     hi: Key,
@@ -229,6 +280,34 @@ pub struct Delta {
     frontier: Vec<Node>,
 }
 impl Delta {
+    pub(super) fn from_values(pre: &Ledger, values: BTreeMap<Key, u128>) -> Result<(Ledger, Self)> {
+        let mut frontier = vec![];
+        let entries = values
+            .into_iter()
+            .map(|(k, v)| (k, *pre.get(&k).unwrap_or(&0), v))
+            .collect::<Vec<_>>();
+        let post = Ledger(Tree::patch(pre.0.as_ref(), &entries, &mut frontier)?);
+        ensure!(
+            frontier.len() <= 65536 && entries.len() <= MAX_CPU * 2,
+            "state proof too large"
+        );
+        Ok((post, Self { entries, frontier }))
+    }
+
+    /// Full-state validators authenticate each old value and every omitted
+    /// subtree against their local snapshot. Root-only peers use check().
+    pub(super) fn apply(&self, pre: &Ledger) -> Result<Ledger> {
+        self.validate_entries()?;
+        let mut canonical = Vec::new();
+        let post = Ledger(Tree::patch(pre.0.as_ref(), &self.entries, &mut canonical)?);
+        // A root-only peer also accepts a valid, less compact opening of
+        // the same subtrees. Retain identical acceptance for that encoding.
+        if self.frontier != canonical {
+            self.check(root(pre), root(&post))?;
+        }
+        Ok(post)
+    }
+
     pub(super) fn new(pre: &Ledger, post: &Ledger, keys: BTreeSet<Key>) -> Result<Self> {
         let mut frontier = vec![];
         if let Some(t) = &pre.0 {
@@ -240,23 +319,29 @@ impl Delta {
             .collect();
         Ok(Self { entries, frontier })
     }
-    pub(super) fn check(&self, pre: Id, post: Id) -> Result<()> {
+    fn validate_entries(&self) -> Result<()> {
         ensure!(self.frontier.len() <= 65536, "frontier too large");
         ensure!(
             self.entries.windows(2).all(|w| w[0].0 < w[1].0),
             "state rows out of order"
         );
-        let mut keys = BTreeSet::new();
         for &(k, old, new) in &self.entries {
             ensure!(
                 k.0 != u32::MAX || (old == new && old <= u64::MAX as u128),
                 "invalid read-only cell"
             );
-            ensure!(keys.insert(k), "duplicate key")
         }
+        Ok(())
+    }
+    pub(super) fn check(&self, pre: Id, post: Id) -> Result<()> {
+        self.validate_entries()?;
         for n in &self.frontier {
             ensure!(
-                n.lo <= n.hi && keys.range(n.lo..=n.hi).next().is_none(),
+                n.lo <= n.hi
+                    && self
+                        .entries
+                        .get(self.entries.partition_point(|entry| entry.0 < n.lo))
+                        .is_none_or(|entry| entry.0 > n.hi),
                 "hidden key"
             )
         }
@@ -376,6 +461,45 @@ pub(super) fn memory<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_patch_matches_sequential_insertion_and_frontier() -> Result<()> {
+        let mut s = Ledger::new();
+        let mut seed = 19u128;
+        for epoch in 0..40 {
+            let mut updates = BTreeMap::new();
+            for j in 0..(epoch * 3) {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let key = match j % 3 {
+                    0 => (1, 0, seed % 63),
+                    1 => (0, (seed % 23) as u32, seed % 5),
+                    _ => (1, 0, seed),
+                };
+                updates.insert(key, if seed & 3 == 0 { 0 } else { seed });
+            }
+            let mut next = s.clone();
+            for (&k, &v) in &updates {
+                next.insert(k, v)
+            }
+            let expected = Delta::new(&s, &next, updates.keys().copied().collect())?;
+            let (actual, mut delta) = Delta::from_values(&s, updates)?;
+            assert_eq!(delta.frontier, expected.frontier);
+            assert_eq!(delta.entries, expected.entries);
+            assert_eq!(root(&actual), root(&next));
+            delta.check(root(&s), root(&next))?;
+            assert_eq!(root(&delta.apply(&s)?), root(&next));
+            if let Some(first) = delta.entries.first_mut() {
+                first.1 ^= 1;
+                assert!(delta.apply(&s).is_err());
+            }
+            s = next;
+        }
+        let changes = BTreeMap::from([((1, 0, 0), 1), ((1, 0, 1), 2)]);
+        let (s, _) = Delta::from_values(&Ledger::new(), changes)?;
+        let (s, d) = Delta::from_values(&s, BTreeMap::from([((1, 0, 0), 0), ((1, 0, 1), 0)]))?;
+        assert_eq!(root(&s), root(&Ledger::new()));
+        assert!(d.frontier.is_empty());
+        Ok(())
+    }
     #[test]
     fn sparse_changes_reuse_old_subtrees() -> Result<()> {
         let mut s = Ledger::new();

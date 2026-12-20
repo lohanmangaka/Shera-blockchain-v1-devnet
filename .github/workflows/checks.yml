@@ -4,7 +4,6 @@ on:
   pull_request:
 jobs:
   validate:
-    if: "!contains(github.event.head_commit.message, '[air-only]')"
     strategy:
       matrix:
         runner: [ubuntu-latest, ubuntu-24.04-arm]

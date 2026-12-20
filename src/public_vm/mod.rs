@@ -584,13 +584,22 @@ impl<D: std::borrow::Borrow<Common>> Verifier<D> {
     /// Check execution alone. This deliberately requires neither state nor code.
     /// Call signatures separately unless authorization was already checked.
     pub fn verify(&self, ctx: Context, pre: Id, calls: &[Call], batch: &Batch) -> Result<()> {
+        self.check_size(calls, batch)?;
+        batch.delta.check(pre, batch.post)?;
+        self.verify_relation(ctx, pre, calls, batch)
+    }
+
+    fn check_size(&self, calls: &[Call], batch: &Batch) -> Result<()> {
         ensure!(
             (1..=1024).contains(&calls.len())
                 && calls.len() == batch.receipts.len()
                 && batch.delta.entries.len() <= MAX_CPU * 2,
             "proof budget"
         );
-        batch.delta.check(pre, batch.post)?;
+        Ok(())
+    }
+
+    fn verify_relation(&self, ctx: Context, pre: Id, calls: &[Call], batch: &Batch) -> Result<()> {
         let stark = match &batch.proof {
             Proof::Receipts(tag) => {
                 return self
@@ -657,14 +666,10 @@ impl<D: std::borrow::Borrow<Common>> Verifier<D> {
         calls: &[Call],
         batch: &Batch,
     ) -> Result<()> {
-        self.verify(ctx, root(state), calls, batch)?;
-        let mut post = state.clone();
-        for &(k, old, new) in &batch.delta.entries {
-            if old != new {
-                post.insert(k, new)
-            }
-        }
+        self.check_size(calls, batch)?;
+        let post = batch.delta.apply(state)?;
         ensure!(root(&post) == batch.post, "inconsistent update");
+        self.verify_relation(ctx, root(state), calls, batch)?;
         *state = post;
         Ok(())
     }

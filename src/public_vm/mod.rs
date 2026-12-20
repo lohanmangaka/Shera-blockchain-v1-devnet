@@ -274,10 +274,17 @@ impl Context {
         .map(F::from_u32)
     }
 }
+/// All values are public. A rejected call has no events, so provide its
+/// checked quotient here when a bound depends on it.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct ReceiptProof {
+    pub statement: Id,
+    pub rejected_quotients: Vec<u128>,
+}
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub enum Proof {
     /// Deterministic public constraints. The digest binds the statement.
-    Receipts(Id),
+    Receipts(ReceiptProof),
     /// General CPU proof, including faults and nested calls.
     Stark(Vec<u8>),
 }
@@ -606,7 +613,7 @@ impl<D: std::borrow::Borrow<Common>> Verifier<D> {
             Proof::Receipts(tag) => {
                 return self
                     .catalog
-                    .verify(self.digest, ctx, pre, calls, batch, *tag);
+                    .verify(self.digest, ctx, pre, calls, batch, tag);
             }
             Proof::Stark(s) => s,
         };

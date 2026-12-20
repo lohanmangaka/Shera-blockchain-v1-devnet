@@ -108,6 +108,13 @@ impl Builder {
         self.plan.guards.push(Guard::Fits(n));
         Some(Value::Number(n))
     }
+    fn require(&mut self, check: Requirement) {
+        let before_effects = self.plan.payment.is_none()
+            && self.plan.slots.iter().all(|(_, change)| change.is_none());
+        self.plan
+            .limits
+            .push((check, before_effects.then_some(self.plan.gas)));
+    }
     fn lower(&mut self, ins: &I) -> Option<()> {
         match *ins {
             I::Load(d, a) => self.regs[d as usize] = self.read(a)?,
@@ -145,10 +152,14 @@ impl Builder {
             }
             I::Require(a) => {
                 let g = match self.read(a)? {
+                    Value::Number(Linear(t @ Term(Source::Amount | Source::Quote, _), None)) => {
+                        self.require(Requirement::Nonzero(t));
+                        return Some(());
+                    }
                     Value::Number(x) => Guard::Positive(x),
                     Value::Predicate(g) => g,
                     Value::Limit(j, op, t) => {
-                        self.plan.limits.push((j, op, t));
+                        self.require(Requirement::Compare(j, op, t));
                         return Some(());
                     }
                     _ => return None,

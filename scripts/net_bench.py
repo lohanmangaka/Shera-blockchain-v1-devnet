@@ -276,7 +276,7 @@ def bench(args):
                 for start in range(0, len(ids), 500):
                     part = json.dumps(ids[start:start + 500]).encode()
                     receipts += observer.request("POST", "receipts", part)
-                return receipts if all(receipts) else None
+                return receipts if len(receipts) == len(ids) and all(receipts) else None
             receipts = wait_until(done, timeout, what)
             failed = [r for r in receipts if r["status"] != "Success"]
             if failed:
@@ -289,18 +289,43 @@ def bench(args):
             senders = [arg for signer in signers for arg in ("--from", signer)]
             return json.loads(cli(*client_args, "send-batch", path, *senders, *delivery))
 
+        def prepare(name, transfers, signers, label):
+            # During setup, a lost response must never cause the faucet or
+            # wallets to sign another order. Retry the identical bytes, and
+            # require successful finalization of every original identifier.
+            path = state / f"{name}-signed.json"
+            ids = sign_transfers(name, transfers, signers, "--out", path, "--encoded")
+            encoded = json.loads(path.read_text())
+            if len(encoded) != len(transfers) or len(ids) != len(transfers):
+                raise RuntimeError(f"incomplete {name} signatures")
+            body = varint(len(ids)) + b"".join(bytes.fromhex(h) for h in encoded)
+
+            def submit_setup():
+                try:
+                    accepted = observer.request("POST", "submit-batch", body, canonical=True)
+                except RequestError as error:
+                    # A retry after finalization can encounter a spent nonce.
+                    receipts = observer.request("POST", "receipts", json.dumps(ids).encode())
+                    if len(receipts) == len(ids) and all(receipts):
+                        return True
+                    raise RuntimeError(f"{name} submission rejected: {error}") from error
+                if accepted != ids:
+                    raise RuntimeError(f"peer returned different {name} transaction IDs")
+                return True
+
+            wait_until(submit_setup, 60, f"{name} submission")
+            finalize(ids, label)
+
         names = [f"sender-{k:03d}" for k in range(args.senders)]
         addresses = [json.loads(cli(*client_args, "wallet", "create", "--name", name))["address"]
                      for name in names]
         sink = json.loads(cli(*client_args, "wallet", "create", "--name", "sink"))["address"]
-        funding = sign_transfers("funding", [{"to": a, "amount": "1000"} for a in addresses],
-                                 ["faucet"], "--peer", peers[0])
-        finalize(funding, "funding transfers")
+        prepare("funding", [{"to": a, "amount": "1000"} for a in addresses],
+                ["faucet"], "funding transfers")
         # One transfer from each sender registers its key, so the measured
         # transfers carry signatures but no public keys.
-        warmup = sign_transfers("warmup", [{"signer": k, "to": sink, "amount": "0.001"}
-                                           for k in range(args.senders)], names, "--peer", peers[0])
-        finalize(warmup, "key registration transfers")
+        prepare("warmup", [{"signer": k, "to": sink, "amount": "0.001"}
+                           for k in range(args.senders)], names, "key registration transfers")
 
         total = max(1, round(args.tps * args.seconds))
         transfers = [{"signer": j % args.senders, "to": sink, "amount": "0.000001"} for j in range(total)]

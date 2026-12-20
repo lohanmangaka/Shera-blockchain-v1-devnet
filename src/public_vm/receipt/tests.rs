@@ -56,15 +56,18 @@ fn check(registry: &Registry, pre: &Ledger, calls: &[Call]) -> Result<Batch> {
 }
 
 fn rebind(id: Id, pre: &Ledger, calls: &[Call], b: &mut Batch) -> Result<()> {
-    b.proof = Proof::Receipts(bind(
+    let Proof::Receipts(proof) = &mut b.proof else {
+        panic!("expected receipt certificate")
+    };
+    proof.statement = bind(
         id,
         CTX,
         root(pre),
         b.post,
         calls,
-        &b.receipts,
+        (&b.receipts, &proof.rejected_quotients),
         &b.delta,
-    )?);
+    )?;
     Ok(())
 }
 
@@ -149,7 +152,10 @@ fn forged_public_statement_even_with_a_new_digest() -> Result<()> {
             .verify(CTX, root(&s), &calls, &forged)
             .is_err()
     );
-    forged.proof = Proof::Receipts(Id([0; 32]));
+    forged.proof = Proof::Receipts(ReceiptProof {
+        statement: Id([0; 32]),
+        rejected_quotients: vec![],
+    });
     assert!(verify(&calls, &forged).is_err());
     Ok(())
 }
@@ -355,7 +361,7 @@ fn profile() -> Result<()> {
 fn one_failure_does_not_expand_the_surrounding_block() -> Result<()> {
     let (r, pre) = pool(1, 1)?;
     let mut calls = vec![call(1, vec![1, 2, 1], vec![(1, 100)]); 936];
-    calls[467].args[2] = u128::MAX;
+    calls[467].gas = 24000;
     let mut reference = pre.clone();
     let expected = native::execute(&r.programs, &mut reference, CTX, &calls)?;
     assert_eq!(expected.iter().filter(|x| !x.ok).count(), 1);
@@ -436,5 +442,140 @@ fn one_failure_does_not_expand_the_surrounding_block() -> Result<()> {
     )?;
     assert_eq!(root(&s), root(&reference));
     assert_eq!(ENTERED.with(|n| n.get()), 0);
+    Ok(())
+}
+
+#[test]
+fn guard_rejection_is_a_checked_noop_inside_a_successful_group() -> Result<()> {
+    let (r, pre) = pool(1, 1)?;
+    let mut calls = vec![call(1, vec![1, 2, 1], vec![(1, 100)]); 936];
+    let pos = 467;
+    calls[pos].args[2] = u128::MAX;
+    let original = check(&r, &pre, &calls)?;
+    let rejected = &original.receipts[pos];
+    assert!(!rejected.ok && rejected.events.is_empty() && rejected.payments.is_empty());
+    let before = root(&pre);
+    let v = r.verifier();
+    for fault in 0..8 {
+        let mut batch = original.clone();
+        let mut cs = calls.clone();
+        let Proof::Receipts(p) = &mut batch.proof else {
+            panic!("unexpected backend")
+        };
+        assert_eq!(p.rejected_quotients.len(), 1);
+        match fault {
+            0 => p.rejected_quotients[0] += 1,
+            1 => p.rejected_quotients.clear(),
+            2 => p.rejected_quotients.push(1),
+            3 => batch.receipts[pos].gas -= 1,
+            4 => batch.receipts[pos].events.push(1),
+            5 => batch.receipts[pos].payments.push((USER, 2, 1)),
+            6 => cs[pos].args[2] = 1,
+            _ => cs[pos].gas = rejected.gas - 1,
+        }
+        rebind(r.digest(), &pre, &cs, &mut batch)?;
+        assert!(
+            v.verify(CTX, before, &cs, &batch).is_err(),
+            "rejection fault {fault}"
+        );
+    }
+
+    let mut proves = vec![];
+    let mut verifies = vec![];
+    let mut bytes = 0;
+    ENTERED.with(|n| n.set(0));
+    for _ in 0..11 {
+        let start = std::time::Instant::now();
+        let (post, proof) = r.prove_block(CTX, &pre, &calls)?;
+        proves.push(start.elapsed().as_nanos());
+        assert_eq!(proof.segments.len(), 1);
+        assert_eq!(root(&post), original.post);
+        assert_eq!(proof.segments[0].receipts, original.receipts);
+        let start = std::time::Instant::now();
+        v.verify_block(CTX, before, &calls, &proof)?;
+        verifies.push(start.elapsed().as_nanos());
+        bytes = crate::types::encode(&proof)?.len();
+    }
+    proves.sort_unstable();
+    verifies.sort_unstable();
+    assert_eq!(ENTERED.with(|n| n.get()), 0);
+    println!(
+        "RECEIPT guards=1 n=936 prove_ns={} verify_ns={} block_bytes={bytes}",
+        proves[5], verifies[5]
+    );
+    // Require the exact charge, even when that leaves insufficient gas
+    // for the successful continuation. No balance changes on a revert.
+    let mut all = vec![calls[pos].clone(); 9];
+    let first = check(&r, &pre, &all)?;
+    let gas = first.receipts[0].gas;
+    for c in &mut all {
+        c.gas = gas;
+    }
+    assert_eq!(check(&r, &pre, &all)?.post, before);
+    Ok(())
+}
+
+#[test]
+fn reject_before_effects_needs_a_valid_deposit_and_the_first_failure() -> Result<()> {
+    let source =
+        "LOAD r0 dep_amount0\nLE r1 arg0 r0\nREQUIRE r1\nLT r2 arg1 r0\nREQUIRE r2\nEMIT r0\nHALT";
+    let code = BTreeMap::from([(1, contract::compile(source)?)]);
+    let registry = Registry::new(&code)?;
+    let s = Ledger::from([((0, USER, 1), 20)]);
+    let mut calls = vec![call(1, vec![1, 1], vec![(1, 10)]); 4];
+    calls[1].args = vec![11, 12];
+    calls[2].args = vec![1, 12];
+    let batch = check(&registry, &s, &calls)?;
+    assert!(batch.receipts[0].ok && batch.receipts[3].ok);
+    assert!(!batch.receipts[1].ok && !batch.receipts[2].ok);
+    assert!(batch.receipts[1].gas < batch.receipts[2].gas);
+    let mut bad = batch.clone();
+    bad.receipts.swap(1, 2);
+    rebind(registry.digest(), &s, &calls, &mut bad)?;
+    assert!(
+        registry
+            .verifier()
+            .verify(CTX, root(&s), &calls, &bad)
+            .is_err()
+    );
+
+    // Even a failed payment attempt needs a funded sender. Two successful
+    // attempts exhaust the balance before the next failing requirement.
+    let mut wrong_order = calls.clone();
+    wrong_order.swap(1, 3);
+    bad = batch.clone();
+    bad.receipts.swap(1, 3);
+    rebind(registry.digest(), &s, &wrong_order, &mut bad)?;
+    assert!(
+        registry
+            .verifier()
+            .verify(CTX, root(&s), &wrong_order, &bad)
+            .is_err()
+    );
+    assert!(
+        registry
+            .catalog
+            .prove(registry.digest(), CTX, &s, &wrong_order)
+            .is_none()
+    );
+    let overflow = Ledger::from([((0, USER, 1), 20), ((0, 1, 1), u128::MAX - 9)]);
+    assert!(
+        registry
+            .catalog
+            .prove(registry.digest(), CTX, &overflow, &calls[1..2])
+            .is_none()
+    );
+    let after_write = Registry::new(&BTreeMap::from([(
+        1,
+        contract::compile(
+            "SLOAD r0 5\nADD r0 r0 1\nSSTORE 5 r0\nLOAD r1 dep_amount0\nLE r2 arg0 r1\nREQUIRE r2\nHALT",
+        )?,
+    )]))?;
+    assert!(
+        after_write
+            .catalog
+            .prove(after_write.digest(), CTX, &s, &calls[1..2])
+            .is_none()
+    );
     Ok(())
 }

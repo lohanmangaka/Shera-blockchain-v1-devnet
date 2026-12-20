@@ -36,6 +36,30 @@ struct Change {
     step: Term,
     subtract: bool,
 }
+#[derive(Clone, Copy)]
+enum Requirement {
+    Nonzero(Term),
+    Compare(u8, Op, Term),
+}
+
+impl Requirement {
+    fn holds(self, c: &Call, one: Point, fixed: &[u128]) -> Option<bool> {
+        Some(match self {
+            Self::Nonzero(t) => one.total(fixed, t)? != 0,
+            Self::Compare(j, op, t) => {
+                let arg = *c.args.get(j as usize)?;
+                let value = one.total(fixed, t)?;
+                match op {
+                    Op::Le => arg <= value,
+                    Op::Lt => arg < value,
+                    Op::Eq => arg == value,
+                    _ => return None,
+                }
+            }
+        })
+    }
+}
+
 #[derive(Default, Clone)]
 struct Plan {
     gas: u64,
@@ -43,7 +67,9 @@ struct Plan {
     branch: Vec<(usize, bool)>,
     guards: Vec<Guard>,
     required_args: usize,
-    limits: Vec<(u8, Op, Term)>,
+    // First failing check determines the gas charge. None requires a STARK
+    // on failure because an update or payout may already have trapped.
+    limits: Vec<(Requirement, Option<u64>)>,
     slots: Vec<(usize, Option<Change>)>,
     division: Option<[Linear; 3]>,
     event: Option<Term>,
@@ -264,6 +290,8 @@ fn quotient([a, b, d]: [u128; 3], q: u128) -> bool {
 struct Window<'a> {
     ledger: Option<&'a Ledger>,
     boundary: &'a [(Key, u128, u128)],
+    rejected: &'a [u128],
+    generated: Vec<u128>,
     values: BTreeMap<Key, u128>,
 }
 impl Window<'_> {
@@ -284,6 +312,19 @@ impl Window<'_> {
                 Some(v.insert(initial))
             }
         }
+    }
+
+    // A reverted call must have been able to make its deposit at this
+    // position. Later successful transfers cannot cover an earlier deficit.
+    fn check_deposit(&mut self, c: &Call, debits: u128, credits: u128) -> Option<()> {
+        if let Some(&(asset, n)) = c.deposits.first() {
+            let key = u128::from(asset);
+            let payer = *self.open((0, c.sender, key))?;
+            let receiver = *self.open((0, c.contract, key))?;
+            payer.checked_sub(debits)?.checked_sub(n)?;
+            receiver.checked_add(credits)?.checked_add(n)?;
+        }
+        Some(())
     }
 
     fn transfer(&mut self, from: u32, to: u32, asset: u64, n: u128) -> Option<()> {
@@ -340,32 +381,36 @@ impl Group<'_> {
         let mut users = BTreeMap::<u32, (u128, u128)>::new();
         let mut previous = None;
         for (i, c) in calls.iter().enumerate() {
-            let next_quote = receipts.get(i + 1).and_then(|r| r.events.first().copied());
             let r = receipts.get(i);
-            if self.gas > c.gas {
-                return None;
-            }
             let a = c.deposits.first().map_or(0, |x| x.1);
             let q = if let Some(div) = self.plan.division {
                 if prove {
                     let [x, y, d] = self.operands(div, totals, a)?;
                     contract::mul_div(x, y, d)?
                 } else {
-                    let q = *r?.events.first()?;
+                    let receipt = r?;
+                    let q = if receipt.ok {
+                        *receipt.events.first()?
+                    } else {
+                        let (&q, rest) = state.rejected.split_first()?;
+                        state.rejected = rest;
+                        q
+                    };
+                    // Within a run of equal successful (input,quote) pairs
+                    // every slot evolves affinely. At most one numerator
+                    // factor depends on it, so both inequalities do too.
+                    // Failed attempts always end runs and are checked alone.
                     let pair = (a, q);
-                    let first = previous != Some(pair);
-                    let last = calls
-                        .get(i + 1)
-                        .is_none_or(|next| next.deposits != c.deposits);
-                    // Endpoints for a run of identical (input,quote) pairs.
-                    // Within a run every slot evolves affinely. At most one
-                    // numerator factor depends on it, so both inequalities do too.
-                    if (first || last || next_quote != Some(q))
-                        && !quotient(self.operands(div, totals, a)?, q)
-                    {
+                    let interior = receipt.ok
+                        && previous == Some(pair)
+                        && receipts
+                            .get(i + 1)
+                            .is_some_and(|next| next.ok && next.events.first() == Some(&q))
+                        && calls[i + 1].deposits == c.deposits;
+                    if !interior && !quotient(self.operands(div, totals, a)?, q) {
                         return None;
                     }
-                    previous = Some(pair);
+                    previous = receipt.ok.then_some(pair);
                     q
                 }
             } else {
@@ -376,17 +421,41 @@ impl Group<'_> {
                 amount: a,
                 quote: q,
             };
-            for &(index, op, t) in &self.plan.limits {
-                let arg = c.args[index as usize];
-                let value = one.total(&self.fixed, t)?;
-                if !match op {
-                    Op::Le => arg <= value,
-                    Op::Lt => arg < value,
-                    Op::Eq => arg == value,
-                    _ => false,
-                } {
+            // Bound intermediate words even for a reverted attempt.
+            lo.amount = lo.amount.min(a);
+            lo.quote = lo.quote.min(q);
+            hi.amount = hi.amount.max(a);
+            hi.quote = hi.quote.max(q);
+            let mut rejected = None;
+            for &(requirement, gas) in &self.plan.limits {
+                if !requirement.holds(c, one, &self.fixed)? {
+                    rejected = Some(gas? + contract::DEPOSIT_GAS * c.deposits.len() as u64);
+                    break;
+                }
+            }
+            if let Some(gas) = rejected {
+                let gas = u32::try_from(gas).ok()?;
+                if gas > c.gas {
                     return None;
                 }
+                let debits = users.get(&c.sender).map_or(0, |x| x.0);
+                state.check_deposit(c, debits, totals.amount)?;
+                let expected = Receipt {
+                    gas,
+                    ..Receipt::default()
+                };
+                if prove {
+                    if self.plan.division.is_some() {
+                        state.generated.push(q)
+                    }
+                    generated.push(expected);
+                } else if r != Some(&expected) {
+                    return None;
+                }
+                continue;
+            }
+            if self.gas > c.gas {
+                return None;
             }
             let mut event = None;
             if let Some(t) = self.plan.event {
@@ -418,10 +487,6 @@ impl Group<'_> {
                 return None;
             }
             totals.add(a, q)?;
-            lo.amount = lo.amount.min(a);
-            lo.quote = lo.quote.min(q);
-            hi.amount = hi.amount.max(a);
-            hi.quote = hi.quote.max(q);
         }
         self.guards(totals, lo, hi)?;
         for (i, &key) in slots[..self.plan.slots.len()].iter().enumerate() {
@@ -519,14 +584,27 @@ impl Catalog {
         let (post, delta) = Delta::from_values(pre, state.values).ok()?;
         let before = root(pre);
         let after = root(&post);
-        let binding = bind(id, ctx, before, after, calls, &receipts, &delta).ok()?;
+        let rejected_quotients = state.generated;
+        let statement = bind(
+            id,
+            ctx,
+            before,
+            after,
+            calls,
+            (&receipts, &rejected_quotients),
+            &delta,
+        )
+        .ok()?;
         Some((
             post,
             Batch {
                 post: after,
                 delta,
                 receipts,
-                proof: Proof::Receipts(binding),
+                proof: Proof::Receipts(ReceiptProof {
+                    statement,
+                    rejected_quotients,
+                }),
             },
         ))
     }
@@ -538,7 +616,7 @@ impl Catalog {
         pre: Id,
         calls: &[Call],
         b: &Batch,
-        tag: Id,
+        certificate: &ReceiptProof,
     ) -> Result<()> {
         ensure!(
             b.receipts
@@ -546,14 +624,20 @@ impl Catalog {
                 .all(|r| r.events.len() <= 1 && r.payments.len() <= 1),
             "oversized receipt"
         );
+        ensure!(
+            certificate.rejected_quotients.len() <= calls.len(),
+            "too many quotients"
+        );
         let mut state = Window {
             boundary: &b.delta.entries,
+            rejected: &certificate.rejected_quotients,
             ..Window::default()
         };
         // The verified boundary is the only source of initial values.
         // Even an omitted key with value zero must have an absence proof.
         self.apply(calls, Some(&b.receipts), &mut state)
             .ok_or_else(|| anyhow!("invalid receipt relation"))?;
+        ensure!(state.rejected.is_empty(), "unused rejection witness");
         ensure!(
             state.values.len() == b.delta.entries.len(),
             "extraneous key"
@@ -562,7 +646,15 @@ impl Catalog {
             ensure!(state.values.get(&key) == Some(&value), "wrong final state")
         }
         ensure!(
-            bind(id, ctx, pre, b.post, calls, &b.receipts, &b.delta)? == tag,
+            bind(
+                id,
+                ctx,
+                pre,
+                b.post,
+                calls,
+                (&b.receipts, &certificate.rejected_quotients),
+                &b.delta
+            )? == certificate.statement,
             "wrong statement"
         );
         Ok(())
@@ -577,11 +669,11 @@ fn bind(
     pre: Id,
     post: Id,
     calls: &[Call],
-    r: &[Receipt],
+    r: (&[Receipt], &[u128]),
     d: &Delta,
 ) -> Result<Id> {
     crate::types::digest(
-        "Shera public translation certificate v1",
+        "Shera public translation certificate v2",
         &(id, ctx, pre, post, calls, r, d),
     )
 }

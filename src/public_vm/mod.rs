@@ -154,6 +154,16 @@ impl BaseAir<F> for Table {
     fn width(&self) -> usize {
         self.width
     }
+    // Only the CPU and the memory argument have transition constraints.
+    fn main_next_row_columns(&self) -> Vec<usize> {
+        match self.kind {
+            Kind::Cpu | Kind::Memory => (0..self.width).collect(),
+            _ => vec![],
+        }
+    }
+    fn preprocessed_next_row_columns(&self) -> Vec<usize> {
+        vec![]
+    }
     fn preprocessed_trace(&self) -> Option<RowMajorMatrix<F>> {
         self.pre.clone()
     }
@@ -171,14 +181,14 @@ impl<AB: AirBuilder<F = F> + InteractionBuilder> Air<AB> for Table {
     fn eval(&self, b: &mut AB) {
         let main = b.main();
         let r = main.current_slice();
-        let n = main.next_slice();
+
         match self.kind {
             Kind::Logic => eval_logic(b, r),
-            Kind::Cpu => cpu(b, r, n),
+            Kind::Cpu => cpu(b, r, main.next_slice()),
             Kind::Add => eval_add(b, r),
             Kind::Wide => eval_wide(b, r),
             Kind::Hash => eval_hash(b, r),
-            Kind::Memory => ledger::memory(b, r, n),
+            Kind::Memory => ledger::memory(b, r, main.next_slice()),
             Kind::Bytes => {
                 let x: AB::Expr = b.preprocessed().current_slice()[0].into();
                 b.push_interaction("byte", [x], Count::provided(-Into::<AB::Expr>::into(r[0])));

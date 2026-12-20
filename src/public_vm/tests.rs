@@ -249,7 +249,7 @@ fn forged_execution_is_rejected() -> Result<()> {
     let mut changed = calls.clone();
     changed[0].args[0] += 1;
     assert!(verifier.verify(ctx, root(&pre), &changed, &proof).is_err());
-    let other = Registry::new(&BTreeMap::from([(1, contract::compile("HALT")?)]))?;
+    let other = Registry::new(&BTreeMap::from([(1, contract::compile("STOP\nHALT")?)]))?;
     assert!(
         other
             .verifier()
@@ -291,9 +291,9 @@ fn mixed_contract_failures_match_native() -> Result<()> {
         AMM,
         "MUL r0 arg0 arg1\nDIV r1 r0 arg1\nMOD r2 r0 arg1\nEMIT r1\nEMIT r2\nHALT",
         "PAY arg0 arg1 0\nHALT",
-        "ADD r0 arg0 1\nSUB r1 r0 2\nMAX r2 r0 r1\nLE r3 r1 r2\nEMIT r3",
+        "ADD r0 arg0 1\nSUB r1 r0 2\nMAX r2 r0 r1\nLE r3 r1 r2\nEMIT r3\nHALT",
         "MULDIV r0 arg0 arg0 arg1\nEMIT r0\nHALT",
-        "SSTORE 9 1\nEMIT acct1_lo",
+        "SSTORE 9 1\nEMIT acct1_lo\nHALT",
     ];
     let mut code = BTreeMap::new();
     for (i, src) in programs.into_iter().enumerate() {

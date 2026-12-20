@@ -34,8 +34,8 @@ impl From<u128> for Word {
 
 #[derive(Default)]
 pub(in crate::ledger) struct Tape {
-    pub rows: Vec<Row>,
-    pub hints: Vec<Hint>,
+    pub(super) rows: Vec<Row>,
+    pub(super) hints: Vec<Hint>,
     cursor: Option<usize>,
     // Malformed advice is never a chargeable contract revert.
     poisoned: bool,
@@ -61,14 +61,14 @@ impl Arithmetic for Engine {
 }
 
 impl Tape {
-    pub fn verifier(hints: Vec<Hint>) -> Self {
+    pub(super) fn verifier(hints: Vec<Hint>) -> Self {
         Self {
             cursor: Some(0),
             hints,
             ..Self::default()
         }
     }
-    pub fn check(&self) -> Result<()> {
+    pub(super) fn check(&self) -> Result<()> {
         ensure!(!self.poisoned, "invalid arithmetic advice");
         ensure!(
             self.cursor.is_none_or(|i| i == self.hints.len()),
@@ -282,8 +282,8 @@ impl Tape {
             let mut p = Products::default();
             let offset = i64::from(limb(z, k)) - i64::from(limb(r, k));
             p.constant = offset + i64::from(BIAS) * (i64::from(B) - 1);
-            for i in 0..=k.min(7) {
-                p.terms[i] = [limb(a, i), limb(b, k - i), limb(q, i), limb(d, k - i)];
+            for (i, term) in p.terms.iter_mut().enumerate().take(k + 1) {
+                *term = [limb(a, i), limb(b, k - i), limb(q, i), limb(d, k - i)];
             }
             if self.cursor.is_none() {
                 let total = carry

@@ -24,4 +24,12 @@ jobs:
       - run: cargo test --locked --release --lib contract::tests
       - run: cargo test --locked --release --test amm
       - run: cargo test --locked --release --test provable_vm -- --nocapture
+      - name: Profile independently signed public blocks
+        run: |
+          bin=$(find target/release/deps -name 'provable_vm-*' -type f -executable -printf '%T@ %p\n' | sort -nr | head -1 | cut -d ' ' -f2)
+          python3 scripts/provable_bench.py "$bin"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: public-vm
+          path: vm-results.json
       - run: cargo clippy --locked --all-targets -- -D warnings

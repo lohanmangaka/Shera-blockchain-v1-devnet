@@ -26,7 +26,7 @@ const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_NODES: usize = 32768;
 const MAX_HINTS: usize = air::MAX_ROWS * 3 + 4096;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Stats {
     pub active_rows: usize,
     pub padded_rows: usize,
@@ -95,6 +95,17 @@ impl Ledger {
         set: &ValidatorSet,
         b: &Block,
     ) -> Result<Proved> {
+        self.prepare_contract_block(parent, set, b)?.prove()
+    }
+
+    /// Separate execution and tape construction for profiling. Reusing
+    /// a prepared batch never changes the committed statement.
+    pub fn prepare_contract_block(
+        &self,
+        parent: &Header,
+        set: &ValidatorSet,
+        b: &Block,
+    ) -> Result<PreparedBatch> {
         let id = statement(self.genesis(), parent, set, b)?;
         let tree = Trie::new(&self.db);
         let (_, receipts, engine) = execute_block(
@@ -116,10 +127,6 @@ impl Ledger {
         bytes.extend(encode(&tape.hints)?);
         let advice_bytes = bytes.len() - state_bytes;
         let air = machine(&tape, id, &bytes)?;
-        let start = Instant::now();
-        let proof = air.prove(&tape.rows)?;
-        let stark_ns = start.elapsed().as_nanos() as u64;
-        ensure!(bytes.len() + proof.len() <= MAX_BYTES, "oversize VM proof");
         let stats = Stats {
             active_rows: tape.rows.len(),
             padded_rows: air.height,
@@ -127,9 +134,41 @@ impl Ledger {
             state_nodes: nodes.len(),
             state_bytes,
             advice_bytes,
-            stark_bytes: proof.len(),
-            stark_ns,
+            stark_bytes: 0,
+            stark_ns: 0,
         };
+        Ok(PreparedBatch {
+            bytes,
+            stats,
+            receipts,
+            air,
+            rows: tape.rows,
+        })
+    }
+}
+
+pub struct PreparedBatch {
+    bytes: Vec<u8>,
+    stats: Stats,
+    receipts: Vec<Receipt>,
+    air: air::Machine,
+    rows: Vec<air::Row>,
+}
+
+impl PreparedBatch {
+    pub fn commitment_ns(&self) -> Result<u64> {
+        self.air.commitment_ns(&self.rows)
+    }
+    pub fn prove(&self) -> Result<Proved> {
+        let mut bytes = self.bytes.clone();
+        let mut stats = self.stats.clone();
+        let receipts = self.receipts.clone();
+        let start = Instant::now();
+        let proof = self.air.prove(&self.rows)?;
+        let stark_ns = start.elapsed().as_nanos() as u64;
+        ensure!(bytes.len() + proof.len() <= MAX_BYTES, "oversize VM proof");
+        stats.stark_bytes = proof.len();
+        stats.stark_ns = stark_ns;
         bytes.extend(proof);
         Ok(Proved {
             bytes,

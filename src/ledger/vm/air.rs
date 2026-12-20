@@ -120,7 +120,7 @@ impl Machine {
     fn trace(&self, rows: &[Row]) -> RowMajorMatrix<F> {
         let mut data = vec![F::ZERO; self.height * WIDTH];
         let mut lanes = [F::ZERO; LANES];
-        for (i, dst) in data.chunks_exact_mut(WIDTH).enumerate() {
+        for (i, dst) in data.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
             dst[..LANES].copy_from_slice(&lanes);
             if let Some(row) = rows.get(i) {
                 for (j, d) in dst[LANES..].iter_mut().enumerate() {
@@ -132,6 +132,23 @@ impl Machine {
             }
         }
         RowMajorMatrix::new(data, WIDTH)
+    }
+
+    /// Repeat only the first PCS commitment on the real padded matrix.
+    /// Trace building and allocator teardown are outside this timer.
+    pub fn commitment_ns(&self, rows: &[Row]) -> Result<u64> {
+        use p3_commit::Pcs as Commitment;
+        use p3_uni_stark::StarkGenericConfig;
+        let cfg = config(&self.domain);
+        let pcs = cfg.pcs();
+        let domain =
+            <Pcs as Commitment<Ext, Challenger>>::natural_domain_for_degree(pcs, self.height);
+        let trace = self.trace(rows);
+        let start = std::time::Instant::now();
+        let result = <Pcs as Commitment<Ext, Challenger>>::commit(pcs, [(domain, trace)])
+            .map_err(|e| anyhow!("trace commitment: {e:?}"))?;
+        std::hint::black_box(&result);
+        Ok(start.elapsed().as_nanos() as u64)
     }
 
     pub fn prove(&self, rows: &[Row]) -> Result<Vec<u8>> {
@@ -213,7 +230,7 @@ where
             v
         };
         let mut diff = src(0) * src(1) + src(2) - src(3) * src(4) - src(5) + p[WIDE].clone();
-        for term in p[WIDE + 1..].chunks_exact(4) {
+        for term in p[WIDE + 1..].as_chunks::<4>().0 {
             diff += term[0].clone() * term[1].clone() - term[2].clone() * term[3].clone();
         }
         b.assert_zero(diff);

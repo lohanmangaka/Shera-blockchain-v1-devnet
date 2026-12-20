@@ -249,9 +249,7 @@ fn prove_swaps_and_reject_wrong_state_or_transcript() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn one_proof_for_distinct_programs_nested_calls_fees_and_reverts() -> Result<()> {
-    let mut c = Chain::new()?;
+fn mixed(c: &mut Chain) -> Result<Batch> {
     let amm = c.pool()?;
     let router = c.deploy("router", ROUTER)?;
     let [hi, lo] = id_words(amm);
@@ -286,6 +284,13 @@ fn one_proof_for_distinct_programs_nested_calls_fees_and_reverts() -> Result<()>
         c.db.balance(contract_account(amm), "AAA")?,
         c.db.contract_value(amm, None, hash_words(hash_words(1, 2), 1))?
     );
+    Ok(b)
+}
+
+#[test]
+fn one_proof_for_distinct_programs_nested_calls_fees_and_reverts() -> Result<()> {
+    let mut c = Chain::new()?;
+    let b = mixed(&mut c)?;
     c.check(&b)?;
     Ok(())
 }
@@ -310,5 +315,76 @@ fn zero_arithmetic_host_calls_and_non_contract_rejection() -> Result<()> {
         c.db.prove_contract_block(&other.parent, &c.db.committee()?, &other.block)
             .is_err()
     );
+    Ok(())
+}
+
+// Invoked in fresh processes by scripts/provable_bench.py. No wallet cache
+// entries survive from signing to the measured transition or verifier.
+#[test]
+#[ignore = "CI measurement worker"]
+fn profile_contract_vm() -> Result<()> {
+    use crt_zkvm::types::decode;
+    use serde_json::json;
+    use std::{env, fs, path::PathBuf, time::Instant};
+    let path = PathBuf::from(env::var("VM_FIXTURE")?);
+    let command = env::var("VM_PHASE")?;
+    let sample = path.join("sample.bin");
+    let dbfile = path.join("observer.db");
+    let wire = path.join("wire.bin");
+    if command == "setup" {
+        let n = env::var("VM_CALLS")?.parse::<usize>()?;
+        let mut c = Chain::new()?;
+        let b = if n == 0 {
+            mixed(&mut c)?
+        } else {
+            let amm = c.pool()?;
+            c.swaps(amm, n)?
+        };
+        fs::write(
+            sample,
+            encode(&(c.db.genesis(), b.parent, b.block, b.receipts))?,
+        )?;
+        drop(c.db);
+        fs::copy(c._tmp.path().join("ledger.db"), dbfile)?;
+        return Ok(());
+    }
+    let (g, parent, block, expected): (Genesis, Header, Block, Vec<Receipt>) =
+        decode(&fs::read(sample)?)?;
+    let set = g.committee();
+    let elapsed = |start: Instant| start.elapsed().as_nanos() as u64;
+    let result = if command == "verify" {
+        let buf = fs::read(wire)?;
+        let start = Instant::now();
+        let v = vm::verify(&g, &parent, &set, &block, &buf)?;
+        let ns = elapsed(start);
+        assert_eq!(expected, v.receipts);
+        json!({"verify_ns":ns,"verify_stark_ns":v.stark_ns})
+    } else {
+        let db = Ledger::open(&dbfile)?;
+        let start = Instant::now();
+        if command == "native" {
+            let native = db.replay_contract_block(&parent, &set, &block)?;
+            let ns = elapsed(start);
+            assert_eq!(expected, native);
+            let hot = Instant::now();
+            let second = db.replay_contract_block(&parent, &set, &block)?;
+            let hot_ns = elapsed(hot);
+            assert_eq!(second, native);
+            json!({"native_ns":ns,"warm_ns":hot_ns})
+        } else {
+            ensure!(command == "prove");
+            let prepared = db.prepare_contract_block(&parent, &set, &block)?;
+            let staged_ns = elapsed(start);
+            let p = prepared.prove()?;
+            let ns = elapsed(start);
+            assert_eq!(expected, p.receipts);
+            let commitment = prepared.commitment_ns()?;
+            fs::write(wire, &p.bytes)?;
+            json!({"prepare_ns":staged_ns,"prove_ns":ns,"first_commit_ns":commitment,
+                "proof_bytes":p.bytes.len(),"stats":p.stats,"tx_bytes":encode(&block.transactions)?.len(),
+                "gas":block.header.gas_used,"calls":expected.len(),"successes":expected.iter().filter(|r|r.succeeded()).count()})
+        }
+    };
+    println!("MEASURE {result}");
     Ok(())
 }

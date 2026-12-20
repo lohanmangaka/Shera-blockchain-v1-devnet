@@ -11,3 +11,5 @@ Initial estimate for the public benchmark amounts: 33–36 executed instructions
 61cdc52 passed ARM64 job 50573774623, including altered traces. Checkpoint 2 adds symbolic arithmetic to the original interpreter with slot spills, exact wide carries, traps, comparison and division. Next attach the same engine to nested calls in ledger execution and collect one authenticated multiproof.
 
 d42f5fa passed ARM64 run 50574062851. Checkpoint 3 connects the symbolic engine to real ledger transitions, including nested calls. It adds a stateless verifier and mixed signed block tests. Next measure, optimize and run full CI.
+
+9620f45 proved and verified the real blocks in 50574385000, then strict clippy rejected visibility and iteration style. Fixed those and added one-core measurements in isolated processes. Reproduce via .github/workflows/provable.yml. All active work is on research/provable-vm.

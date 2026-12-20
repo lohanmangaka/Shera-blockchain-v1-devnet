@@ -200,6 +200,23 @@ pub use alu::hash_key;
 pub use ledger::root;
 use std::collections::BTreeMap;
 
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Context {
+    pub parent: Id,
+    pub height: u64,
+    pub time: u64,
+}
+impl Context {
+    fn fields(self) -> W {
+        [
+            self.height as u32,
+            (self.height >> 32) as u32,
+            self.time as u32,
+            (self.time >> 32) as u32,
+        ]
+        .map(F::from_u32)
+    }
+}
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Batch {
     pub post: Id,
@@ -223,8 +240,8 @@ struct Public {
     state: Vec<Row>,
 }
 impl Public {
-    fn new(calls: &[Call], receipts: &[Receipt], delta: &Delta) -> Result<Self> {
-        let (headers, effects) = public(calls, receipts)?;
+    fn new(ctx: Context, calls: &[Call], receipts: &[Receipt], delta: &Delta) -> Result<Self> {
+        let (headers, effects) = public(ctx, calls, receipts)?;
         Ok(Self {
             headers,
             effects,
@@ -244,19 +261,27 @@ impl Public {
             Table::plain(Kind::Memory, ledger::MEM),
             byte,
             rom,
-            Table::public("header", &self.headers, 57),
+            Table::public("header", &self.headers, 61),
             Table::public("effects", &self.effects, 13),
             Table::public("state", &self.state, 15),
             Table::plain(Kind::Logic, LOGIC),
         ]
     }
 }
-fn scope(id: Id, ctx: Id, pre: Id, b: &Batch, calls: &[Call]) -> Result<Config> {
+fn scope(id: Id, ctx: Context, pre: Id, b: &Batch, calls: &[Call]) -> Result<Config> {
     let data = crate::types::encode(&(calls, &b.receipts, &b.delta))?;
     Ok(config(
         &hash(
             "Shera CPU v1 FRI4-39-16 Goldilocks cubic BLAKE3",
-            &[&id.0, &ctx.0, &pre.0, &b.post.0, &data],
+            &[
+                &id.0,
+                &ctx.parent.0,
+                &ctx.height.to_le_bytes(),
+                &ctx.time.to_le_bytes(),
+                &pre.0,
+                &b.post.0,
+                &data,
+            ],
         )
         .0,
     ))
@@ -314,10 +339,10 @@ impl Registry {
     pub fn digest(&self) -> Id {
         self.digest
     }
-    pub fn prove(&self, ctx: Id, pre: &Ledger, calls: &[Call]) -> Result<(Ledger, Batch)> {
+    pub fn prove(&self, ctx: Context, pre: &Ledger, calls: &[Call]) -> Result<(Ledger, Batch)> {
         let mut post = pre.clone();
         let mut t = Tables::default();
-        let receipts = run(&mut t, &self.image, &mut post, calls)?;
+        let receipts = run(ctx, &mut t, &self.image, &mut post, calls)?;
         let delta = ledger::finish(&mut t, pre, &post)?;
         let mut batch = Batch {
             post: root(&post),
@@ -325,7 +350,7 @@ impl Registry {
             receipts,
             stark: vec![],
         };
-        let public = Public::new(calls, &batch.receipts, &batch.delta)?;
+        let public = Public::new(ctx, calls, &batch.receipts, &batch.delta)?;
         let mut airs = public.tables();
         // Lookup generation reads the unextended base matrices. Verification
         // uses just their authenticated PCS commitment and dimensions.
@@ -378,13 +403,13 @@ impl Registry {
     }
 }
 impl Verifier<'_> {
-    pub fn verify(&self, ctx: Id, pre: Id, calls: &[Call], batch: &Batch) -> Result<()> {
+    pub fn verify(&self, ctx: Context, pre: Id, calls: &[Call], batch: &Batch) -> Result<()> {
         ensure!(
             batch.stark.len() <= 4 << 20 && batch.delta.entries.len() <= 65536,
             "proof budget"
         );
         batch.delta.check(pre, batch.post)?;
-        let public = Public::new(calls, &batch.receipts, &batch.delta)?;
+        let public = Public::new(ctx, calls, &batch.receipts, &batch.delta)?;
         let airs = public.tables();
         let cfg = scope(self.digest, ctx, pre, batch, calls)?;
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

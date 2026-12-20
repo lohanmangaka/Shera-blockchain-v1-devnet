@@ -350,3 +350,91 @@ fn profile() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn one_failure_does_not_expand_the_surrounding_block() -> Result<()> {
+    let (r, pre) = pool(1, 1)?;
+    let mut calls = vec![call(1, vec![1, 2, 1], vec![(1, 100)]); 936];
+    calls[467].args[2] = u128::MAX;
+    let mut reference = pre.clone();
+    let expected = native::execute(&r.programs, &mut reference, CTX, &calls)?;
+    assert_eq!(expected.iter().filter(|x| !x.ok).count(), 1);
+    let start = std::time::Instant::now();
+    let (post, proof) = r.prove_block(CTX, &pre, &calls)?;
+    let prove = start.elapsed();
+    assert_eq!(root(&post), root(&reference));
+    assert_eq!(proof.segments.len(), 3);
+    let seg = &proof.segments;
+    assert!(matches!(seg[0].proof, Proof::Receipts(_)));
+    assert!(matches!(seg[1].proof, Proof::Stark(_)));
+    assert!(matches!(seg[2].proof, Proof::Receipts(_)));
+    assert_eq!(seg[1].receipts.len(), 1);
+    assert!(!seg[1].receipts[0].ok);
+    assert_eq!(seg[0].post, seg[1].post);
+    assert!(
+        proof
+            .segments
+            .iter()
+            .flat_map(|b| b.receipts.iter())
+            .eq(&expected)
+    );
+    let encoded = crate::types::encode(&proof)?;
+    let proof: BlockProof = crate::types::decode(&encoded)?;
+    let v = r.into_verifier();
+    let before = root(&pre);
+    let key = SigningKey::generate_with(Scheme::FnDsa512)?;
+    let keys = BTreeMap::from([(USER, key.verifying_key().clone())]);
+    let signatures = BTreeMap::from([(
+        USER,
+        key.sign(v.bundle_messages(CTX, before, &calls)?[&USER]),
+    )]);
+    ENTERED.with(|n| n.set(0));
+    let start = std::time::Instant::now();
+    v.verify_block(CTX, before, &calls, &proof)?;
+    let verify = start.elapsed();
+    println!(
+        "MIXED receipts=935 reverts=1 prove_us={} verify_us={} block_bytes={}",
+        prove.as_micros(),
+        verify.as_micros(),
+        encoded.len()
+    );
+    let mut s = pre.clone();
+    for i in 0..5 {
+        let mut bad = proof.clone();
+        match i {
+            0 => {
+                bad.segments.remove(1);
+            }
+            1 => bad.segments.swap(0, 2),
+            2 => bad.segments[2].receipts[0].events[0] ^= 1,
+            3 => bad.post = before,
+            _ => {
+                bad.segments[1].receipts.clear();
+            }
+        }
+        assert!(v.verify_block(CTX, before, &calls, &bad).is_err());
+        assert!(
+            v.accept_block(
+                CTX,
+                &mut s,
+                &calls,
+                &bad,
+                &keys,
+                Authorizations::Bundles(&signatures)
+            )
+            .is_err()
+        );
+        assert_eq!(root(&s), before);
+    }
+    v.accept_block(
+        CTX,
+        &mut s,
+        &calls,
+        &proof,
+        &keys,
+        Authorizations::Bundles(&signatures),
+    )?;
+    assert_eq!(root(&s), root(&reference));
+    assert_eq!(ENTERED.with(|n| n.get()), 0);
+    Ok(())
+}

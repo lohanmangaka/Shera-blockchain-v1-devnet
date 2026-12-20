@@ -46,6 +46,8 @@ use p3_field::Field;
 use p3_lookup::{Count, InteractionBuilder};
 use std::borrow::Cow;
 mod alu;
+mod block;
+pub use block::{Authorizations, BlockProof};
 mod ledger;
 mod machine;
 pub mod native;

@@ -440,6 +440,15 @@ impl Group<'_> {
 }
 
 impl Catalog {
+    pub(super) fn candidate(&self, c: &Call) -> bool {
+        c.deposits.len() <= 1
+            && c.accounts.is_empty()
+            && self
+                .0
+                .get(&c.contract)
+                .is_some_and(|plans| plans.iter().any(|p| p.bind(c, asset(c)).is_some()))
+    }
+
     fn apply(
         &self,
         calls: &[Call],

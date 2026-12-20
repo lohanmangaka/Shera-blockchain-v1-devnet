@@ -1,6 +1,6 @@
 //! Immutable, path-compressed binary Merkle trie backed by SQLite.
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     rc::Rc,
 };
@@ -94,6 +94,8 @@ pub(crate) struct Trie<'a> {
     cache: RefCell<NodeCache>,
     listings: RefCell<Vec<Listing>>,
     state: RefCell<Option<PendingState>>,
+    // In stateless mode even a reverted call cannot swallow a missing read.
+    missing: Cell<Option<bool>>,
 }
 // One mutable view per execution. Parent-key lookups and the circuit registry
 // still use their real roots. No intermediate state root is ever certified.
@@ -136,6 +138,7 @@ impl<'a> Trie<'a> {
             cache: RefCell::default(),
             listings: RefCell::default(),
             state: RefCell::default(),
+            missing: Cell::new(None),
         }
     }
     pub fn stage_state(&self, root: &mut Id) {
@@ -160,6 +163,10 @@ impl<'a> Trie<'a> {
     fn node(&self, id: Id) -> Result<Rc<Node>> {
         if let Some(cached) = self.cache.borrow().nodes.get(&id) {
             return Ok(cached.node.clone());
+        }
+        if self.missing.get().is_some() {
+            self.missing.set(Some(true));
+            anyhow::bail!("incomplete state witness");
         }
         let node = Rc::new(get(self.db, id)?);
         self.cache.borrow_mut().nodes.insert(
@@ -452,6 +459,110 @@ impl NodeRecord {
         }
     }
 }
+// The cache of a fresh execution holds all persisted nodes that were
+// touched, including failed calls. Newly interned nodes are reproducible.
+// The branch hash excludes its representative, so authenticate the leftmost
+// path as well. Never take an unauthenticated routing key from the prover.
+impl Trie<'_> {
+    pub(crate) fn witness(&self) -> Result<Vec<NodeRecord>> {
+        let mut reads: HashSet<_> = self
+            .cache
+            .borrow()
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.persisted)
+            .map(|(&id, _)| id)
+            .collect();
+        let mut todo: Vec<_> = reads.iter().copied().collect();
+        let mut nodes = Vec::new();
+        while let Some(id) = todo.pop() {
+            let record = match &*self.node(id)? {
+                Node::Leaf { key, value } => NodeRecord::Leaf {
+                    key: *key,
+                    value: value.clone(),
+                },
+                Node::Branch {
+                    depth, left, right, ..
+                } => {
+                    if reads.insert(*left) {
+                        todo.push(*left);
+                    }
+                    NodeRecord::Branch {
+                        depth: *depth,
+                        left: *left,
+                        right: *right,
+                    }
+                }
+            };
+            nodes.push((id, record));
+        }
+        nodes.sort_unstable_by_key(|x| x.0);
+        Ok(nodes.into_iter().map(|x| x.1).collect())
+    }
+    pub(crate) fn install_reads(&self, records: Vec<NodeRecord>) -> Result<()> {
+        let mut map = HashMap::new();
+        ensure!(
+            self.cache.borrow().nodes.is_empty(),
+            "stateless verifier requires a clean trie"
+        );
+        self.missing.set(Some(false));
+        let mut prev = None;
+        for rec in records {
+            let digest = rec.id();
+            ensure!(
+                digest != EMPTY && prev.is_none_or(|id| id < digest),
+                "unordered or duplicate witness"
+            );
+            prev = Some(digest);
+            map.insert(digest, rec);
+        }
+        let mut cache = self.cache.borrow_mut();
+        for (&id, rec) in &map {
+            let node = match rec {
+                NodeRecord::Leaf { key, value } => Node::Leaf {
+                    key: *key,
+                    value: value.clone(),
+                },
+                NodeRecord::Branch { depth, left, right } => {
+                    ensure!(*left != EMPTY && *right != EMPTY, "empty trie child");
+                    let mut d = *depth;
+                    let mut cursor = left;
+                    let first = loop {
+                        match map.get(cursor).context("missing representative path")? {
+                            NodeRecord::Leaf { key, .. } => break *key,
+                            NodeRecord::Branch { depth, left, .. } => {
+                                ensure!(*depth > d);
+                                d = *depth;
+                                cursor = left;
+                            }
+                        }
+                    };
+                    Node::Branch {
+                        depth: *depth,
+                        left: *left,
+                        right: *right,
+                        first,
+                    }
+                }
+            };
+            cache.nodes.insert(
+                id,
+                CachedNode {
+                    node: Rc::new(node),
+                    persisted: true,
+                },
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Trie<'_> {
+    pub(crate) fn complete(&self) -> bool {
+        self.missing.get() != Some(true)
+    }
+}
+
 pub(crate) fn records(db: &Connection, ids: &[Id]) -> Result<Vec<Option<NodeRecord>>> {
     ids.iter()
         .map(|&id| {

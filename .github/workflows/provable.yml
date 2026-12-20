@@ -23,3 +23,5 @@ jobs:
       - run: cargo test --locked --release --lib ledger::vm -- --nocapture
       - run: cargo test --locked --release --lib contract::tests
       - run: cargo test --locked --release --test amm
+      - run: cargo test --locked --release --test provable_vm -- --nocapture
+      - run: cargo clippy --locked --all-targets -- -D warnings

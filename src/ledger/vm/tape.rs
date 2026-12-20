@@ -21,7 +21,7 @@ pub(super) enum Hint {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Word {
+pub(in crate::ledger) struct Word {
     value: u128,
     def: Option<usize>,
 }
@@ -33,7 +33,7 @@ impl From<u128> for Word {
 }
 
 #[derive(Default)]
-pub(super) struct Tape {
+pub(in crate::ledger) struct Tape {
     pub rows: Vec<Row>,
     pub hints: Vec<Hint>,
     cursor: Option<usize>,
@@ -43,7 +43,7 @@ pub(super) struct Tape {
     slot: usize,
 }
 
-pub(super) type Engine = RefCell<Tape>;
+pub(in crate::ledger) type Engine = RefCell<Tape>;
 impl Arithmetic for Engine {
     type Word = Word;
     fn open(&self, word: Word) -> Result<u128> {

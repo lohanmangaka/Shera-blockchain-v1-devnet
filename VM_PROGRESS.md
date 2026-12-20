@@ -1,17 +1,15 @@
-# Public contract VM research
+# Public VM handoff
 
-Base f5e6707. Builds and tests only in GitHub Actions. No consensus changes.
+Branch research/provable-vm from f5e6707. All builds, tests, clippy and profiling in GitHub Actions only. Restore checks.yml before the final full run. No change to consensus.
 
-1. The first checkpoint adds the non-hiding Goldilocks AIR and forged trace tests, initially built under cfg(test). The development workflow runs just the relevant ARM64 jobs. Restore checks.yml before final validation.
-2. Next connect the shared interpreter, compile narrow arithmetic to scalar rows and wide arithmetic to bounded carry rows. Authenticate the verifier's trie reads from a single state and registry witness. Bind public effects, program and both roots before proving.
-3. Differential tests, real signed AMM and mixed-contract measurements, report, full checks.
+## Corrected acceptance rule
 
-Initial estimate for the public benchmark amounts: 33–36 executed instructions, six checked arithmetic operations (eight range rows including quotient, remainder and slack), six comparisons, 21 committed columns. The public verifier still processes control flow, BLAKE3, signatures and trie paths. These are design estimates, not measured costs. The composition is unreviewed math.
+The verifier may read public commitments and signed calls. It must never enter the interpreter, construct an instruction tape, or verify a trie path for each access. The earlier Plonky3 implementation in ledger/vm is only an arithmetic baseline. 2c62aca passed ARM64 run 50574755417. Its 58 real swaps cost 48.833 ms proving, 6.748 ms verifying, and 3.074 ms replaying. 065e669 packed arithmetic comparisons (run 50575111207). Neither solves execution verification.
 
-61cdc52 passed ARM64 job 50573774623, including altered traces. Checkpoint 2 adds symbolic arithmetic to the original interpreter with slot spills, exact wide carries, traps, comparison and division. Next attach the same engine to nested calls in ledger execution and collect one authenticated multiproof.
+## New design
 
-d42f5fa passed ARM64 run 50574062851. Checkpoint 3 connects the symbolic engine to real ledger transitions, including nested calls. It adds a stateless verifier and mixed signed block tests. Next measure, optimize and run full CI.
+Use a transparent universal machine STARK with a program commitment fixed at deployment. Compile the forward-only contract instruction set and a common state-transition driver to Miden VM. One registry image dispatches all its contracts, including nested calls. Prove the batch loop, code, register/gas flow, rollback, balance and storage changes and receipt emission. Hash the pre-state, ordered public calls, post-state and ordered receipts inside the guest. The verifier gets a pinned image digest and public roots. It must never load the compiler or any state witness. Signatures remain a separate native check.
 
-9620f45 proved and verified the real blocks in 50574385000, then strict clippy rejected visibility and iteration style. Fixed those and added one-core measurements in isolated processes. Reproduce via .github/workflows/provable.yml. All active work is on research/provable-vm.
+Use a new bounded edge genesis, checked 32-bit quantities, a deterministic compact state table and a single-threaded CPU prover. This changes the state format and needs independent review. Test against native execution and benchmark growing batches in fresh ARM64 processes. No execution proving claim until all public commitments and the no-replay test pass. The composition is unreviewed math.
 
-Baseline 2c62aca passed run 50574755417. ARM64 58 calls took 48.833 ms to prove including 8.653 ms for the separately re-timed first commitment. The new checkpoint shares comparison results, packs comparison checks alongside already opened words and shares zero public columns. Compare the same four workloads, then finalize security notes and checks.
+Next checkpoint: isolate the execution prover and establish an ARM64 guest smoke test, then connect the contracts, native reference and benchmark.

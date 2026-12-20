@@ -102,6 +102,8 @@ fn matrix(rows: &[Row], width: usize) -> RowMajorMatrix<F> {
 
 #[derive(Default)]
 struct Tables {
+    reads: Vec<F>,
+    children: Vec<Row>,
     logic: Vec<Row>,
     cpu: Vec<Row>,
     add: Vec<Row>,
@@ -112,6 +114,8 @@ struct Tables {
 }
 #[derive(Clone, Copy)]
 enum Kind {
+    Arguments,
+    Children,
     Logic,
     Cpu,
     Add,
@@ -187,6 +191,39 @@ impl<AB: AirBuilder<F = F> + InteractionBuilder> Air<AB> for Table {
         let r = main.current_slice();
 
         match self.kind {
+            Kind::Arguments => {
+                // Fixed public values and one prover-supplied read count.
+                for (i, &v) in r[..7].iter().enumerate() {
+                    let x: AB::Expr = b.periodic_values()[i].into();
+                    b.assert_eq(v, x);
+                }
+                let mut m = vec![r[1].into(), AB::Expr::ZERO, r[2].into()];
+                m.extend(ext::<AB>(&r[3..7]));
+                b.push_interaction("argument", m, Count::provided(-(r[0] * r[7])));
+            }
+            Kind::Children => {
+                b.assert_bool(r[0]);
+                bus(
+                    b,
+                    "child-input",
+                    ext::<AB>(&r[1..43]),
+                    -Into::<AB::Expr>::into(r[0]),
+                );
+                for i in 0..WORDS {
+                    let mut m = vec![r[1].into(), r[2].into(), AB::Expr::from_usize(i)];
+                    let pos = match i {
+                        0..=7 => Some(i),
+                        16 | 17 => Some(i - 8),
+                        _ => None,
+                    };
+                    if let Some(j) = pos {
+                        m.extend(ext::<AB>(&r[3 + j * 4..7 + j * 4]))
+                    } else {
+                        m.extend(std::iter::repeat_n(AB::Expr::ZERO, 4))
+                    }
+                    b.push_interaction("argument", m, Count::provided(-(r[0] * r[43 + i])));
+                }
+            }
             Kind::Logic => eval_logic(b, r),
             Kind::Cpu => cpu(b, r, main.next_slice()),
             Kind::Add => eval_add(b, r),
@@ -254,6 +291,7 @@ pub struct Verifier<D = Common> {
     digest: Id,
 }
 struct Public {
+    arguments: Vec<Row>,
     headers: Vec<Row>,
     effects: Vec<Row>,
     state: Vec<Row>,
@@ -261,13 +299,25 @@ struct Public {
 impl Public {
     fn new(ctx: Context, calls: &[Call], receipts: &[Receipt], delta: &Delta) -> Result<Self> {
         let (headers, effects) = public(ctx, calls, receipts)?;
+        let mut arguments = Vec::with_capacity(calls.len() * WORDS);
+        for (i, c) in calls.iter().enumerate() {
+            for (j, v) in env(c)?.into_iter().enumerate() {
+                let mut row = vec![F::ONE, f(i), f(j)];
+                put(&mut row, v);
+                arguments.push(row)
+            }
+        }
         Ok(Self {
+            arguments,
             headers,
             effects,
             state: delta.rows(),
         })
     }
     fn tables(&self) -> Vec<Table> {
+        let mut args = Table::public("argument", &self.arguments, 7);
+        args.kind = Kind::Arguments;
+        args.width = 8;
         let mut rom = Table::plain(Kind::Rom, 1);
         rom.columns = ROM;
         let mut byte = Table::plain(Kind::Bytes, 1);
@@ -280,10 +330,12 @@ impl Public {
             Table::plain(Kind::Memory, ledger::MEM),
             byte,
             rom,
-            Table::public("header", &self.headers, 61),
+            Table::public("header", &self.headers, 13),
             Table::public("effects", &self.effects, 13),
             Table::public("state", &self.state, 15),
             Table::plain(Kind::Logic, LOGIC),
+            args,
+            Table::plain(Kind::Children, CHILD),
         ]
     }
 }
@@ -291,7 +343,7 @@ fn scope(id: Id, ctx: Context, pre: Id, b: &Batch, calls: &[Call]) -> Result<Con
     let data = crate::types::encode(&(calls, &b.receipts, &b.delta))?;
     Ok(config(
         &hash(
-            "Shera CPU v1 FRI4-39-16 Goldilocks cubic BLAKE3",
+            "Shera CPU v2 FRI4-39-16 Goldilocks cubic BLAKE3",
             &[
                 &id.0,
                 &ctx.parent.0,
@@ -333,6 +385,7 @@ impl Registry {
             "code segment limit"
         );
         let mut airs = Public {
+            arguments: vec![],
             headers: vec![],
             effects: vec![],
             state: vec![],
@@ -418,12 +471,15 @@ impl Registry {
             receipts,
             stark: vec![],
         };
-        let public = Public::new(ctx, calls, &batch.receipts, &batch.delta)?;
+        let mut public = Public::new(ctx, calls, &batch.receipts, &batch.delta)?;
         let mut airs = public.tables();
         // Lookup generation reads the unextended base matrices. Verification
         // uses just their authenticated PCS commitment and dimensions.
         airs[5].pre = Some(RowMajorMatrix::new((0..256).map(f).collect(), 1));
         airs[6].pre = Some(matrix(&self.image.rows, ROM));
+        for (r, &n) in public.arguments.iter_mut().zip(&t.reads) {
+            r.push(n)
+        }
         let input = [
             &t.cpu,
             &t.add,
@@ -436,6 +492,8 @@ impl Registry {
             &public.effects,
             &public.state,
             &t.logic,
+            &public.arguments,
+            &t.children,
         ];
         bounds(&airs, &input.map(|x| height(x.len())))?;
         let traces = input
@@ -490,14 +548,15 @@ impl<D: std::borrow::Borrow<Common>> Verifier<D> {
             ensure!(tail.is_empty(), "trailing proof bytes");
             bounds(&airs, d)?;
             ensure!(
-                d[5..10]
-                    == [
-                        8,
-                        self.rom_bits,
-                        height(public.headers.len()),
-                        height(public.effects.len()),
-                        height(public.state.len())
-                    ],
+                d[11] == height(public.arguments.len())
+                    && d[5..10]
+                        == [
+                            8,
+                            self.rom_bits,
+                            height(public.headers.len()),
+                            height(public.effects.len()),
+                            height(public.state.len())
+                        ],
                 "statement shape"
             );
             verify_batch(

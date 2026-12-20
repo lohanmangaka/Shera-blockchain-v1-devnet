@@ -410,3 +410,39 @@ fn append_code_then_accept_without_programs() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn full_input_range_and_zero_fill() -> Result<()> {
+    let code = BTreeMap::from([
+        (
+            1,
+            contract::compile(
+                "EMIT arg15\nEMIT dep_amount3\nEMIT dep_asset2\nCALL 0 2 arg15 0\nEMIT r0\nHALT",
+            )?,
+        ),
+        (2, contract::compile("EMIT dep_asset3\nHALT")?),
+    ]);
+    let registry = Registry::new(&code)?;
+    let ctx = Context {
+        parent: Id([7; 32]),
+        height: 11,
+        time: 42,
+    };
+    let pre = Ledger::from([((0, USER, 5), 1000)]);
+    let calls = [(16, 4), (16, 3), (15, 1), (0, 0)].map(|(n, d)| Call {
+        sender: USER,
+        contract: 1,
+        args: vec![u128::MAX; n],
+        gas: 64000,
+        deposits: vec![(5, 1); d],
+    });
+    let mut reference = pre.clone();
+    let expected = native::execute(&code, &mut reference, ctx, &calls)?;
+    let (_, batch) = registry.prove(ctx, &pre, &calls)?;
+    assert_eq!(batch.receipts, expected);
+    assert_eq!(batch.post, root(&reference));
+    assert_eq!(expected[0].events, [u128::MAX, 1, 5, 0]);
+    assert_eq!(expected[1].events, [u128::MAX, 0, 5, 0]);
+    assert!(!expected[2].ok && !expected[3].ok);
+    registry.verifier().verify(ctx, root(&pre), &calls, &batch)
+}

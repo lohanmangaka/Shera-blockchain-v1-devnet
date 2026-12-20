@@ -40,9 +40,11 @@ const ACELL: usize = 31;
 const OPS: usize = 32;
 const ZERO: V = V::Imm(0);
 const REG: usize = 20 + OPS;
-const ENV: usize = REG + 64; // 8 arguments, 2 deposits
-const SEL: usize = ENV + 48;
-const SOURCES: usize = 12; // 16 registers, 12 input words, sender
+const SEL: usize = REG + 64;
+const SOURCES: usize = 14; // 7 x 7 selectors for 46 sources
+const ENTRY: usize = 1 + contract::MAX_DEPOSITS;
+pub(super) const WORDS: usize = contract::MAX_ARGS + 2 * contract::MAX_DEPOSITS;
+pub(super) const CHILD: usize = 43 + WORDS;
 const DST: usize = SEL + 3 * SOURCES;
 const X: usize = DST + 8;
 const Y: usize = X + 4;
@@ -55,7 +57,7 @@ const TO: usize = REM + 4;
 const CARRY: usize = TO + 4;
 pub(super) const GASBITS: usize = CARRY + 10;
 const ARGBITS: usize = GASBITS + 4;
-const LIMITBITS: usize = ARGBITS + 4;
+const LIMITBITS: usize = ARGBITS + 5;
 const FRAME: usize = LIMITBITS + 5;
 const ANCESTORS: usize = FRAME + 1; // account 1, 2, 3
 const DEPTH: usize = ANCESTORS + 3; // one hot
@@ -68,7 +70,8 @@ const MATCH: usize = NEED + 4;
 const CLOCK: usize = MATCH + 8;
 const REASONS: usize = CLOCK + 4;
 const ASSET: usize = REASONS + 1;
-pub(super) const CPU: usize = ASSET + 2;
+const LAST_IN: usize = ASSET + 2;
+pub(super) const CPU: usize = LAST_IN + 2;
 pub(super) const ROM: usize = 23;
 
 #[derive(Clone)]
@@ -85,13 +88,13 @@ fn source(v: V) -> (usize, u128) {
     match v {
         V::Reg(r) => (1 + r as usize, 0),
         V::Imm(n) => (0, n),
-        V::Arg(i) => (17 + i as usize, 0),
-        V::DepositAsset(i) => (25 + 2 * i as usize, 0),
-        V::DepositAmount(i) => (26 + 2 * i as usize, 0),
-        V::AccountLow(i) => (29 + i as usize, 0),
+        V::Arg(i) => (23 + i as usize, 0),
+        V::DepositAsset(i) => (39 + 2 * i as usize, 0),
+        V::DepositAmount(i) => (40 + 2 * i as usize, 0),
+        V::AccountLow(i) => (17 + i as usize, 0),
         V::AccountHigh(_) => (0, 0),
-        V::Height => (33, 0),
-        V::Time => (34, 0),
+        V::Height => (21, 0),
+        V::Time => (22, 0),
     }
 }
 impl Inst {
@@ -128,11 +131,10 @@ pub(super) fn compile(code: &Contract, count: usize) -> Result<Vec<Inst>> {
         };
         for v in src {
             match v {
-                V::Arg(i) if i < 8 => need = need.max(1 + usize::from(i)),
+                V::Arg(i) => need = need.max(1 + usize::from(i)),
                 V::Reg(_) | V::Imm(_) | V::Height | V::Time => {}
                 V::AccountLow(i) | V::AccountHigh(i) => account = account.max(i as usize),
-                V::DepositAsset(i) | V::DepositAmount(i) if i < 2 => {}
-                _ => anyhow::bail!("unsupported operand {v:?}"),
+                V::DepositAsset(_) | V::DepositAmount(_) => {}
             }
         }
         result.push(Inst {
@@ -147,10 +149,10 @@ pub(super) fn compile(code: &Contract, count: usize) -> Result<Vec<Inst>> {
         Ok(())
     };
     emit(START, 0, ZERO, ZERO, ZERO, 0, contract::INVOKE_GAS)?;
-    for i in 0..2 {
+    for i in 0..contract::MAX_DEPOSITS as u8 {
         emit(IN, 0, V::DepositAsset(i), V::DepositAmount(i), ZERO, 0, 0)?;
     }
-    let mut pc = 3;
+    let mut pc = ENTRY;
     for ins in code.instructions() {
         pos.push(pc);
         let gas = ins.gas();
@@ -259,17 +261,20 @@ impl Image {
         Ok(Self { rows, code })
     }
 }
-pub(super) fn env(c: &Call) -> Result<[u128; 12]> {
+pub(super) fn env(c: &Call) -> Result<[u128; WORDS]> {
     ensure!(
-        c.sender >= 1 << 31 && c.contract != 0 && c.args.len() <= 8 && c.deposits.len() <= 2,
+        c.sender >= 1 << 31
+            && c.contract != 0
+            && c.args.len() <= contract::MAX_ARGS
+            && c.deposits.len() <= contract::MAX_DEPOSITS,
         "bad call"
     );
-    let mut v = [0; 12];
+    let mut v = [0; WORDS];
     v[..c.args.len()].copy_from_slice(&c.args);
     for (i, &(a, n)) in c.deposits.iter().enumerate() {
         ensure!(a > 0 && n > 0, "empty deposit");
-        v[8 + 2 * i] = a.into();
-        v[9 + 2 * i] = n;
+        v[16 + 2 * i] = a.into();
+        v[17 + 2 * i] = n;
     }
     Ok(v)
 }
@@ -303,9 +308,6 @@ pub(super) fn public(
             f(c.args.len()),
             f(c.deposits.len()),
         ];
-        for v in env(c)? {
-            put(&mut row, v)
-        }
         row.extend(ctx.fields());
         headers.push(row);
         for (j, &x) in r.events.iter().enumerate() {
@@ -333,7 +335,7 @@ fn zero(r: &mut [F], col: usize, x: u128) {
 struct Frame {
     id: u32,
     accounts: [u32; 4],
-    args: [u128; 12],
+    args: [u128; WORDS],
     argc: usize,
     deposits: usize,
     regs: [u128; 16],
@@ -341,6 +343,7 @@ struct Frame {
     events: Vec<(usize, u128)>,
     payouts: usize,
     token: usize,
+    child_row: usize,
 }
 pub(super) fn run(
     ctx: Context,
@@ -354,6 +357,7 @@ pub(super) fn run(
     t.freq = vec![vec![F::ZERO]; image.rows.len()];
     let mut receipts = vec![];
     for (index, c) in calls.iter().enumerate() {
+        t.reads.extend([F::ZERO; WORDS]);
         let mut current = Frame {
             id: c.contract,
             accounts: [c.sender, 0, 0, 0],
@@ -422,7 +426,7 @@ pub(super) fn run(
             r[CLOCK..CLOCK + 4].copy_from_slice(&ctx.fields());
             r[19] = f(instr.need);
             r[20 + op] = F::ONE;
-            for (j, &x) in regs.iter().chain(&inputs).enumerate() {
+            for (j, &x) in regs.iter().enumerate() {
                 store(&mut r, REG + 4 * j, x)
             }
             if instr.d != 0 {
@@ -435,14 +439,22 @@ pub(super) fn run(
                 let v = match i {
                     0 => k,
                     1..=16 => regs[i - 1],
-                    17..=28 => inputs[i - 17],
-                    29..=32 => accounts[i - 29] as u128,
-                    33 => ctx.height.into(),
-                    _ => ctx.time.into(),
+                    17..=20 => accounts[i - 17] as u128,
+                    21 => ctx.height.into(),
+                    22 => ctx.time.into(),
+                    _ => {
+                        let j = i - 23;
+                        if current.token == 0 {
+                            t.reads[index * WORDS + j] += F::ONE
+                        } else {
+                            t.children[current.child_row][43 + j] += F::ONE
+                        }
+                        inputs[j]
+                    }
                 };
                 if i > 0 {
                     r[SEL + j * SOURCES + (i - 1) / 7] = F::ONE;
-                    r[SEL + j * SOURCES + 5 + (i - 1) % 7] = F::ONE
+                    r[SEL + j * SOURCES + 7 + (i - 1) % 7] = F::ONE
                 }
                 store(&mut r, X + j * 4, v);
                 v
@@ -464,8 +476,8 @@ pub(super) fn run(
             let missing = current.argc < instr.need;
             r[CARRY + 8] = F::from_bool(missing);
             bits(
-                &mut r[ARGBITS..ARGBITS + 4],
-                (16 + current.argc - instr.need) as u64 & 15,
+                &mut r[ARGBITS..ARGBITS + 5],
+                (32 + current.argc - instr.need) as u64 & 31,
             );
             let count = if matches!(op, EMIT | STOP) {
                 current.events.len()
@@ -475,12 +487,14 @@ pub(super) fn run(
             bits(&mut r[LIMITBITS..LIMITBITS + 5], count as u64);
             let optional = op == ENTER && d == 0;
             let mut fault = oog || (!optional && (missing || instr.account > stack.len()));
-            let mut next =
-                if (op == START && c.deposits.is_empty()) || (op == IN && current.deposits == 1) {
-                    3
-                } else {
-                    pc + 1
-                };
+            let last_in = pc == current.deposits;
+            r[LAST_IN] = F::from_bool(last_in);
+            r[LAST_IN + 1] = inv(r[12] - r[11]);
+            let mut next = if matches!(op, START | IN) && last_in {
+                ENTRY
+            } else {
+                pc + 1
+            };
             let mut out = 0;
             let mut diff = 0;
             let mut carry = false;
@@ -681,19 +695,27 @@ pub(super) fn run(
             let terminal = fault || (op == STOP && stack.is_empty());
             r[18] = F::from_bool(terminal);
             if !terminal && op == ENTER {
-                let mut args = [0; 12];
+                let mut args = [0; WORDS];
                 args[..8].copy_from_slice(&regs[..8]);
                 if d != 0 {
-                    args[8] = b;
-                    args[9] = d
+                    args[16] = b;
+                    args[17] = d
                 }
+                let child_row = t.children.len();
+                let mut row = vec![F::ONE, f(index), f(t.cpu.len() + 1)];
+                for &v in args[..8].iter().chain(&args[16..18]) {
+                    put(&mut row, v)
+                }
+                row.resize(CHILD, F::ZERO);
+                t.children.push(row);
                 let child = Frame {
+                    child_row,
                     id: a as u32,
                     accounts: [current.id, accounts[0], accounts[1], accounts[2]],
                     args,
                     argc: 8,
                     deposits: usize::from(d != 0),
-                    pc: if d != 0 { 1 } else { 3 },
+                    pc: if d != 0 { 1 } else { ENTRY },
                     token: t.cpu.len() + 1,
                     ..Default::default()
                 };
@@ -821,14 +843,14 @@ pub(super) fn cpu<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n: &
     ] {
         b.when(start).assert_zero(r[i])
     }
-    for &x in &r[REG..ENV] {
+    for &x in &r[REG..SEL] {
         b.when(start).assert_zero(x)
     }
     let mut header = vec![];
     for i in [2, 3, 4, 5, 8, 9, 10, 11] {
         header.push(e(i))
     }
-    header.extend(ext::<AB>(&r[ENV..SEL]));
+
     header.extend(ext::<AB>(&r[CLOCK..CLOCK + 4]));
     bus(b, "header", header, start.into());
     for k in [OWNER, NEED] {
@@ -850,7 +872,7 @@ pub(super) fn cpu<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n: &
     rom.push(r[20..REG].iter().enumerate().map(|(i, &v)| v * f(i)).sum());
     // A selector is a pair of one-hot indices or two all-zero groups
     // for a literal / absent destination. Both sums are constrained.
-    let mut index = |s: &[AB::Var], split: usize| {
+    let index = |b: &mut AB, s: &[AB::Var], split: usize| {
         for &v in s {
             b.assert_bool(v)
         }
@@ -867,27 +889,34 @@ pub(super) fn cpu<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n: &
         }
         i
     };
-    rom.push(index(&r[DST..X], 4));
+    rom.push(index(b, &r[DST..X], 4));
     for i in [13, 14, 19] {
         rom.push(e(i))
     }
     rom.push(which(NEED));
     for k in 0..3 {
         let s = &r[SEL + k * SOURCES..SEL + (k + 1) * SOURCES];
-        rom.push(index(s, 5));
+        let code = index(b, s, 7);
+        rom.push(code.clone());
+        // Sources 23..46 are immutable frame inputs. Source 22 sits
+        // in the first column of the fourth selector group.
+        let arg = s[3] * (AB::Expr::ONE - s[7]) + s[4] + s[5] + s[6];
+        let mut request = vec![e(2), e(FRAME), code - f(23)];
+        request.extend(ext::<AB>(&r[X + k * 4..X + k * 4 + 4]));
+        bus(b, "argument", request, arg.clone());
         for j in 0..4 {
-            let mut value = e(X + 4 * k + j);
-            for i in 0..28 {
-                value -= s[i / 7] * s[5 + i % 7] * r[REG + 4 * i + j]
+            let mut value = e(X + 4 * k + j) * (AB::Expr::ONE - arg.clone());
+            for i in 0..16 {
+                value -= s[i / 7] * s[7 + i % 7] * r[REG + 4 * i + j]
             }
             if j == 0 {
-                value -= s[4] * s[5] * r[4];
+                value -= s[2] * s[9] * r[4];
                 for i in 0..3 {
-                    value -= s[4] * s[6 + i] * r[ANCESTORS + i]
+                    value -= s[2] * s[10 + i] * r[ANCESTORS + i]
                 }
             }
             if j < 2 {
-                value -= s[4] * (s[9] * r[CLOCK + j] + s[10] * r[CLOCK + 2 + j]);
+                value -= s[2] * s[13] * r[CLOCK + j] + s[3] * s[7] * r[CLOCK + 2 + j]
             }
             // The residual is the committed literal, zero for other sources.
             rom.push(value)
@@ -1046,8 +1075,8 @@ pub(super) fn cpu<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n: &
     let gas_diff = radix::<AB>(&r[GASBITS..GASBITS + 4]);
     b.assert_eq(r[5] - used.clone() + oog * F::from_u64(1 << 32), gas_diff);
     b.assert_eq(r[7], used.clone() + oog * (r[5] - used));
-    let arg_diff = small::<AB>(b, &r[ARGBITS..ARGBITS + 4]);
-    b.assert_eq(r[10] - r[19] + missing * f(16), arg_diff);
+    let arg_diff = small::<AB>(b, &r[ARGBITS..ARGBITS + 5]);
+    b.assert_eq(r[10] - r[19] + missing * f(32), arg_diff);
     let count = small::<AB>(b, &r[LIMITBITS..LIMITBITS + 5]);
     b.assert_eq(count, r[16] + (op(EMIT) + op(STOP)) * (r[15] - r[16]));
     b.assert_bool(r[CARRY + 9]);
@@ -1109,7 +1138,7 @@ pub(super) fn cpu<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n: &
     child.assert_eq(n[4], r[3]);
     child.assert_eq(n[10], f(8));
     child.assert_eq(n[11], AB::Expr::ONE - dz);
-    child.assert_eq(n[12], dz * f(2) + F::ONE);
+    child.assert_eq(n[12], dz * f(ENTRY - 1) + F::ONE);
     for i in [15, 16, DEPTH] {
         child.assert_zero(n[i])
     }
@@ -1120,18 +1149,17 @@ pub(super) fn cpu<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n: &
             r[if i == 0 { 4 } else { ANCESTORS + i - 1 }],
         );
     }
-    for &v in &n[REG..ENV] {
+    for &v in &n[REG..SEL] {
         child.assert_zero(v)
     }
-    for j in 0..32 {
-        child.assert_eq(n[ENV + j], r[REG + j]);
-    }
+    let mut args = vec![e(2), r[1] + F::ONE];
+    args.extend(ext::<AB>(&r[REG..REG + 32]));
     for j in 0..4 {
-        child.assert_eq(n[ENV + 32 + j], r[Y + j] * (AB::Expr::ONE - dz));
-        child.assert_eq(n[ENV + 36 + j], r[Z + j]);
-        child.assert_zero(n[ENV + 40 + j]);
-        child.assert_zero(n[ENV + 44 + j]);
+        args.push(r[Y + j] * (AB::Expr::ONE - dz))
     }
+    args.extend(ext::<AB>(&r[Z..Z + 4]));
+    bus(b, "child-input", args, enter.clone());
+    is_zero(b, r[12] - r[11], r[LAST_IN], r[LAST_IN + 1], on);
     let mut shared = b.when(on - end);
     for i in [5, 8, 9, CLOCK, CLOCK + 1, CLOCK + 2, CLOCK + 3] {
         shared.assert_eq(n[i], r[i])
@@ -1139,19 +1167,14 @@ pub(super) fn cpu<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n: &
     shared.assert_eq(n[6], r[7]);
     shared.assert_eq(n[GLOBAL], r[GLOBAL] + op(PAY));
     let mut tr = b.when(on - end - enter - leave);
-    for i in [3, 4, 10, 11]
-        .into_iter()
-        .chain(FRAME..GLOBAL)
-        .chain(ENV..SEL)
-    {
+    for i in [3, 4, 10, 11].into_iter().chain(FRAME..GLOBAL) {
         tr.assert_eq(n[i], r[i])
     }
     tr.assert_eq(
         n[12],
         r[12]
             + F::ONE
-            + start * (r[11] - F::ONE) * (r[11] - f(2))
-            + op(IN) * r[11] * (AB::Expr::from_u8(2) - r[11])
+            + (start + op(IN)) * r[LAST_IN] * (AB::Expr::from_usize(ENTRY - 1) - r[12])
             + op(JUMP) * (AB::Expr::ONE - az) * (r[13] - r[12] - F::ONE),
     );
     tr.assert_eq(n[15], r[15] + op(EMIT));

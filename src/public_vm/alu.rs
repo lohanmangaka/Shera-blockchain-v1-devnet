@@ -337,7 +337,7 @@ pub(super) fn eval_logic<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var
         .map(|&x| Into::<AB::Expr>::into(x))
         .sum();
     b.assert_eq(high.clone() * r[71], r[72]);
-    b.assert_zero(high * (AB::Expr::ONE - r[72]));
+    b.when(r[3]).assert_zero(high * (AB::Expr::ONE - r[72]));
     let mut p = AB::Expr::ONE;
     for i in 0..5 {
         p *= r[4 + i] * F::from_u64((1u64 << (1 << i)) - 1) + F::ONE

@@ -1,0 +1,9 @@
+# Public contract VM research
+
+Base f5e6707. Builds and tests only in GitHub Actions. No consensus changes.
+
+1. The first checkpoint adds the non-hiding Goldilocks AIR and forged trace tests, initially built under cfg(test). The development workflow runs just the relevant ARM64 jobs. Restore checks.yml before final validation.
+2. Next connect the shared interpreter, compile narrow arithmetic to scalar rows and wide arithmetic to bounded carry rows. Authenticate the verifier's trie reads from a single state and registry witness. Bind public effects, program and both roots before proving.
+3. Differential tests, real signed AMM and mixed-contract measurements, report, full checks.
+
+Initial estimate for the public benchmark amounts: 33–36 executed instructions, six checked arithmetic operations (eight range rows including quotient, remainder and slack), six comparisons, 21 committed columns. The public verifier still processes control flow, BLAKE3, signatures and trie paths. These are design estimates, not measured costs. The composition is unreviewed math.

@@ -1,0 +1,23 @@
+name: Contract VM research
+on:
+  push:
+    branches: [research/provable-vm]
+permissions:
+  contents: read
+jobs:
+  vm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/cache@v4
+        with:
+          path: target
+          key: provable-arm-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            provable-arm-${{ hashFiles('Cargo.lock') }}-
+      - run: cargo fmt --check
+      - run: cargo test --locked --release --lib ledger::vm -- --nocapture

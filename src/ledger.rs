@@ -1,4 +1,6 @@
 //! SQLite-backed state transitions. The write transaction includes the trie, blocks and receipts.
+#[cfg(test)]
+mod vm;
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},

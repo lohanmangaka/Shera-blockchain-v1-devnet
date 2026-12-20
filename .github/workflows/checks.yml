@@ -1,6 +1,7 @@
 name: Shera checks
 on:
   push:
+    branches-ignore: [research/provable-vm]
   pull_request:
 jobs:
   validate:

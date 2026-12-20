@@ -4107,6 +4107,7 @@ dependencies = [
  "anyhow",
  "crt-zkvm",
  "miden-core",
+ "miden-core-lib",
  "miden-vm",
  "serde_json",
 ]

@@ -1,0 +1,508 @@
+//! Deployment-time backend. All generated addresses and jump targets come from
+//! the parsed instruction stream. No contract source is interpolated as MASM.
+use crate::model::*;
+use anyhow::{Result, bail, ensure};
+use crt_zkvm::contract::{Contract, Instruction as I, Op, Operand as V};
+use miden_core_lib::CoreLibrary;
+use miden_vm::{Assembler, Program, assembly::Linkage};
+
+// Addresses here count words. Only emitted instructions use limb offsets.
+const PRE: usize = 80;
+const POST: usize = 81;
+const CALLS: usize = 82;
+const RECEIPTS: usize = 83;
+const COUNT: usize = 84;
+const HEIGHT: usize = 85;
+const TIME: usize = 86;
+const CALL: usize = 100;
+const SENDER: usize = CALL;
+const ID: usize = CALL + 1;
+const GAS_LIMIT: usize = CALL + 2;
+const ARGC: usize = CALL + 3;
+const ARG: usize = CALL + 4;
+const DEP: usize = CALL + 12;
+const REG: usize = 120;
+const EVENT: usize = 158;
+const PAY: usize = 159;
+const GAS: usize = 160;
+const OK: usize = 161;
+const PC: usize = 162;
+const NE: usize = 163;
+const NP: usize = 164;
+const KEY: usize = 165;
+const VALUE: usize = 166;
+const TAG: usize = 167;
+const FOUND: usize = 168;
+const SRC: usize = 169;
+const DST: usize = 170;
+const ASSET: usize = 171;
+const AMOUNT: usize = 172;
+const PTR: usize = 173;
+const TMP: usize = 174;
+
+#[derive(Default)]
+struct Emit(String);
+impl Emit {
+    fn op(&mut self, s: impl AsRef<str>) {
+        self.0.push_str(s.as_ref());
+        self.0.push('\n');
+    }
+    fn push(&mut self, v: usize) {
+        self.op(format!("push.{v}"))
+    }
+    fn literal(&mut self, n: u128) {
+        let [a, b, c, d] = limbs(n);
+        self.op(format!("push.{d}.{c}.{b}.{a}"))
+    }
+    fn load(&mut self, i: usize) {
+        self.op(format!("padw mem_loadw_le.{}", 4 * i))
+    }
+    fn store(&mut self, i: usize) {
+        self.op(format!("mem_storew_le.{} dropw", 4 * i))
+    }
+    fn get(&mut self, i: usize) {
+        self.op(format!("mem_load.{}", 4 * i))
+    }
+    fn set(&mut self, i: usize) {
+        self.op(format!("mem_store.{}", 4 * i))
+    }
+    fn assign(&mut self, i: usize, v: usize) {
+        self.push(v);
+        self.set(i)
+    }
+    fn init(&mut self, i: usize, v: u128) {
+        self.literal(v);
+        self.store(i)
+    }
+    fn copy(&mut self, from: usize, to: usize) {
+        self.load(from);
+        self.store(to)
+    }
+    fn scalar_word(&mut self) {
+        self.op("push.0.0.0 movup.3")
+    }
+    fn fail(&mut self) {
+        self.assign(OK, 0)
+    }
+    fn fault(&mut self) {
+        self.op("if.true");
+        self.fail();
+        self.op("end")
+    }
+    fn ok(&mut self) {
+        self.get(OK);
+        self.op("if.true")
+    }
+    fn limit(&mut self) {
+        self.get(GAS);
+        self.get(GAS_LIMIT);
+        self.op("u32gt if.true");
+        self.get(GAS_LIMIT);
+        self.set(GAS);
+        self.fail();
+        self.op("end");
+    }
+    fn read(&mut self, x: V) -> Result<()> {
+        match x {
+            V::Reg(r) => self.load(REG + r as usize),
+            V::Imm(n) => self.literal(n),
+            V::Arg(i) if (i as usize) < ARGS => {
+                self.get(ARGC);
+                self.push(i as usize);
+                self.op("u32lte");
+                self.fault();
+                self.load(ARG + i as usize)
+            }
+            V::DepositAsset(i) if i < 2 => self.load(DEP + i as usize * 2),
+            V::DepositAmount(i) if i < 2 => self.load(DEP + i as usize * 2 + 1),
+            V::Height => self.load(HEIGHT),
+            V::Time => self.load(TIME),
+            V::AccountLow(0) => self.load(SENDER),
+            V::AccountHigh(0) => self.literal(0),
+            _ => bail!("operand {x:?} exceeds the bounded public domain"),
+        }
+        Ok(())
+    }
+    fn binary(&mut self, op: Op, a: V, b: V) -> Result<()> {
+        self.read(a)?;
+        self.read(b)?;
+        match op {
+            Op::Add | Op::Sub | Op::Mul => {
+                self.op(match op {
+                    Op::Add => "exec.u128::overflowing_add",
+                    Op::Sub => "exec.u128::overflowing_sub",
+                    _ => "exec.u128::overflowing_mul",
+                });
+                self.fault()
+            }
+            Op::Lt | Op::Le | Op::Eq => {
+                self.op(match op {
+                    Op::Lt => "exec.u128::lt",
+                    Op::Le => "exec.u128::lte",
+                    _ => "exec.u128::eq",
+                });
+                self.scalar_word()
+            }
+            Op::Min => self.op("exec.u128::min"),
+            Op::Max => self.op("exec.u128::max"),
+            Op::Hash => {
+                self.op("hmerge");
+                for _ in 0..4 {
+                    self.op("u32split swap drop movdn.3")
+                }
+            }
+            Op::And => self.op("exec.u128::and"),
+            Op::Or => self.op("exec.u128::or"),
+            Op::Xor => self.op("exec.u128::xor"),
+            Op::Div | Op::Mod => {
+                self.op("dupw exec.u128::eqz if.true dropw");
+                self.fail();
+                self.op("else");
+                self.op(if op == Op::Div {
+                    "exec.u128::div"
+                } else {
+                    "exec.u128::mod"
+                });
+                self.op("end")
+            }
+            Op::Shl | Op::Shr => {
+                self.op("dupw");
+                self.literal(128);
+                self.op("exec.u128::lt if.true movdn.3 drop drop drop");
+                self.op(if op == Op::Shl {
+                    "exec.u128::shl"
+                } else {
+                    "exec.u128::shr"
+                });
+                self.op("else dropw dropw padw end")
+            }
+        }
+        Ok(())
+    }
+    fn muldiv(&mut self, a: V, b: V, c: V) -> Result<()> {
+        // Zero-extend both inputs to u256. Their product always fits.
+        self.read(c)?;
+        self.store(TMP);
+        self.load(TMP);
+        self.op("exec.u128::eqz if.true");
+        self.fail();
+        self.op("padw else");
+        self.op("padw");
+        self.read(a)?;
+        self.op("padw");
+        self.read(b)?;
+        self.op("exec.u256::wrapping_mul padw");
+        self.load(TMP);
+        self.op("exec.u256::div swapw exec.u128::eqz not");
+        self.fault();
+        self.op("end");
+        Ok(())
+    }
+
+    fn access(&mut self, owner: Option<u8>, key: V, value: Option<V>) -> Result<()> {
+        self.read(key)?;
+        self.store(KEY);
+        if let Some(v) = value {
+            self.read(v)?;
+            self.store(VALUE)
+        } else {
+            self.init(VALUE, 0)
+        }
+        self.get(ID);
+        match owner {
+            None => {}
+            Some(0) => {
+                self.get(SENDER);
+                self.op("add.1 mul.8 add")
+            }
+            _ => bail!("unknown account"),
+        }
+        self.set(TAG);
+        self.assign(FOUND, 0);
+        for k in 0..SLOTS {
+            let loc = BAL + 3 * k;
+            self.get(FOUND);
+            self.op("eq.0 if.true");
+            self.get(loc);
+            self.get(TAG);
+            self.op("eq");
+            self.load(KEY);
+            self.load(loc + 1);
+            self.op("exec.u128::eq and");
+            if value.is_some() {
+                self.get(loc);
+                self.op("eq.0 or")
+            }
+            self.op("if.true");
+            self.assign(FOUND, 1);
+            if value.is_some() {
+                self.get(TAG);
+                self.set(loc);
+                self.copy(KEY, loc + 1);
+                self.copy(VALUE, loc + 2);
+            } else {
+                self.copy(loc + 2, VALUE)
+            }
+            self.op("end end");
+        }
+        if value.is_some() {
+            self.get(FOUND);
+            self.op("not");
+            self.fault()
+        } else {
+            self.load(VALUE)
+        }
+        Ok(())
+    }
+    fn transfer_proc(&mut self) {
+        self.op("proc transfer");
+        self.load(ASSET);
+        self.literal(1);
+        self.op("exec.u128::eq");
+        self.load(ASSET);
+        self.literal(2);
+        self.op("exec.u128::eq or if.true");
+        for (who, sub) in [(SRC, true), (DST, false)] {
+            self.get(who);
+            self.op("mul.2");
+            self.get(ASSET);
+            self.op("add sub.1 mul.4");
+            self.set(PTR);
+            self.op("padw");
+            self.get(PTR);
+            self.op("mem_loadw_le");
+            self.load(AMOUNT);
+            self.op(if sub {
+                "exec.u128::overflowing_sub"
+            } else {
+                "exec.u128::overflowing_add"
+            });
+            self.fault();
+            self.get(PTR);
+            self.op("mem_storew_le dropw");
+        }
+        self.op("else");
+        self.fail();
+        self.op("end end");
+    }
+    fn payout(&mut self, asset: V, n: V) -> Result<()> {
+        self.read(asset)?;
+        self.store(ASSET);
+        self.read(n)?;
+        self.store(AMOUNT);
+        self.load(AMOUNT);
+        self.op("exec.u128::eqz");
+        self.fault();
+        self.get(NP);
+        self.op("add.1 dup");
+        self.set(NP);
+        self.op("gt.16");
+        self.fault();
+        self.get(ID);
+        self.set(SRC);
+        self.get(SENDER);
+        self.set(DST);
+        self.op("exec.transfer");
+        self.load(PAY);
+        self.get(DST);
+        self.op("mul.8");
+        self.get(ASSET);
+        self.op("add");
+        self.scalar_word();
+        self.op("hmerge");
+        self.load(AMOUNT);
+        self.op("hmerge");
+        self.store(PAY);
+        Ok(())
+    }
+    fn program(&mut self, code: &Contract) -> Result<()> {
+        self.assign(PC, 0);
+        for (i, ins) in code.instructions().iter().enumerate() {
+            self.get(PC);
+            self.push(i);
+            self.op("eq");
+            self.get(OK);
+            self.op("and if.true");
+            self.assign(PC, i + 1);
+            self.get(GAS);
+            self.push(ins.gas() as usize);
+            self.op("add");
+            self.set(GAS);
+            self.limit();
+            self.ok();
+            match *ins {
+                I::Load(d, a) => {
+                    self.read(a)?;
+                    self.store(REG + d as usize)
+                }
+                I::Binary(op, d, a, b) => {
+                    self.binary(op, a, b)?;
+                    self.store(REG + d as usize)
+                }
+                I::MulDiv(d, a, b, c) => {
+                    self.muldiv(a, b, c)?;
+                    self.store(REG + d as usize)
+                }
+                I::Jump(a, d) => {
+                    self.read(a)?;
+                    self.op("exec.u128::eqz not if.true");
+                    self.assign(PC, d);
+                    self.op("end")
+                }
+                I::Assert(a, b) => {
+                    self.read(a)?;
+                    self.read(b)?;
+                    self.op("exec.u128::neq");
+                    self.fault()
+                }
+                I::Require(a) => {
+                    self.read(a)?;
+                    self.op("exec.u128::eqz");
+                    self.fault()
+                }
+                I::Load128(d, owner, k) => {
+                    self.access(owner, k, None)?;
+                    self.store(REG + d as usize)
+                }
+                I::Store128(owner, k, v) => self.access(owner, k, Some(v))?,
+                I::Pay(asset, n, 0) => self.payout(asset, n)?,
+                I::Emit(a) => {
+                    self.get(NE);
+                    self.op("add.1 dup");
+                    self.set(NE);
+                    self.op("gt.16");
+                    self.fault();
+                    self.load(EVENT);
+                    self.read(a)?;
+                    self.op("hmerge");
+                    self.store(EVENT);
+                }
+                I::Stop => self.assign(PC, code.len()),
+                _ => bail!("unsupported instruction {ins:?}"),
+            }
+            self.op("end end");
+        }
+        Ok(())
+    }
+    fn absorb(&mut self, root: usize, base: usize, n: usize) {
+        self.load(root);
+        for i in base..base + n {
+            self.load(i);
+            self.op("hmerge")
+        }
+        self.store(root);
+    }
+    fn input(&mut self, base: usize, n: usize) {
+        for i in base..base + n {
+            self.op("adv_push adv_push adv_push adv_push u32assertw");
+            self.store(i)
+        }
+    }
+    fn driver(mut self, code: &[Contract]) -> Result<String> {
+        self.op("use miden::core::math::u128 use miden::core::math::u256");
+        self.transfer_proc();
+        self.op("begin");
+        self.set(COUNT);
+        self.set(HEIGHT);
+        self.set(TIME);
+        self.input(0, SIZE);
+        self.init(PRE, STATE_TAG);
+        self.absorb(PRE, 0, SIZE);
+        self.init(CALLS, CALL_TAG);
+        self.init(RECEIPTS, RECEIPT_TAG);
+        self.get(COUNT);
+        self.op("neq.0 while.true");
+        self.input(CALL, CALL_SIZE);
+        self.absorb(CALLS, CALL, CALL_SIZE);
+        for i in 0..SIZE {
+            self.copy(i, i + 40)
+        }
+        for i in REG..REG + 16 {
+            self.init(i, 0)
+        }
+        self.assign(OK, 1);
+        self.assign(NE, 0);
+        self.assign(NP, 0);
+        self.init(EVENT, EVENT_TAG);
+        self.init(PAY, PAY_TAG);
+        self.assign(GAS, 21000);
+        for d in [DEP, DEP + 2] {
+            self.get(d);
+            self.op("neq.0 if.true");
+            self.get(GAS);
+            self.op("add.2500");
+            self.set(GAS);
+            self.op("end");
+        }
+        self.limit();
+        self.get(ID);
+        self.push(USERS);
+        self.op("u32lt");
+        self.get(ID);
+        self.push(USERS + code.len());
+        self.op("u32gte or");
+        self.fault();
+        for d in [DEP, DEP + 2] {
+            self.get(d);
+            self.op("neq.0");
+            self.get(OK);
+            self.op("and if.true");
+            self.copy(d, ASSET);
+            self.copy(d + 1, AMOUNT);
+            self.get(SENDER);
+            self.set(SRC);
+            self.get(ID);
+            self.set(DST);
+            self.op("exec.transfer end");
+        }
+        for (i, c) in code.iter().enumerate() {
+            self.get(ID);
+            self.push(USERS + i);
+            self.op("eq if.true");
+            self.program(c)?;
+            self.op("end");
+        }
+        self.get(OK);
+        self.op("eq.0 if.true");
+        for i in 0..SIZE {
+            self.copy(i + 40, i)
+        }
+        self.init(EVENT, EVENT_TAG);
+        self.init(PAY, PAY_TAG);
+        self.op("end");
+        self.load(RECEIPTS);
+        for i in [OK, GAS, EVENT, PAY] {
+            self.load(i);
+            self.op("hmerge")
+        }
+        self.store(RECEIPTS);
+        self.get(COUNT);
+        self.op("sub.1 dup");
+        self.set(COUNT);
+        self.op("neq.0 end");
+        self.init(POST, STATE_TAG);
+        self.absorb(POST, 0, SIZE);
+        for (i, op) in [
+            (RECEIPTS, "swapw.3"),
+            (CALLS, "swapw.2"),
+            (POST, "swapw"),
+            (PRE, "end"),
+        ] {
+            self.op(format!("mem_loadw_le.{} {op}", i * 4));
+        }
+        Ok(self.0)
+    }
+}
+
+pub fn build(code: &[Contract]) -> Result<Program> {
+    ensure!((1..=CONTRACTS).contains(&code.len()), "bad registry size");
+    let source = Emit::default().driver(code)?;
+    let lib = CoreLibrary::default();
+    let assembler = Assembler::default()
+        .with_package(lib.package(), Linkage::Dynamic)
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    Ok(assembler
+        .assemble_program("shera", source)
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?
+        .unwrap_program())
+}

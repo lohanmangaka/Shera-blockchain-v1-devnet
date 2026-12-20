@@ -20,7 +20,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         with:
           path: target/guest
           key: public-exec-arm-v1-${{ github.sha }}
@@ -32,4 +32,11 @@ jobs:
           name: execution-lock
           path: execution/Cargo.lock
       - run: cargo test --release --locked --no-run
-      - run: cargo test --release --locked -- --nocapture
+      - uses: actions/cache/save@v4
+        with:
+          path: target/guest
+          key: public-exec-arm-v1-${{ github.sha }}
+      - name: One CPU, one test thread
+        run: |
+          cpu=$(python3 -c "import os;print(min(os.sched_getaffinity(0)))")
+          taskset -c "$cpu" cargo test --release --locked -- --nocapture --test-threads=1

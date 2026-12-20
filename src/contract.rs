@@ -31,7 +31,7 @@ pub const MAX_CALL_DEPTH: usize = 4;
 pub const CALL_WORDS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Operand {
+pub enum Operand {
     Reg(u8),
     Imm(u128),
     Arg(u8),
@@ -44,7 +44,7 @@ pub(crate) enum Operand {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Op {
+pub enum Op {
     Add,
     Sub,
     Mul,
@@ -72,7 +72,7 @@ impl Op {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Instruction {
+pub enum Instruction {
     Load(u8, Operand),
     Binary(Op, u8, Operand, Operand),
     MulDiv(u8, Operand, Operand, Operand),
@@ -92,12 +92,32 @@ pub(crate) enum Instruction {
     Stop,
 }
 
+impl Instruction {
+    pub fn gas(&self) -> u64 {
+        match self {
+            Instruction::Binary(op, ..) => op.gas(),
+            Instruction::MulDiv(..) => HEAVY_GAS,
+            Instruction::Load128(..) | Instruction::Cell(..) => LOAD_GAS,
+            Instruction::Store128(..) => STORE_GAS,
+            Instruction::Pay(..) => PAY_GAS,
+            Instruction::Emit(..) => EMIT_GAS,
+            Instruction::Call(..) => CALL_GAS,
+            _ => STEP_GAS,
+        }
+    }
+}
+
 /// A compiled contract.
 #[derive(Clone, Debug)]
 pub struct Contract {
     pub(crate) code: Vec<Instruction>,
 }
 impl Contract {
+    /// Read-only bytecode for proof backends. Construction still requires the compiler.
+    pub fn instructions(&self) -> &[Instruction] {
+        &self.code
+    }
+
     pub fn len(&self) -> usize {
         self.code.len()
     }
@@ -325,6 +345,12 @@ pub struct Env<'a> {
 /// Storage and token access provided by the ledger. `None` selects the
 /// contract's global keys and `Some(i)` the keys of call account i.
 pub trait Host {
+    /// The protocol's storage hash. Alternate execution domains may define
+    /// their own domain-separated hash without changing protocol 4.
+    fn hash(&self, a: u128, b: u128) -> u128 {
+        hash_words(a, b)
+    }
+
     fn load(&mut self, account: Option<usize>, key: u128) -> Result<u128>;
     fn store(&mut self, account: Option<usize>, key: u128, value: u128) -> Result<()>;
     fn pay(&mut self, asset: u128, amount: u128, account: usize) -> Result<()>;
@@ -419,16 +445,7 @@ fn execute(
                 Operand::AccountLow(i) => account_word(i, false)?,
             })
         };
-        let cost = match instruction {
-            Instruction::Binary(op, ..) => op.gas(),
-            Instruction::MulDiv(..) => HEAVY_GAS,
-            Instruction::Load128(..) | Instruction::Cell(..) => LOAD_GAS,
-            Instruction::Store128(..) => STORE_GAS,
-            Instruction::Pay(..) => PAY_GAS,
-            Instruction::Emit(..) => EMIT_GAS,
-            Instruction::Call(..) => CALL_GAS,
-            _ => STEP_GAS,
-        };
+        let cost = instruction.gas();
         *gas = gas.saturating_add(cost);
         ensure!(*gas <= gas_limit, "out of gas");
         let mut next = pc + 1;
@@ -463,7 +480,7 @@ fn execute(
                         .ok()
                         .and_then(|n| a.checked_shr(n))
                         .unwrap_or(0),
-                    Op::Hash => hash_words(a, b),
+                    Op::Hash => host.hash(a, b),
                 };
             }
             Instruction::MulDiv(d, a, b, c) => {

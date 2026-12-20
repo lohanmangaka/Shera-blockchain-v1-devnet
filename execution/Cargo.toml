@@ -10,3 +10,4 @@ crt-zkvm = { path = ".." }
 miden-vm = "=0.36.7"
 miden-core = "=0.36.7"
 serde_json = "1"
+miden-core-lib = "=0.36.7"

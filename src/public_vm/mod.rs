@@ -313,7 +313,11 @@ impl Registry {
             stark: vec![],
         };
         let public = Public::new(calls, &batch.receipts, &batch.delta)?;
-        let airs = public.tables();
+        let mut airs = public.tables();
+        // Lookup generation reads the unextended base matrices. Verification
+        // uses just their authenticated PCS commitment and dimensions.
+        airs[5].pre = Some(RowMajorMatrix::new((0..256).map(f).collect(), 1));
+        airs[6].pre = Some(matrix(&self.image.rows, ROM));
         let input = [
             &t.cpu,
             &t.add,

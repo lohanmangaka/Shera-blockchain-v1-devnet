@@ -9,7 +9,10 @@ use crt_zkvm::{
 struct Local<'a> {
     code: &'a [Contract],
     state: &'a mut State,
-    caller: usize,
+    accounts: Vec<usize>,
+    stack: Vec<usize>,
+    height: u32,
+    time: u32,
     id: usize,
     payments: &'a mut Vec<(usize, u128, u128)>,
 }
@@ -37,14 +40,14 @@ impl Host for Local<'_> {
         hash_key(a, b)
     }
     fn load(&mut self, i: Option<usize>, k: u128) -> Result<u128> {
-        Ok(self.state.lookup(self.id, i.map(|_| self.caller), k))
+        Ok(self.state.lookup(self.id, i.map(|i| self.accounts[i]), k))
     }
     fn store(&mut self, i: Option<usize>, k: u128, x: u128) -> Result<()> {
-        self.state.store(self.id, i.map(|_| self.caller), k, x)
+        self.state.store(self.id, i.map(|i| self.accounts[i]), k, x)
     }
-    fn pay(&mut self, a: u128, n: u128, _: usize) -> Result<()> {
-        self.transfer(self.id, self.caller, a, n)?;
-        self.payments.push((self.caller, a, n));
+    fn pay(&mut self, a: u128, n: u128, i: usize) -> Result<()> {
+        self.transfer(self.id, self.accounts[i], a, n)?;
+        self.payments.push((self.accounts[i], a, n));
         Ok(())
     }
     fn cell(&mut self, _: Id, _: Option<usize>, _: u64) -> Result<u64> {
@@ -52,15 +55,68 @@ impl Host for Local<'_> {
     }
     fn call(
         &mut self,
-        _: Id,
-        _: [u128; 8],
-        _: Option<(u128, u128)>,
-        _: u64,
+        callee: Id,
+        args: [u128; 8],
+        deposit: Option<(u128, u128)>,
+        gas: u64,
     ) -> contract::Execution {
-        contract::Execution {
-            gas_used: 0,
-            result: Err(anyhow::anyhow!("outside profile")),
-        }
+        let prepare = (|| -> Result<_> {
+            let [high, low] = contract::id_words(callee);
+            let id = usize::try_from(low)?;
+            ensure!(
+                high == 0
+                    && self.stack.len() < contract::MAX_CALL_DEPTH
+                    && !self.stack.contains(&id),
+                "invalid call path"
+            );
+            let program = self
+                .code
+                .get(id.wrapping_sub(USERS))
+                .ok_or_else(|| anyhow::anyhow!("unknown callee"))?;
+            let mut deposits = vec![];
+            if let Some((a, n)) = deposit {
+                self.transfer(self.id, id, a, n)?;
+                deposits.push((a as u64, n));
+            }
+            Ok((id, program, deposits))
+        })();
+        let (id, program, deposits) = match prepare {
+            Ok(v) => v,
+            Err(e) => {
+                return contract::Execution {
+                    gas_used: 0,
+                    result: Err(e),
+                };
+            }
+        };
+        let mut stack = self.stack.clone();
+        stack.push(id);
+        let accounts: Vec<_> = std::iter::once(self.id)
+            .chain(self.accounts.iter().copied())
+            .take(contract::MAX_ACCOUNTS)
+            .collect();
+        let ids: Vec<_> = accounts
+            .iter()
+            .map(|&i| contract::id_from_words(0, i as u128))
+            .collect();
+        let env = Env {
+            args: &args,
+            deposits: &deposits,
+            accounts: &ids,
+            height: self.height.into(),
+            time: self.time.into(),
+        };
+        let mut nested = Local {
+            code: self.code,
+            state: self.state,
+            accounts,
+            stack,
+            id,
+            height: self.height,
+            time: self.time,
+            payments: self.payments,
+        };
+        contract::run(program, &env, &mut nested, gas)
     }
 }
 
@@ -94,7 +150,10 @@ pub fn execute(
             let mut host = Local {
                 code,
                 state: &mut work,
-                caller,
+                accounts: vec![caller],
+                stack: vec![id],
+                height,
+                time,
                 id,
                 payments: &mut r.payments,
             };

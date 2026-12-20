@@ -41,11 +41,20 @@ const PTR: usize = 173;
 const TMP: usize = 174;
 
 #[derive(Default)]
-struct Emit(String);
+struct Emit {
+    source: String,
+    depth: usize,
+    contracts: usize,
+}
+const RETURN: usize = 140;
+// Saved frames never overlap the state journal or the transient registers.
+fn saved(depth: usize, word: usize) -> usize {
+    200 + 100 * depth + (word - CALL)
+}
 impl Emit {
     fn op(&mut self, s: impl AsRef<str>) {
-        self.0.push_str(s.as_ref());
-        self.0.push('\n');
+        self.source.push_str(s.as_ref());
+        self.source.push('\n');
     }
     fn push(&mut self, v: usize) {
         self.op(format!("push.{v}"))
@@ -75,8 +84,12 @@ impl Emit {
         self.store(i)
     }
     fn copy(&mut self, from: usize, to: usize) {
-        self.load(from);
-        self.store(to)
+        // Used only at a statement boundary, with no live stack operands.
+        self.op(format!(
+            "mem_loadw_le.{} mem_storew_le.{}",
+            4 * from,
+            4 * to
+        ))
     }
     fn scalar_word(&mut self) {
         self.op("push.0.0.0 movup.3")
@@ -103,6 +116,16 @@ impl Emit {
         self.fail();
         self.op("end");
     }
+    fn account(&mut self, i: u8) {
+        if i == 0 {
+            self.get(SENDER)
+        } else if usize::from(i) <= self.depth {
+            self.get(saved(self.depth - usize::from(i), SENDER))
+        } else {
+            self.fail();
+            self.push(0)
+        }
+    }
     fn read(&mut self, x: V) -> Result<()> {
         match x {
             V::Reg(r) => self.load(REG + r as usize),
@@ -118,8 +141,14 @@ impl Emit {
             V::DepositAmount(i) if i < 2 => self.load(DEP + i as usize * 2 + 1),
             V::Height => self.load(HEIGHT),
             V::Time => self.load(TIME),
-            V::AccountLow(0) => self.load(SENDER),
-            V::AccountHigh(0) => self.literal(0),
+            V::AccountLow(i) => {
+                self.account(i);
+                self.scalar_word()
+            }
+            V::AccountHigh(i) => {
+                self.account(i);
+                self.op("drop padw")
+            }
             _ => bail!("operand {x:?} exceeds the bounded public domain"),
         }
         Ok(())
@@ -217,11 +246,10 @@ impl Emit {
         self.get(ID);
         match owner {
             None => {}
-            Some(0) => {
-                self.get(SENDER);
+            Some(i) => {
+                self.account(i);
                 self.op("add.1 mul.8 add")
             }
-            _ => bail!("unknown account"),
         }
         self.set(TAG);
         self.assign(FOUND, 0);
@@ -291,7 +319,7 @@ impl Emit {
         self.fail();
         self.op("end end");
     }
-    fn payout(&mut self, asset: V, n: V) -> Result<()> {
+    fn payout(&mut self, asset: V, n: V, to: u8) -> Result<()> {
         self.read(asset)?;
         self.store(ASSET);
         self.read(n)?;
@@ -306,7 +334,7 @@ impl Emit {
         self.fault();
         self.get(ID);
         self.set(SRC);
-        self.get(SENDER);
+        self.account(to);
         self.set(DST);
         self.op("exec.transfer");
         self.load(PAY);
@@ -388,8 +416,16 @@ impl Emit {
                     self.store(REG + d as usize)
                 }
                 I::Store128(owner, k, v) => self.access(owner, k, Some(v))?,
-                I::Pay(asset, n, 0) => self.payout(asset, n)?,
+                I::Pay(asset, n, to) => self.payout(asset, n, to)?,
+                I::Call(hi, lo, asset, amount) => self.nested(hi, lo, asset, amount)?,
                 I::Emit(a) => {
+                    if self.depth > 0 {
+                        self.get(NE);
+                        self.op("lt.8 if.true");
+                        self.read(a)?;
+                        self.get(NE);
+                        self.op(format!("mul.4 add.{} mem_storew_le dropw end", RETURN * 4));
+                    }
                     self.get(NE);
                     self.op("add.1 dup");
                     self.set(NE);
@@ -418,38 +454,143 @@ impl Emit {
         }
         self.store(root);
     }
-    fn input(&mut self, base: usize, n: usize) {
+    fn input(&mut self, base: usize, n: usize, h: usize) {
+        self.load(h);
         for i in base..base + n {
-            self.op("adv_push adv_push adv_push adv_push u32assertw");
-            self.store(i)
+            self.op(format!(
+                "adv_push adv_push adv_push adv_push u32assertw mem_storew_le.{} hmerge",
+                4 * i
+            ));
         }
+        self.store(h)
     }
+    fn enter(&mut self) {
+        for i in REG..REG + 16 {
+            self.init(i, 0)
+        }
+        if self.depth > 0 {
+            for i in RETURN..RETURN + 8 {
+                self.init(i, 0)
+            }
+        }
+        self.assign(NE, 0);
+        self.assign(NP, 0);
+        self.init(EVENT, EVENT_TAG);
+    }
+    fn nested(&mut self, hi: V, lo: V, asset: V, amount: V) -> Result<()> {
+        let depth = self.depth;
+        if depth + 1 >= self.contracts {
+            self.fail();
+            return Ok(());
+        }
+        self.limit();
+        self.ok();
+        self.read(hi)?;
+        self.op("exec.u128::eqz not");
+        self.fault();
+        self.read(lo)?;
+        self.store(TMP);
+        self.load(TMP);
+        self.literal(USERS as u128);
+        self.op("exec.u128::lt");
+        self.fault();
+        self.load(TMP);
+        self.literal((USERS + self.contracts) as u128);
+        self.op("exec.u128::gte");
+        self.fault();
+        for ancestor in 0..=depth {
+            self.get(TMP);
+            self.get(if ancestor == depth {
+                ID
+            } else {
+                saved(ancestor, ID)
+            });
+            self.op("eq");
+            self.fault();
+        }
+        self.read(amount)?;
+        self.store(AMOUNT);
+        self.init(ASSET, 0);
+        self.load(AMOUNT);
+        self.op("exec.u128::eqz not if.true");
+        self.read(asset)?;
+        self.store(ASSET);
+        self.get(ID);
+        self.set(SRC);
+        self.get(TMP);
+        self.set(DST);
+        // No invalid ID can contribute to a memory address.
+        self.ok();
+        self.op("exec.transfer end end");
+        self.ok();
+        // The caller's low registers are replaced by return values. Gas,
+        // OK, the ordered payment digest and the rollback journal are shared.
+        let frame = (CALL..CALL + CALL_SIZE)
+            .chain(REG + 8..REG + 16)
+            .chain([EVENT, NE, NP, PC])
+            .chain(RETURN..RETURN + if depth == 0 { 0 } else { 8 })
+            .collect::<Vec<_>>();
+        for &i in &frame {
+            self.copy(i, saved(depth, i))
+        }
+        self.copy(ID, SENDER);
+        self.copy(TMP, ID);
+        self.assign(ARGC, 8);
+        for i in 0..8 {
+            self.copy(REG + i, ARG + i)
+        }
+        self.copy(ASSET, DEP);
+        self.copy(AMOUNT, DEP + 1);
+        self.init(DEP + 2, 0);
+        self.init(DEP + 3, 0);
+        self.op(format!("exec.dispatch{}", depth + 1));
+        for i in 0..8 {
+            self.copy(RETURN + i, REG + i)
+        }
+        for &i in &frame {
+            self.copy(saved(depth, i), i)
+        }
+        self.op("end end");
+        Ok(())
+    }
+
     fn driver(mut self, code: &[Contract]) -> Result<String> {
         self.op("use miden::core::math::u128 use miden::core::math::u256");
         self.transfer_proc();
+        self.contracts = code.len();
+        let nested = code
+            .iter()
+            .any(|c| c.instructions().iter().any(|i| matches!(i, I::Call(..))));
+        // A valid path may not repeat a contract. A leaf therefore needs
+        // no copies of the dispatcher below the registry size.
+        for depth in (0..if nested { code.len() } else { 1 }).rev() {
+            self.depth = depth;
+            self.op(format!("proc dispatch{depth}"));
+            self.enter();
+            for (i, c) in code.iter().enumerate() {
+                self.get(ID);
+                self.push(USERS + i);
+                self.op("eq if.true");
+                self.program(c)?;
+                self.op("end");
+            }
+            self.op("end");
+        }
         self.op("begin");
         self.set(COUNT);
         self.set(HEIGHT);
         self.set(TIME);
-        self.input(0, SIZE);
         self.init(PRE, STATE_TAG);
-        self.absorb(PRE, 0, SIZE);
+        self.input(0, SIZE, PRE);
         self.init(CALLS, CALL_TAG);
         self.init(RECEIPTS, RECEIPT_TAG);
         self.get(COUNT);
         self.op("neq.0 while.true");
-        self.input(CALL, CALL_SIZE);
-        self.absorb(CALLS, CALL, CALL_SIZE);
+        self.input(CALL, CALL_SIZE, CALLS);
         for i in 0..SIZE {
             self.copy(i, i + 40)
         }
-        for i in REG..REG + 16 {
-            self.init(i, 0)
-        }
         self.assign(OK, 1);
-        self.assign(NE, 0);
-        self.assign(NP, 0);
-        self.init(EVENT, EVENT_TAG);
         self.init(PAY, PAY_TAG);
         self.assign(GAS, 21000);
         for d in [DEP, DEP + 2] {
@@ -481,13 +622,7 @@ impl Emit {
             self.set(DST);
             self.op("exec.transfer end");
         }
-        for (i, c) in code.iter().enumerate() {
-            self.get(ID);
-            self.push(USERS + i);
-            self.op("eq if.true");
-            self.program(c)?;
-            self.op("end");
-        }
+        self.op("exec.dispatch0");
         self.get(OK);
         self.op("eq.0 if.true");
         for i in 0..SIZE {
@@ -516,7 +651,7 @@ impl Emit {
         ] {
             self.op(format!("mem_loadw_le.{} {op}", i * 4));
         }
-        Ok(self.0)
+        Ok(self.source)
     }
 }
 

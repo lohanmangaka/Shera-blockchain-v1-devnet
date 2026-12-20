@@ -42,3 +42,5 @@ jobs:
           for bench in swap_edge swaps_two swaps_four; do
             taskset -c "$cpu" cargo test --release --locked --lib "tests::$bench" -- --exact --nocapture --test-threads=1
           done
+      - name: Public VM tests
+        run: cargo test --release --locked -- --test-threads=1 --skip swap_edge --skip swaps_two --skip swaps_four

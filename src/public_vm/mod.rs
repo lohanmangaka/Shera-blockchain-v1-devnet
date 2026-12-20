@@ -362,9 +362,7 @@ impl Registry {
 impl Verifier<'_> {
     pub fn verify(&self, ctx: Id, pre: Id, calls: &[Call], batch: &Batch) -> Result<()> {
         ensure!(
-            batch.stark.len() <= 4 << 20
-                && batch.delta.entries.len() <= 65536
-                && batch.delta.frontier.len() <= 65536,
+            batch.stark.len() <= 4 << 20 && batch.delta.entries.len() <= 65536,
             "proof budget"
         );
         batch.delta.check(pre, batch.post)?;

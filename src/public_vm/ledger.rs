@@ -122,6 +122,7 @@ impl Delta {
         Ok(Self { entries, frontier })
     }
     pub(super) fn check(&self, pre: Id, post: Id) -> Result<()> {
+        ensure!(self.frontier.len() <= 65536, "frontier too large");
         let mut keys = BTreeSet::new();
         for &(k, _, _) in &self.entries {
             ensure!(keys.insert(k), "duplicate key")

@@ -90,3 +90,60 @@ December 18, 2026: Shera does not build a provable contract VM, for the reasons 
 - Nguyen and Setty, [Neo](https://eprint.iacr.org/2025/294), ePrint 2025/294, and [Neo and SuperNeo](https://eprint.iacr.org/2026/242), ePrint 2026/242.
 - [Formalization and analysis of ELVES](https://eprint.iacr.org/2024/961), ePrint 2024/961, and the [Polkadot disputes design](https://paritytech.github.io/polkadot/book/protocol-disputes.html).
 - [FibRace](https://arxiv.org/pdf/2510.14693), a benchmark of client-side proving on about 6,000 phones.
+
+## 6. Proving public contract execution
+
+**Decision. Keep native replay for validators.** The shared Shera circuit proves a real swap from the ledger root before the call to the root after it. The verifier can discard both the contract code and the state. Proving 58 swaps is about 31 times faster than the bounded Miden implementation on the same runner. Checking that proof still takes 6.405 ms versus 1.189 ms for native execution. No measured batch crossed the verification target.
+
+### Experiment and security profiles
+
+All numbers in the comparison below come from [commit 3f96168](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/commit/3f96168652715e63c5a490ee6f5670c4545dae65), [Actions run 50641917573](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/actions/runs/50641917573). Release builds ran on the same pinned logical CPU on an ARM64 Ubuntu runner, with one Rayon worker and one test thread. These are runner results. No Kirin, Raspberry Pi or other device was benchmarked. Neither prover needs a GPU, a trusted setup service or a remote proving service.
+
+| Profile | What was checked |
+| --- | --- |
+| M96 | Frozen [Miden VM 0.36.7 verifier](execution/src/verifier.rs), BLAKE3-256, complete proof, at least 96 conjectured bits per STARK. Miden describes [its security and review status](https://github.com/0xMiden/miden-vm/security). |
+| S4 | [Shera public AIR](src/public_vm/mod.rs) with Plonky3 0.9.0-rc.2. Non-hiding Goldilocks STARK, cubic extension, BLAKE3-256, FRI log blowup 4, 39 queries, 16 query grinding bits, max log arity 3 and final log length 2. These match the FRI settings in [Shera's template proofs](src/proof.rs). |
+
+S4 uses the nominal query calculation `39 × 4 + 16 = 172`. This counts the conjectured FRI query and grinding budget only. It does not establish a security level for the AIR, the LogUp interactions, polynomial openings, Fiat–Shamir composition or the hash functions. No settings were weakened to fit a timing goal. M96 and S4 are comparisons at their stated profiles. There is no demonstrated equal-bit comparison of the composed protocols. The custom construction is **unreviewed math**. It uses transparent hash-based proofs and FN-DSA-512 authorization. Its end-to-end post-quantum security remains unassessed.
+
+Both paths use the unmodified [AMM source](examples/amm.shera). A provider deposits 300,000 and 400,000 units. Each subsequent call deposits 100 units of asset 1 and requests asset 2. The first pays 132 units and costs 32,026 gas. The minimum output is 132 for one and five calls, then 1 for longer batches. Setup and code registration are outside the timers. The domains have different account identifiers, state commitments and message hashing. M96 uses its small dense page. S4 uses a shared ledger with one sender repeatedly touching the same pool. Neither benchmark models a diverse live order book.
+
+### Proving and verification
+
+Times are milliseconds for the entire row. Peak is process high water in MiB. Proof bytes exclude receipts, calls, signatures and the public state delta. S4 uses one proof except for the last row. S4 adds 253 delta bytes per proof in this workload. Native includes state updates and the output root. The separate signature column includes constructing signed messages and checking every FN-DSA-512 signature with the native library. Neither path proves signatures.
+
+| Profile | Swaps | Proofs | Prove ms | Verify ms | Native ms | Signatures ms | Proof bytes | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| M96 | 1 | 1 | 789.221 | 1.469 | 0.0536 | 0.0445 | 81,236 | 99.4 |
+| S4 | 1 | 1 | 45.201 | 5.514 | 0.0204 | 0.0230 | 512,596 | 13.4 |
+| M96 | 5 | 1 | 2,786.613 | 1.835 | 0.0722 | 0.2196 | 97,468 | 247.5 |
+| S4 | 5 | 1 | 120.708 | 5.670 | 0.1019 | 0.1113 | 518,485 | 24.1 |
+| M96 | 58 | 10 | 29,440.951 | 22.197 signed | 0.3228 | 2.5418 | 970,584 | 268.6 |
+| S4 | 58 | 1 | 936.263 | 6.405 | 1.1893 | 1.2832 | 558,636 | 144.7 |
+| S4 | 100 | 1 | 1,888.747 | 6.782 | 2.0405 | 2.2113 | 568,582 | 282.7 |
+| S4 stress | 234 | 1 | 3,831.413 | 7.694 | 4.7658 | 5.1739 | 584,118 | 562.9 |
+| S4 serial | 936 | 9 | 16,589.672 | 64.381 | 19.0312 | 20.6979 | 5,146,614 | 294.0 |
+
+The 58-call M96 acceptance time already includes signatures. All other verification entries exclude them. M96 precomputes receipts before its one- and five-call prover timers and includes native execution for the ten-group case. S4 includes trace generation, state updates, delta construction and proof serialization. M96 computes a Poseidon-based call root while constructing signature messages. S4 hashes the encoded order with BLAKE3. The difference in signature-column times cannot be attributed to the circuit.
+
+S4 single-proof rows are medians across three fresh processes. Each process times one proof, five verifications and seven samples of native replay and signature checks, using the median for repeated operations. The 58-call proving range was 934.268–937.206 ms. M96 and the serial S4 row each timed one proving run and seven verifications. A separate S4 run at [4df8f42, Actions 50641437519](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/actions/runs/50641437519) took 16.807 s to prove and 64.270 ms to verify all 936. The serial test checks one ordered proposal in nine consecutive groups of 104, preserving the root chain, comparing every receipt and retaining the proofs. It performs no recursive merging.
+
+### Where the work goes
+
+S4's one-swap trace has 35 CPU rows of 267 values, 14 add/subtract rows, three wide arithmetic rows, three Poseidon2 rows and eight RAM accesses to six distinct keys. Counting the byte and code multiplicity rows, public tables and input rows gives 11,874 main values before padding. Fixed columns committed at deployment, quotient polynomials, Merkle nodes and FRI data are excluded. The auxiliary counts below include each lookup fraction and accumulator in base-field units. These are trace sizes before the 16-fold low-degree extension.
+
+| S4 swaps per proof | Padded main | Auxiliary | Padded main per swap |
+| ---: | ---: | ---: | ---: |
+| 1 | 22,880 | 8,280 | 22,880 |
+| 5 | 83,952 | 21,384 | 16,790.4 |
+| 58 | 708,992 | 162,408 | 12,224 |
+| 100 | 1,416,192 | 321,000 | 14,161.9 |
+| 234 | 2,830,592 | 638,184 | 12,096.5 |
+
+M96 uses 593,920 padded main cells for one call and 2,113,536 for five. The S4 CPU alone occupies 546,816 of the 708,992 main cells at 58 swaps, about 77%. In particular, the register file is copied across CPU rows. Immutable arguments use frame-indexed lookups. The step from 58 to 100 crosses the 2,048-row CPU boundary. The 234-swap case has 8,190 CPU rows and exceeds a 512 MiB target. It explicitly requests a larger cell budget. Measured memory is workload-specific and excludes other node processes.
+
+**Phase one fails.** In a separate process the S4 benchmark fed the real 58-swap padded main matrices to the same polynomial commitment backend, excluding trace creation and matrix cloning. The three low-degree extension and Merkle commitment times were 233.674, 234.331 and 235.342 ms. This is about one quarter of the end-to-end prover time, before lookup commitments, quotient work and openings. It measures S4's first round, not the stacked Arc experiment in section 5.
+
+On this runner the two measured parts of S4 replay sum to 39.729 ms for 936 calls. This gives 1.986 ms at E/20 and 3.973 ms at E/10. The first commitment alone costs about 118 times E/20. Producing one 58-call proof costs about 236 times E/10 before any merge. With cached signatures the denominator is even smaller. Using the original 41 ms protocol-4 yardstick gives the same decision. The earlier estimate of 512 committed values per swap concerned a different commitment. The earlier claim that every register word must always occupy 16 committed bytes is too strong. Four 32-bit limbs suffice for many operands here, but register flow and auxiliary checks dominate the built machine.
+
+For 936 calls the separate verification and signature timers sum to 85.079 ms, versus 39.729 ms for signed replay. Signatures remain linear in the number of calls and common to both paths. The 58-swap proof alone also exceeds the existing 512 KiB template-proof cap. At this point changing the batch length alone cannot justify adoption on the measured workload. The next performance experiment should target the cost of carrying register state and the verifier's fixed work per proof.

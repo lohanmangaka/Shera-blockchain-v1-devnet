@@ -1,12 +1,34 @@
 # Public VM handoff
 
-Branch research/provable-vm from f5e6707. All builds, tests, clippy and profiling in GitHub Actions only. Restore checks.yml before the final full run. No change to consensus.
+Branch `research/provable-vm` from `f5e6707`. All builds, tests, Clippy and profiling run in GitHub Actions. The normal checks workflow is restored. Main, the node protocol and consensus are unchanged.
+
+## Current implementation
+
+Start with [the results and scope in section 6](RESEARCH.md#6-proving-public-contract-execution) and [the public API](src/public_vm/mod.rs). The custom implementation is behind the `public-vm` feature. The frozen Miden comparison lives in [execution](execution/). Earlier entries below record the development sequence, including superseded limits and approaches.
+
+### Using the library
+
+1. Start from a trusted ordered contract catalog, compile each source with Shera's compiler and call `Registry::new`. Use sequential handles starting at 1. For an append, run `deploy(parent_digest, next_handle, source)` on each validator at deployment. Compare the locally computed digest with the proposed registry root before accepting the deployment. A proof can never select a replacement verifier. Persist the authenticated source catalog for future appends. There is no deployment transaction wired into the node.
+2. Populate a `Ledger` with positive balances and explicit contract storage. Externally owned account handles have bit 31 set. Bind these handles to authenticated FN-DSA-512 public keys outside the VM. A call supplies the sender, up to three more account handles, up to 16 arguments and up to four deposits. The host treats missing storage as zero. Zero writes delete leaves.
+3. Give signers the finalized, chain-specific parent, block height and timestamp, state root, registry digest and full ordered calls. `Verifier::messages` constructs one digest per position. This experimental signing scheme needs the final proposal order before signing. A mempool would need a separate intent and replay-protection design.
+4. `Registry::prove` works on an immutable state snapshot. It returns a proposed ledger and a batch containing receipts, a public authenticated change set and one STARK. `prove_bounded` takes a padded main-cell ceiling. Reject oversized groups and retry smaller groups in order. Never split an individual call, skip a failure or fall back to unproved execution. A contract call that exceeds the ceiling is inadmissible in that profile.
+5. Use `Registry::into_verifier` to release the code and prover data. `Verifier::accept` checks signatures and the proof, then applies net changes to a snapshot and swaps it in after checking the resulting root. A verifier tracking only roots can call `signatures` then `verify`. The latter checks execution alone. For the serial benchmark, check the complete ordered signature list once, bind the exact contiguous groups, and thread the verified post-root through them. Keep the original parent snapshot until the entire proposal passes. The nine-group benchmark is a test harness, not an on-chain block format.
+
+### Reproduction
+
+[The dedicated workflow](.github/workflows/public-air.yml) pins one ARM64 CPU for each release-mode benchmark, uses one test thread and sets one Rayon worker. A commit message containing `[compare]` also repeats the single-proof measurements and runs the frozen Miden benchmarks on the same runner. The separate `SHERA_COMMIT` process measures the first commitment. Its extra work is excluded from end-to-end timings. There are no phone measurements here.
+
+### Review boundary
+
+This is an experimental new-genesis profile. The state is an in-memory, structurally shared Patricia tree. No disk persistence, crash recovery, authenticated directory of public keys, admission fees, propagation or migration from protocol 4 is implemented. The caller must obtain the parent and verifier parameters through trusted consensus. The VM verifies execution of the specified calls, not availability or completeness of a proposed block. Treat all new composition as **unreviewed math** pending external review.
+
+## Historical checkpoints
 
 ## Corrected acceptance rule
 
 The verifier may read public commitments and signed calls. It must never enter the interpreter, construct an instruction tape, or verify a trie path for each access. The earlier Plonky3 implementation in ledger/vm is only an arithmetic baseline. 2c62aca passed ARM64 run 50574755417. Its 58 real swaps cost 48.833 ms proving, 6.748 ms verifying, and 3.074 ms replaying. 065e669 packed arithmetic comparisons (run 50575111207). Neither solves execution verification.
 
-## Current implementation plan
+## Original implementation plan
 
 Execution is isolated in execution/. The first Miden job 50575626749 exposed a syntax mismatch in 5494b40. Miden 0.36.7 takes adv_push without an immediate. The lockfile came from that run.
 
@@ -65,3 +87,7 @@ d456649 passed 50640221765. One CPU, FRI 4/39/16, 234 swaps in 4,039.367 ms prov
 49121d0 passed 50640793588 including full input widths. At FRI 4/39/16 the 58-swap proof took 753.897 ms proving, 5.454 ms checking, 147,588 KiB peak and 553,196 STARK bytes. Cross-run CPU speeds differ. The next CI job includes a standalone first commitment, all four account positions and a serial block of 936 with nine chained groups, keeping each trace at or below 4,096 CPU rows for the latter experiment.
 
 4df8f42 passed 50641437519. All 936 swaps matched native receipts and root. At FRI 4/39/16, nine chained proofs took 16.807 s to produce and 64.270 ms to verify, 301,264 KiB high water, 5,139,542 STARK bytes, with 18.874 ms native execution and 20.661 ms separate signatures. Isolated 58-call first commitment median 239.237 ms. This fails phase one. The final comparison job restores the full checks, repeats noisy measurements and runs the frozen Miden reference on the same CPU. Proving defaults to a 1.6 million padded main-cell budget. The 234-call stress test explicitly requests the larger budget.
+
+## Receipt certificates in progress
+
+Use section 6 as the matched STARK baseline. The next experiment compiles successful translation paths at deployment. Public calls and emitted quotients determine all increments. The verifier checks bounds on batches, exact quotient inequalities and the existing authenticated state boundary. Unsupported code, ambiguous aliases, uncertain bounds or failure require the existing proof. No contract gets a built-in rule. A certificate checks public data linearly and is not a succinct general proof. This is **unreviewed math**. Keep main and the default node unchanged.

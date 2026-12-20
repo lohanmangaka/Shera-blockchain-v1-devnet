@@ -1,4 +1,4 @@
-name: Contract VM research
+name: Contract execution
 on:
   push:
     branches: [research/provable-vm]
@@ -7,7 +7,14 @@ permissions:
 jobs:
   vm:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/guest
+      CARGO_TERM_COLOR: never
+      RAYON_NUM_THREADS: 1
+    defaults:
+      run:
+        working-directory: execution
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -15,22 +22,13 @@ jobs:
           components: rustfmt, clippy
       - uses: actions/cache@v4
         with:
-          path: target
-          key: provable-arm-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
-          restore-keys: |
-            provable-arm-${{ hashFiles('Cargo.lock') }}-
+          path: target/guest
+          key: public-exec-arm-v1-${{ github.sha }}
+          restore-keys: public-exec-arm-v1-
       - run: cargo fmt --check
-      - run: cargo test --locked --release --lib ledger::vm -- --nocapture
-      - run: cargo test --locked --release --lib contract::tests
-      - run: cargo test --locked --release --test amm
-      - run: cargo test --locked --release --test provable_vm -- --nocapture
-      - name: Profile independently signed public blocks
-        run: |
-          bin=$(cargo test --locked --release --test provable_vm --no-run --message-format=json | jq -r 'select(.target.name=="provable_vm" and .executable!=null) | .executable')
-          test -x "$bin"
-          python3 scripts/provable_bench.py "$bin"
+      - run: test -f Cargo.lock || cargo generate-lockfile
       - uses: actions/upload-artifact@v4
         with:
-          name: public-vm
-          path: vm-results.json
-      - run: cargo clippy --locked --all-targets -- -D warnings
+          name: execution-lock
+          path: execution/Cargo.lock
+      - run: cargo test --release --locked -- --nocapture

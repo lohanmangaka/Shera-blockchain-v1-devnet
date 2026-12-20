@@ -1,5 +1,4 @@
 //! SQLite-backed state transitions. The write transaction includes the trie, blocks and receipts.
-pub mod vm;
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
@@ -2052,7 +2051,7 @@ impl contract::Host for LedgerHost<'_> {
             payouts: Vec::new(),
             stack,
         };
-        let run = self.ex.contract_run(&code, &env, &mut nested, gas);
+        let run = contract::run(&code, &env, &mut nested, gas);
         let payouts = nested.payouts;
         if run.result.is_ok() {
             self.payouts.extend(payouts);
@@ -2075,7 +2074,6 @@ struct Execution<'a> {
     last_template: RefCell<Option<Rc<CachedTemplate>>>,
     contracts: RefCell<HashMap<Id, Rc<Contract>>>,
     circuits: RefCell<HashMap<Id, Rc<PreparedCircuit>>>,
-    arithmetic: Option<vm::Engine>,
 }
 impl Execution<'_> {
     fn new<'a>(
@@ -2099,20 +2097,7 @@ impl Execution<'_> {
             last_template: RefCell::default(),
             contracts: RefCell::default(),
             circuits: RefCell::default(),
-            arithmetic: None,
         })
-    }
-    fn contract_run(
-        &self,
-        code: &Contract,
-        env: &contract::Env<'_>,
-        host: &mut impl contract::Host,
-        budget: u64,
-    ) -> contract::Execution {
-        match &self.arithmetic {
-            Some(engine) => contract::run_with(code, env, host, budget, engine),
-            None => contract::run(code, env, host, budget),
-        }
     }
     fn load_template(&self, id: Id) -> Result<Rc<CachedTemplate>> {
         if let Some(entry) = self
@@ -2723,7 +2708,7 @@ impl Execution<'_> {
             payouts: Vec::new(),
             stack: vec![call.contract],
         };
-        let run = self.contract_run(&code, &env, &mut host, budget);
+        let run = contract::run(&code, &env, &mut host, budget);
         fx.gas = run.gas_used;
         let events = run.result?;
         fx.events = events.into_iter().map(Amount).collect();
@@ -2777,41 +2762,18 @@ fn validate_transition(
     block: &Block,
     header: Id,
 ) -> Result<Transition> {
-    let tree = Trie::new(db);
-    let (roots, receipts, _) = execute_block(&tree, g, parent, current, block, None)?;
-    Ok(Transition {
-        height: block.header.height,
-        header,
-        changes: tree.changes([roots.state, roots.registry]),
-        receipts,
-    })
-}
-
-// Shared transition, including the ordering of fees, rollback, epochs and burns.
-// Research proofs change only arithmetic inside the VM. Each apply still
-// checks wallet authorizations. Native validation may pre-warm the cache.
-fn execute_block(
-    tree: &Trie<'_>,
-    g: &Genesis,
-    parent: &Header,
-    current: &ValidatorSet,
-    block: &Block,
-    arithmetic: Option<vm::Engine>,
-) -> Result<(Roots, Vec<Receipt>, Option<vm::Engine>)> {
     let mut roots = Roots::from(parent);
+    let tree = Trie::new(db);
     tree.stage_state(&mut roots.state);
-    let mut ex = Execution::new(
-        tree,
+    let ex = Execution::new(
+        &tree,
         g,
         g.id()?,
         parent,
         block.header.producer,
         block.header.time,
     )?;
-    ex.arithmetic = arithmetic;
-    if ex.arithmetic.is_none() {
-        ex.verify_batch_signatures(&block.transactions, true)?;
-    }
+    ex.verify_batch_signatures(&block.transactions, true)?;
     let mut gas = 0;
     let mut receipts = Vec::new();
     for tx in &block.transactions {
@@ -2820,9 +2782,9 @@ fn execute_block(
         ensure!(gas <= BLOCK_GAS_LIMIT, "block gas exhaustion");
         receipts.push(r);
     }
-    record_burns(tree, &mut roots, &receipts)?;
+    record_burns(&tree, &mut roots, &receipts)?;
     let next = settle_epoch(
-        tree,
+        &tree,
         &mut roots.state,
         g.staking.as_ref(),
         block.header.height,
@@ -2841,7 +2803,12 @@ fn execute_block(
             && receipt_root(&receipts)? == block.header.receipt_root,
         "computed transition does not match the block header"
     );
-    Ok((roots, receipts, ex.arithmetic))
+    Ok(Transition {
+        height: block.header.height,
+        header,
+        changes: tree.changes([roots.state, roots.registry]),
+        receipts,
+    })
 }
 
 struct AssemblyOptions {

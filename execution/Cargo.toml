@@ -1,0 +1,12 @@
+[package]
+name = "shera-execution"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+crt-zkvm = { path = ".." }
+miden-vm = "=0.36.7"
+miden-core = "=0.36.7"
+serde_json = "1"

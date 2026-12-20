@@ -61,12 +61,11 @@ pub(crate) enum Op {
     Shl,
     Shr,
     Hash,
-    MulDiv,
 }
 impl Op {
     fn gas(self) -> u64 {
         match self {
-            Self::Div | Self::Mod | Self::Hash | Self::MulDiv => HEAVY_GAS,
+            Self::Div | Self::Mod | Self::Hash => HEAVY_GAS,
             _ => STEP_GAS,
         }
     }
@@ -363,99 +362,23 @@ pub struct Execution {
     pub result: Result<Vec<u128>>,
 }
 
-/// Both paths share decoding, gas, control, host effects and error messages.
-/// A symbolic word only has to be opened at a public boundary.
-pub(crate) trait Arithmetic {
-    type Word: Copy + From<u128>;
-    fn open(&self, word: Self::Word) -> Result<u128>;
-    fn apply(
-        &self,
-        op: Op,
-        a: Self::Word,
-        b: Self::Word,
-        c: Self::Word,
-    ) -> Result<Option<Self::Word>>;
-}
-
-impl Op {
-    pub(crate) fn native(self, a: u128, b: u128, c: u128) -> Option<u128> {
-        Some(match self {
-            Self::Add => a.checked_add(b)?,
-            Self::Sub => a.checked_sub(b)?,
-            Self::Mul => a.checked_mul(b)?,
-            Self::Div => a.checked_div(b)?,
-            Self::Mod => a.checked_rem(b)?,
-            Self::MulDiv => mul_div(a, b, c)?,
-            Self::Lt => u128::from(a < b),
-            Self::Le => u128::from(a <= b),
-            Self::Eq => u128::from(a == b),
-            Self::Min => a.min(b),
-            Self::Max => a.max(b),
-            Self::And => a & b,
-            Self::Or => a | b,
-            Self::Xor => a ^ b,
-            Self::Shl => u32::try_from(b)
-                .ok()
-                .and_then(|n| a.checked_shl(n))
-                .unwrap_or(0),
-            Self::Shr => u32::try_from(b)
-                .ok()
-                .and_then(|n| a.checked_shr(n))
-                .unwrap_or(0),
-            Self::Hash => hash_words(a, b),
-        })
-    }
-    fn failure(self) -> &'static str {
-        match self {
-            Self::Add => "addition overflow",
-            Self::Sub => "subtraction underflow",
-            Self::Mul => "multiplication overflow",
-            Self::Div | Self::Mod => "division by zero",
-            Self::MulDiv => "MULDIV by zero or overflow",
-            _ => "invalid arithmetic failure",
-        }
-    }
-}
-
-struct Native;
-impl Arithmetic for Native {
-    type Word = u128;
-    fn open(&self, v: u128) -> Result<u128> {
-        Ok(v)
-    }
-    fn apply(&self, op: Op, a: u128, b: u128, c: u128) -> Result<Option<u128>> {
-        Ok(op.native(a, b, c))
-    }
-}
-
 pub fn run(contract: &Contract, env: &Env<'_>, host: &mut impl Host, gas_limit: u64) -> Execution {
-    run_with(contract, env, host, gas_limit, &Native)
-}
-
-pub(crate) fn run_with<A: Arithmetic>(
-    contract: &Contract,
-    env: &Env<'_>,
-    host: &mut impl Host,
-    gas_limit: u64,
-    backend: &A,
-) -> Execution {
     let mut gas = 0u64;
-    let result = execute(contract, env, host, gas_limit, &mut gas, backend);
+    let result = execute(contract, env, host, gas_limit, &mut gas);
     Execution {
         gas_used: gas.min(gas_limit),
         result,
     }
 }
 
-fn execute<A: Arithmetic>(
+fn execute(
     contract: &Contract,
     env: &Env<'_>,
     host: &mut impl Host,
     gas_limit: u64,
     gas: &mut u64,
-    backend: &A,
 ) -> Result<Vec<u128>> {
-    let mut regs = [A::Word::from(0); REGISTERS];
+    let mut regs = [0u128; REGISTERS];
     let mut events = Vec::new();
     let mut payouts = 0usize;
     let mut pc = 0usize;
@@ -477,9 +400,9 @@ fn execute<A: Arithmetic>(
         Ok(index)
     };
     while let Some(instruction) = contract.code.get(pc) {
-        let word = |regs: &[A::Word; REGISTERS], v: Operand| -> Result<A::Word> {
-            Ok(A::Word::from(match v {
-                Operand::Reg(i) => return Ok(regs[usize::from(i)]),
+        let read = |regs: &[u128; REGISTERS], v: Operand| -> Result<u128> {
+            Ok(match v {
+                Operand::Reg(i) => regs[usize::from(i)],
                 Operand::Imm(x) => x,
                 Operand::Arg(i) => *env
                     .args
@@ -494,9 +417,8 @@ fn execute<A: Arithmetic>(
                 Operand::Time => u128::from(env.time),
                 Operand::AccountHigh(i) => account_word(i, true)?,
                 Operand::AccountLow(i) => account_word(i, false)?,
-            }))
+            })
         };
-        let read = |regs: &[A::Word; REGISTERS], v| backend.open(word(regs, v)?);
         let cost = match instruction {
             Instruction::Binary(op, ..) => op.gas(),
             Instruction::MulDiv(..) => HEAVY_GAS,
@@ -512,21 +434,42 @@ fn execute<A: Arithmetic>(
         let mut next = pc + 1;
         let fail = |reason: &str| anyhow::anyhow!("{reason} at instruction {pc}");
         match *instruction {
-            Instruction::Load(d, a) => regs[usize::from(d)] = word(&regs, a)?,
+            Instruction::Load(d, a) => regs[usize::from(d)] = read(&regs, a)?,
             Instruction::Binary(op, d, a, b) => {
-                regs[usize::from(d)] = backend
-                    .apply(op, word(&regs, a)?, word(&regs, b)?, A::Word::from(0))?
-                    .ok_or_else(|| fail(op.failure()))?;
+                let (a, b) = (read(&regs, a)?, read(&regs, b)?);
+                regs[usize::from(d)] = match op {
+                    Op::Add => a.checked_add(b).ok_or_else(|| fail("addition overflow"))?,
+                    Op::Sub => a
+                        .checked_sub(b)
+                        .ok_or_else(|| fail("subtraction underflow"))?,
+                    Op::Mul => a
+                        .checked_mul(b)
+                        .ok_or_else(|| fail("multiplication overflow"))?,
+                    Op::Div => a.checked_div(b).ok_or_else(|| fail("division by zero"))?,
+                    Op::Mod => a.checked_rem(b).ok_or_else(|| fail("division by zero"))?,
+                    Op::Lt => u128::from(a < b),
+                    Op::Le => u128::from(a <= b),
+                    Op::Eq => u128::from(a == b),
+                    Op::Min => a.min(b),
+                    Op::Max => a.max(b),
+                    Op::And => a & b,
+                    Op::Or => a | b,
+                    Op::Xor => a ^ b,
+                    Op::Shl => u32::try_from(b)
+                        .ok()
+                        .and_then(|n| a.checked_shl(n))
+                        .unwrap_or(0),
+                    Op::Shr => u32::try_from(b)
+                        .ok()
+                        .and_then(|n| a.checked_shr(n))
+                        .unwrap_or(0),
+                    Op::Hash => hash_words(a, b),
+                };
             }
             Instruction::MulDiv(d, a, b, c) => {
-                regs[usize::from(d)] = backend
-                    .apply(
-                        Op::MulDiv,
-                        word(&regs, a)?,
-                        word(&regs, b)?,
-                        word(&regs, c)?,
-                    )?
-                    .ok_or_else(|| fail(Op::MulDiv.failure()))?;
+                let (a, b, c) = (read(&regs, a)?, read(&regs, b)?, read(&regs, c)?);
+                regs[usize::from(d)] =
+                    mul_div(a, b, c).ok_or_else(|| fail("MULDIV by zero or overflow"))?;
             }
             Instruction::Jump(flag, to) => {
                 if read(&regs, flag)? != 0 {
@@ -541,7 +484,7 @@ fn execute<A: Arithmetic>(
             }
             Instruction::Load128(d, owner, key) => {
                 let owner = owner.map(&account).transpose()?;
-                regs[usize::from(d)] = A::Word::from(host.load(owner, read(&regs, key)?)?);
+                regs[usize::from(d)] = host.load(owner, read(&regs, key)?)?;
             }
             Instruction::Store128(owner, key, value) => {
                 let owner = owner.map(&account).transpose()?;
@@ -565,9 +508,7 @@ fn execute<A: Arithmetic>(
                     .then(|| read(&regs, asset).map(|asset| (asset, amount)))
                     .transpose()?;
                 let mut args = [0u128; CALL_WORDS];
-                for (arg, &v) in args.iter_mut().zip(&regs) {
-                    *arg = backend.open(v)?;
-                }
+                args.copy_from_slice(&regs[..CALL_WORDS]);
                 let nested = host.call(callee, args, deposit, gas_limit - *gas);
                 *gas = gas.saturating_add(nested.gas_used);
                 ensure!(*gas <= gas_limit, "out of gas");
@@ -576,7 +517,7 @@ fn execute<A: Arithmetic>(
                     .result
                     .map_err(|e| e.context(format!("contract call at instruction {pc}")))?;
                 for (i, register) in regs[..CALL_WORDS].iter_mut().enumerate() {
-                    *register = A::Word::from(results.get(i).copied().unwrap_or(0));
+                    *register = results.get(i).copied().unwrap_or(0);
                 }
             }
             Instruction::Cell(d, owner, high, low, slot) => {
@@ -584,7 +525,7 @@ fn execute<A: Arithmetic>(
                 let template = id_from_words(read(&regs, high)?, read(&regs, low)?);
                 let slot = u64::try_from(read(&regs, slot)?)
                     .map_err(|_| fail("template slot exceeds 64 bits"))?;
-                regs[usize::from(d)] = A::Word::from(u128::from(host.cell(template, owner, slot)?));
+                regs[usize::from(d)] = u128::from(host.cell(template, owner, slot)?);
             }
             Instruction::Stop => break,
         }

@@ -17,8 +17,8 @@ fn sample(n: usize) -> Result<()> {
     let mut pre = initial.clone();
     let ctx = Context {
         parent: Id([3; 32]),
-        height: 21,
-        time: 65,
+        height: 2,
+        time: 2,
     };
     let setup = run(
         ctx,
@@ -37,7 +37,7 @@ fn sample(n: usize) -> Result<()> {
             accounts: vec![],
             contract: 1,
             gas: 64000,
-            args: vec![1, 2, 1],
+            args: vec![1, 2, if n <= 5 { 132 } else { 1 }],
             deposits: vec![(1, 100)]
         };
         n
@@ -120,7 +120,11 @@ fn sample(n: usize) -> Result<()> {
         return Ok(());
     }
     let clock = Instant::now();
-    let (post, batch) = registry.prove(ctx, &pre, &calls)?;
+    let (post, batch) = if n == 234 {
+        registry.prove_bounded(ctx, &pre, &calls, MAX_CELLS)?
+    } else {
+        registry.prove(ctx, &pre, &calls)?
+    };
     let prove_us = clock.elapsed().as_micros();
     assert!(batch.receipts.iter().all(|r| r.ok));
     assert_eq!(batch.receipts[0].events, [132]);
@@ -140,6 +144,9 @@ fn sample(n: usize) -> Result<()> {
     }
     assert_eq!(ENTERED.with(|v| v.get()), 0);
     times.sort_unstable();
+    if std::env::var_os("SHERA_COMMIT").is_some() {
+        return Ok(());
+    }
     let rss = std::fs::read_to_string("/proc/self/status")?;
     println!(
         "AIR swaps={n} FRI=4/39/16 native_ns={native_ns} sig_ns={sig_ns} prove_us={prove_us} verify_us={} stark={} delta={} peak={:?}",
@@ -284,6 +291,7 @@ fn forged_execution_is_rejected() -> Result<()> {
     }];
     let (post, proof) = registry.prove(ctx, &pre, &calls)?;
     let verifier = registry.verifier();
+    assert!(registry.prove_bounded(ctx, &pre, &calls, 1).is_err());
     let verify = |b: &Batch| verifier.verify(ctx, root(&pre), &calls, b);
     verify(&proof)?;
     assert_eq!(post[&(1, 0, 7)], 76);
@@ -318,7 +326,7 @@ fn forged_execution_is_rejected() -> Result<()> {
     }
     // Corrupt the witness *before* commitment, preserving all public inputs.
     for i in 0..5 {
-        let result = registry.build(ctx, &pre, &calls, |t| match i {
+        let result = registry.build(ctx, &pre, &calls, DEFAULT_CELLS, |t| match i {
             0 => t.cpu[3][12] -= F::ONE,      // take fall-through PC instead
             1 => t.cpu[1][7] += F::ONE,       // gas after SLOAD
             2 => t.cpu[2][13] += F::ONE,      // forged ROM jump target
@@ -546,17 +554,7 @@ pub(super) fn measure_commitment(traces: &[RowMajorMatrix<F>], common: &Common) 
     use p3_uni_stark::StarkGenericConfig;
     type Backend = Pcs;
     let main: usize = traces.iter().map(|t| t.values.len()).sum();
-    let aux: usize = traces
-        .iter()
-        .zip(&common.lookups)
-        .map(|(t, l)| {
-            if l.is_empty() {
-                0
-            } else {
-                (l.len() + 1) * 3 * (t.values.len() / t.width)
-            }
-        })
-        .sum();
+    let aux = auxiliary(traces, common);
     let mut times = vec![];
     for _ in 0..3 {
         let cfg = config(&[]);
@@ -580,4 +578,18 @@ pub(super) fn measure_commitment(traces: &[RowMajorMatrix<F>], common: &Common) 
     times.sort_unstable();
     println!("FLOOR FRI=4/39/16 padded={main} aux={aux} commit_us={times:?}");
     Ok(())
+}
+
+pub(super) fn auxiliary(traces: &[RowMajorMatrix<F>], common: &Common) -> usize {
+    traces
+        .iter()
+        .zip(&common.lookups)
+        .map(|(t, l)| {
+            if l.is_empty() {
+                0
+            } else {
+                (l.len() + 1) * 3 * (t.values.len() / t.width)
+            }
+        })
+        .sum()
 }

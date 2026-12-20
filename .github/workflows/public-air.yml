@@ -40,3 +40,28 @@ jobs:
             measure "$size"
           done
           SHERA_COMMIT=1 measure 58
+          if [[ "$COMPARE" == "true" ]]; then
+            for trial in 2 3; do
+              for size in 1 5 58 100 234; do measure "$size"; done
+            done
+          fi
+        env:
+          COMPARE: ${{ contains(github.event.head_commit.message, '[compare]') }}
+      - uses: actions/cache/restore@v4
+        if: contains(github.event.head_commit.message, '[compare]')
+        with:
+          path: target/guest
+          key: public-exec-arm-v1-${{ github.sha }}
+          restore-keys: public-exec-arm-v1-
+      - name: Frozen Miden reference on the same core
+        if: contains(github.event.head_commit.message, '[compare]')
+        working-directory: execution
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/guest
+        run: |
+          cargo test --release --locked --lib --no-run
+          cpu=$(python3 -c 'import os;print(min(os.sched_getaffinity(0)))')
+          for bench in swap_edge swaps_five; do
+            taskset -c "$cpu" cargo test --release --locked --lib "tests::$bench" -- --exact --nocapture --test-threads=1
+          done
+          taskset -c "$cpu" cargo test --release --locked --lib tests::serial_slice -- --exact --ignored --nocapture --test-threads=1

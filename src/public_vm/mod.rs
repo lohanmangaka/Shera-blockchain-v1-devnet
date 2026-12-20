@@ -360,15 +360,18 @@ fn scope(id: Id, ctx: Context, pre: Id, b: &Batch, calls: &[Call]) -> Result<Con
 // Limits count padded main cells. This is admission control, not an RSS promise.
 const MAX_CPU: usize = 8192;
 const MAX_ROM: usize = 16384;
-const MAX_CELLS: usize = 3_200_000;
-fn bounds(airs: &[Table], bits: &[usize]) -> Result<()> {
+/// Padded main-cell admission limits, independent of the number of calls.
+/// The default fits a 4,096-row AMM trace. The larger cap requires opt-in.
+pub const DEFAULT_CELLS: usize = 1_600_000;
+pub const MAX_CELLS: usize = 3_200_000;
+fn bounds(airs: &[Table], bits: &[usize], limit: usize) -> Result<()> {
     ensure!(
         bits.len() == airs.len() && bits.iter().all(|n| (3..=16).contains(n)),
         "trace shape"
     );
     let cells: usize = airs.iter().zip(bits).map(|(a, &n)| a.width << n).sum();
     ensure!(
-        cells <= MAX_CELLS && 1usize << bits[0] <= MAX_CPU,
+        cells <= MAX_CELLS.min(limit) && 1usize << bits[0] <= MAX_CPU,
         "execution exceeds batch budget"
     );
     Ok(())
@@ -450,13 +453,25 @@ impl Registry {
         self.digest
     }
     pub fn prove(&self, ctx: Context, pre: &Ledger, calls: &[Call]) -> Result<(Ledger, Batch)> {
-        self.build(ctx, pre, calls, |_| {})
+        self.prove_bounded(ctx, pre, calls, DEFAULT_CELLS)
+    }
+    /// Refuse an oversized batch before allocating the low-degree extensions.
+    /// The budget is in main trace cells, not bytes of resident memory.
+    pub fn prove_bounded(
+        &self,
+        ctx: Context,
+        pre: &Ledger,
+        calls: &[Call],
+        limit: usize,
+    ) -> Result<(Ledger, Batch)> {
+        self.build(ctx, pre, calls, limit, |_| {})
     }
     fn build(
         &self,
         ctx: Context,
         pre: &Ledger,
         calls: &[Call],
+        limit: usize,
         alter: impl FnOnce(&mut Tables),
     ) -> Result<(Ledger, Batch)> {
         ensure!((1..=1024).contains(&calls.len()), "batch size");
@@ -464,6 +479,7 @@ impl Registry {
         let mut t = Tables::default();
         let receipts = run(ctx, &mut t, &self.image, &mut post, calls)?;
         let delta = ledger::finish(&mut t, pre, &post)?;
+        delta.check(root(pre), root(&post))?;
         alter(&mut t);
         let mut batch = Batch {
             post: root(&post),
@@ -495,7 +511,7 @@ impl Registry {
             &public.arguments,
             &t.children,
         ];
-        bounds(&airs, &input.map(|x| height(x.len())))?;
+        bounds(&airs, &input.map(|x| height(x.len())), limit)?;
         let traces = input
             .iter()
             .zip(&airs)
@@ -503,7 +519,9 @@ impl Registry {
             .collect::<Vec<_>>();
         #[cfg(test)]
         eprintln!(
-            "SHAPE {:?}",
+            "SHAPE main={} aux={} {:?}",
+            traces.iter().map(|t| t.values.len()).sum::<usize>(),
+            tests::auxiliary(&traces, &self.data.common),
             input
                 .iter()
                 .zip(&traces)
@@ -550,7 +568,7 @@ impl<D: std::borrow::Borrow<Common>> Verifier<D> {
             let (proof, tail) = postcard::take_from_bytes::<BatchProof<Config>>(&batch.stark)?;
             let d = &proof.degree_bits;
             ensure!(tail.is_empty(), "trailing proof bytes");
-            bounds(&airs, d)?;
+            bounds(&airs, d, MAX_CELLS)?;
             ensure!(
                 d[11] == height(public.arguments.len())
                     && d[5..10]

@@ -379,6 +379,9 @@ fn one_failure_does_not_expand_the_surrounding_block() -> Result<()> {
     let (r, pre) = pool(1, 1)?;
     let mut calls = vec![call(1, vec![1, 2, 1], vec![(1, 100)]); 936];
     calls[467].gas = 24000;
+    // An extra account deliberately requires the general backend even
+    // though this particular contract does not read it.
+    calls[467].accounts.push(USER + 1);
     let mut reference = pre.clone();
     let expected = native::execute(&r.programs, &mut reference, CTX, &calls)?;
     assert_eq!(expected.iter().filter(|x| !x.ok).count(), 1);
@@ -416,7 +419,7 @@ fn one_failure_does_not_expand_the_surrounding_block() -> Result<()> {
     v.verify_block(CTX, before, &calls, &proof)?;
     let verify = start.elapsed();
     println!(
-        "MIXED receipts=935 reverts=1 prove_us={} verify_us={} block_bytes={}",
+        "MIXED receipts=935 reverts=1 extra_accounts=1 prove_us={} verify_us={} block_bytes={}",
         prove.as_micros(),
         verify.as_micros(),
         encoded.len()
@@ -462,6 +465,41 @@ fn one_failure_does_not_expand_the_surrounding_block() -> Result<()> {
     Ok(())
 }
 
+fn profile_revert(
+    label: &str,
+    r: &Registry,
+    pre: &Ledger,
+    calls: &[Call],
+    original: &Batch,
+) -> Result<()> {
+    let v = r.verifier();
+    let before = root(pre);
+    let mut proves = vec![];
+    let mut verifies = vec![];
+    let mut bytes = 0;
+    ENTERED.with(|n| n.set(0));
+    for _ in 0..11 {
+        let start = std::time::Instant::now();
+        let (post, proof) = r.prove_block(CTX, pre, calls)?;
+        proves.push(start.elapsed().as_nanos());
+        assert_eq!(proof.segments.len(), 1);
+        assert_eq!(root(&post), original.post);
+        assert_eq!(proof.segments[0].receipts, original.receipts);
+        let start = std::time::Instant::now();
+        v.verify_block(CTX, before, calls, &proof)?;
+        verifies.push(start.elapsed().as_nanos());
+        bytes = crate::types::encode(&proof)?.len();
+    }
+    proves.sort_unstable();
+    verifies.sort_unstable();
+    assert_eq!(ENTERED.with(|n| n.get()), 0);
+    println!(
+        "RECEIPT {label}=1 n=936 prove_ns={} verify_ns={} block_bytes={bytes}",
+        proves[5], verifies[5]
+    );
+    Ok(())
+}
+
 #[test]
 fn guard_rejection_is_a_checked_noop_inside_a_successful_group() -> Result<()> {
     let (r, pre) = pool(1, 1)?;
@@ -497,29 +535,7 @@ fn guard_rejection_is_a_checked_noop_inside_a_successful_group() -> Result<()> {
         );
     }
 
-    let mut proves = vec![];
-    let mut verifies = vec![];
-    let mut bytes = 0;
-    ENTERED.with(|n| n.set(0));
-    for _ in 0..11 {
-        let start = std::time::Instant::now();
-        let (post, proof) = r.prove_block(CTX, &pre, &calls)?;
-        proves.push(start.elapsed().as_nanos());
-        assert_eq!(proof.segments.len(), 1);
-        assert_eq!(root(&post), original.post);
-        assert_eq!(proof.segments[0].receipts, original.receipts);
-        let start = std::time::Instant::now();
-        v.verify_block(CTX, before, &calls, &proof)?;
-        verifies.push(start.elapsed().as_nanos());
-        bytes = crate::types::encode(&proof)?.len();
-    }
-    proves.sort_unstable();
-    verifies.sort_unstable();
-    assert_eq!(ENTERED.with(|n| n.get()), 0);
-    println!(
-        "RECEIPT guards=1 n=936 prove_ns={} verify_ns={} block_bytes={bytes}",
-        proves[5], verifies[5]
-    );
+    profile_revert("guards", &r, &pre, &calls, &original)?;
     // Require the exact charge, even when that leaves insufficient gas
     // for the successful continuation. No balance changes on a revert.
     let mut all = vec![calls[pos].clone(); 9];
@@ -620,5 +636,103 @@ fn buffered_storage_keeps_tombstones_and_rolls_back_every_write() -> Result<()> 
     assert_eq!(root(&fast), before);
     assert!(native::execute(&code, &mut slow, CTX, &malformed).is_err());
     assert_eq!(root(&slow), before);
+    Ok(())
+}
+
+#[test]
+fn gas_exhaustion_rolls_back_even_after_a_successful_payment() -> Result<()> {
+    let (r, pre) = pool(1, 1)?;
+    let before = root(&pre);
+    let v = r.verifier();
+    let swap = call(1, vec![1, 2, 1], vec![(1, 100)]);
+    let price = check(&r, &pre, std::slice::from_ref(&swap))?.receipts[0].gas;
+    let mut failed_limit = swap.clone();
+    failed_limit.args[2] = u128::MAX;
+    let early = check(&r, &pre, std::slice::from_ref(&failed_limit))?.receipts[0].gas;
+    assert!(early < price);
+    for (c, cost) in [(swap.clone(), price), (failed_limit, early)] {
+        let mut calls = vec![];
+        for gas in [
+            0,
+            20_999,
+            21_000,
+            23_499,
+            23_500,
+            24_000,
+            early - 1,
+            early,
+            early + 1,
+            price - 1,
+            price,
+            price + 1,
+        ] {
+            calls.push(Call { gas, ..c.clone() });
+        }
+        let batch = check(&r, &pre, &calls)?;
+        for (input, receipt) in calls.iter().zip(&batch.receipts) {
+            assert_eq!(receipt.gas, cost.min(input.gas));
+            assert_eq!(receipt.ok, cost == price && input.gas >= price);
+            if !receipt.ok {
+                assert!(receipt.events.is_empty() && receipt.payments.is_empty());
+            }
+        }
+    }
+    let mut calls = vec![swap; 936];
+    calls[467].gas = 24_000;
+    let original = check(&r, &pre, &calls)?;
+    assert_eq!(original.receipts.iter().filter(|r| !r.ok).count(), 1);
+    let mut forged = original.clone();
+    forged.receipts[467].gas -= 1;
+    rebind(r.digest(), &pre, &calls, &mut forged)?;
+    assert!(v.verify(CTX, before, &calls, &forged).is_err());
+    let mut forged = original.clone();
+    let mut changed = calls.clone();
+    changed[467].gas = price;
+    forged.receipts[467].gas = price;
+    rebind(r.digest(), &pre, &changed, &mut forged)?;
+    assert!(v.verify(CTX, before, &changed, &forged).is_err());
+
+    profile_revert("gas_reverts", &r, &pre, &calls, &original)
+}
+
+#[test]
+fn earlier_fault_cannot_be_disguised_as_gas_exhaustion() -> Result<()> {
+    let r = Registry::new(&BTreeMap::from([
+        (
+            1,
+            contract::compile("SLOAD r0 7\nADD r0 r0 1\nSSTORE 7 r0\nHALT")?,
+        ),
+        (2, contract::compile("PAY 2 1 0\nHALT")?),
+    ]))?;
+    // The second call can afford every instruction except HALT. Its
+    // tentative change overflows or has insufficient funds before HALT.
+    // A net update containing only the first call would hide that error.
+    for (id, pre) in [
+        (1, Ledger::from([((1, 0, 7), u128::MAX - 1)])),
+        (2, Ledger::from([((0, 2, 2), 1)])),
+        (
+            2,
+            Ledger::from([((0, 2, 2), 2), ((0, USER, 2), u128::MAX - 1)]),
+        ),
+    ] {
+        let mut calls = vec![call(id, vec![], vec![]); 2];
+        let charge = check(&r, &pre, &calls[..1])?.receipts[0].gas;
+        calls[1].gas = charge - 1;
+        let mut reference = pre.clone();
+        let expected = native::execute(&r.programs, &mut reference, CTX, &calls)?;
+        assert!(!expected[1].ok && expected[1].gas < calls[1].gas);
+        assert!(r.catalog.prove(r.digest(), CTX, &pre, &calls).is_none());
+        let mut forged = check(&r, &pre, &calls[..1])?;
+        forged.receipts.push(Receipt {
+            gas: calls[1].gas,
+            ..Receipt::default()
+        });
+        rebind(r.digest(), &pre, &calls, &mut forged)?;
+        assert!(
+            r.verifier()
+                .verify(CTX, root(&pre), &calls, &forged)
+                .is_err()
+        );
+    }
     Ok(())
 }

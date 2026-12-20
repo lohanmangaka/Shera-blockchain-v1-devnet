@@ -433,11 +433,36 @@ impl Group<'_> {
                     break;
                 }
             }
-            if let Some(gas) = rejected {
-                let gas = u32::try_from(gas).ok()?;
-                if gas > c.gas {
-                    return None;
+            // Prove the counterfactual successful path at this position,
+            // including *tentative* writes and payouts. Then a short budget
+            // can only truncate it at exactly the gas limit. A final-state
+            // bound alone says nothing about a rolled-back increment.
+            if rejected.is_none() && self.gas > c.gas {
+                let mut tentative = totals;
+                tentative.add(a, q)?;
+                for i in 0..self.plan.slots.len() {
+                    self.slot(i, tentative)?;
                 }
+                if let Some(t) = self.plan.event {
+                    one.total(&self.fixed, t)?;
+                }
+                if let Some((id, t)) = output {
+                    let n = one.total(&self.fixed, t)?;
+                    if n == 0 {
+                        return None;
+                    }
+                    let prior = users.get(&c.sender).map_or(0, |x| x.1);
+                    let asset = u128::from(id);
+                    let payer = *state.open((0, contract, asset))?;
+                    let receiver = *state.open((0, c.sender, asset))?;
+                    payer.checked_sub(tentative.total(&self.fixed, t)?)?;
+                    receiver.checked_add(prior)?.checked_add(n)?;
+                }
+                rejected = Some(u64::from(c.gas));
+            }
+            if let Some(gas) = rejected {
+                // A failing REQUIRE can itself be preceded by exhaustion.
+                let gas = u32::try_from(gas).ok()?.min(c.gas);
                 let debits = users.get(&c.sender).map_or(0, |x| x.0);
                 state.check_deposit(c, debits, totals.amount)?;
                 let expected = Receipt {
@@ -453,9 +478,6 @@ impl Group<'_> {
                     return None;
                 }
                 continue;
-            }
-            if self.gas > c.gas {
-                return None;
             }
             let mut event = None;
             if let Some(t) = self.plan.event {

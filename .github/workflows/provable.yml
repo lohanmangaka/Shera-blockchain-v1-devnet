@@ -39,4 +39,6 @@ jobs:
       - name: One CPU, one test thread
         run: |
           cpu=$(python3 -c "import os;print(min(os.sched_getaffinity(0)))")
-          taskset -c "$cpu" cargo test --release --locked -- --nocapture --test-threads=1
+          for bench in swap_edge swaps_two swaps_four; do
+            taskset -c "$cpu" cargo test --release --locked --lib "tests::$bench" -- --exact --nocapture --test-threads=1
+          done

@@ -32,10 +32,16 @@ pub(crate) fn witness(
     let mut host = DefaultHost::default()
         .with_library(&miden_core_lib::CoreLibrary::default())
         .map_err(|e| anyhow!("{e:?}"))?;
-    FastProcessor::new_with_options(inputs, a, ExecutionOptions::default())
-        .map_err(|e| anyhow!("{e:?}"))?
-        .execute_for_proving_sync(program, &mut host)
-        .map_err(|e| anyhow!("{e:?}"))
+    FastProcessor::new_with_options(
+        inputs,
+        a,
+        ExecutionOptions::new(Some(65536), 4096, 4096)
+            .map_err(|e| anyhow!("{e:?}"))?
+            .with_overlapped_trace_build(false),
+    )
+    .map_err(|e| anyhow!("{e:?}"))?
+    .execute_for_proving_sync(program, &mut host)
+    .map_err(|e| anyhow!("{e:?}"))
 }
 
 pub fn prove(
@@ -51,7 +57,7 @@ pub fn prove(
     let actual = *w.claim().stack_outputs();
     ensure!(actual == expected, "guest {actual:?}, native {expected:?}");
     let p = Prover::new()
-        .with_max_prover_memory_bytes(1024 << 20)
+        .with_max_prover_memory_bytes(512 << 20)
         .prove(w)
         .map_err(|e| anyhow!("{e:?}"))?;
     Ok(p.to_bytes())

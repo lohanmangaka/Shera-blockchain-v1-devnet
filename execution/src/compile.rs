@@ -85,9 +85,10 @@ impl Emit {
         self.assign(OK, 0)
     }
     fn fault(&mut self) {
-        self.op("if.true");
-        self.fail();
-        self.op("end")
+        self.op("not");
+        self.get(OK);
+        self.op("and");
+        self.set(OK);
     }
     fn ok(&mut self) {
         self.get(OK);
@@ -187,6 +188,9 @@ impl Emit {
         self.op("exec.u128::eqz if.true");
         self.fail();
         self.op("padw else");
+        self.read(a)?;
+        self.read(b)?;
+        self.op("exec.u128::overflowing_mul if.true dropw");
         self.op("padw");
         self.read(a)?;
         self.op("padw");
@@ -195,7 +199,9 @@ impl Emit {
         self.load(TMP);
         self.op("exec.u256::div swapw exec.u128::eqz not");
         self.fault();
-        self.op("end");
+        self.op("else");
+        self.load(TMP);
+        self.op("exec.u128::div end end");
         Ok(())
     }
 
@@ -317,19 +323,36 @@ impl Emit {
     }
     fn program(&mut self, code: &Contract) -> Result<()> {
         self.assign(PC, 0);
+        // PC is the first reachable instruction. A forward jump can skip
+        // whole blocks. Fallthrough needs no writes to PC. Within a block,
+        // faults latch OK low. Subsequent operations have no outward effect
+        // because the call is atomic. Charge only through the first fault.
+        // Saturate before entering a callee and at the end of each block.
+        let mut starts = vec![false; code.len() + 1];
+        starts[0] = true;
+        starts[code.len()] = true;
         for (i, ins) in code.instructions().iter().enumerate() {
-            self.get(PC);
-            self.push(i);
-            self.op("eq");
-            self.get(OK);
-            self.op("and if.true");
-            self.assign(PC, i + 1);
+            match *ins {
+                I::Jump(_, d) => {
+                    starts[d] = true;
+                    starts[i + 1] = true;
+                }
+                I::Stop | I::Call(..) => starts[i + 1] = true,
+                _ => {}
+            }
+        }
+        for (i, ins) in code.instructions().iter().enumerate() {
+            if starts[i] {
+                self.get(PC);
+                self.push(i);
+                self.op("u32lte");
+                self.get(OK);
+                self.op("and if.true");
+            }
             self.get(GAS);
-            self.push(ins.gas() as usize);
-            self.op("add");
+            self.get(OK);
+            self.op(format!("mul.{} add", ins.gas()));
             self.set(GAS);
-            self.limit();
-            self.ok();
             match *ins {
                 I::Load(d, a) => {
                     self.read(a)?;
@@ -380,7 +403,10 @@ impl Emit {
                 I::Stop => self.assign(PC, code.len()),
                 _ => bail!("unsupported instruction {ins:?}"),
             }
-            self.op("end end");
+            if starts[i + 1] {
+                self.limit();
+                self.op("end");
+            }
         }
         Ok(())
     }

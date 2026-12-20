@@ -17,3 +17,11 @@ First measure one signed swap, the proof and a CPU-only memory budget before sca
 ## Swap checkpoint
 
 571b907 passed smoke on ARM64 (50623803560). This checkpoint targets the unchanged examples/amm.shera and measures exactly one swap first. Runs under taskset and one Rayon worker. The state is a small dense domain of 12 u128 balances and eight namespaced slots, with a Poseidon2 root. HASH changes to the low 32 bits of each Poseidon2 digest field, so this needs fresh state. Native and compiled calls must agree on output and gas before proof generation. The deployment transition and nested calls are pending the sizing result. The 96-bit Miden conjectured security report on smoke is a research profile, not evidence of parity with Shera's current FRI configuration.
+
+## First full swap and design decision
+
+43b0e38, ARM64 Actions 50624917396. The unmodified AMM source succeeded (gas 32,026 and 132 paid). One pinned core, one swap. 13,729 cycles, 1,540,096 padded main cells (835,584 + 180,224 + 524,288), 1,735.204 ms proving including guest execution, 97,596 bytes, 1.427 ms verification and 214,428 KiB process high water. Native execution plus output root 39.388 µs. Separate signature path 31.971 µs including batch hashing. This is a small dense domain, not protocol 4 replay.
+
+Simple linear projections from that cold proof for 58 and 936 standalone swaps are 100.6 s and 1,624 s. Allocating 58 or 936 times the single-proof RSS would require 11.9 or 191.4 GiB. These are scale warnings, not measured batch costs. Sharing the initial/final root, padding, Merkle machinery and executable can change these ratios.
+
+Switch from the monolithic design to bounded groups whose outputs chain, with a 512 MiB Miden model budget and 65,536-cycle witness guard. A small proof fits a normal phone in principle. No proof of a whole target block in one allocation. The engine is retained only for the bounded groups. First remeasure after lowering whole basic blocks and a narrow-product fast path with exact wide fallback. If a call alone exceeds the model budget, return an error. Do not silently drop it or fall back to replay. Verifier overhead will scale per group in addition to the public data.

@@ -43,9 +43,20 @@ fn median_ns(n: usize, mut run: impl FnMut() -> Result<()>) -> Result<u128> {
 }
 #[test]
 fn swap_edge() -> Result<()> {
+    bench(1)
+}
+#[test]
+fn swaps_two() -> Result<()> {
+    bench(2)
+}
+#[test]
+fn swaps_four() -> Result<()> {
+    bench(4)
+}
+fn bench(n: usize) -> Result<()> {
     let code = [contract::compile(AMM)?];
     let state = pool(&code)?;
-    let calls = [swap()];
+    let calls = vec![swap(); n];
     let start = Instant::now();
     let p = compile::build(&code)?;
     let compile_ms = start.elapsed().as_secs_f64() * 1000.;
@@ -68,6 +79,7 @@ fn swap_edge() -> Result<()> {
     let receipts = native::execute(&code, &mut post, &calls, 2, 2)?;
     eprintln!("native {receipts:?}");
     assert_eq!(receipts[0].events, [132]);
+    assert!(receipts.iter().all(|r| r.ok));
     let native_ns = median_ns(101, || {
         let mut s = state.clone();
         black_box(native::execute(&code, &mut s, &calls, 2, 2)?);

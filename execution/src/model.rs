@@ -1,7 +1,7 @@
 //! Public state and call encoding for a small execution domain.
 //! A word is four little-endian 32-bit limbs. No reduction of amounts.
 use anyhow::{Result, ensure};
-use miden_core::{Felt, Word, crypto::hash::Poseidon2, field::PrimeField64};
+use miden_core::{Felt, Word, crypto::hash::Poseidon2};
 
 pub const USERS: usize = 2;
 pub const CONTRACTS: usize = 4;

@@ -2,6 +2,7 @@ name: Contract execution
 on:
   push:
     branches: [research/provable-vm]
+    paths: ["execution/**", "src/contract.rs", ".github/workflows/provable.yml"]
 permissions:
   contents: read
 jobs:
@@ -42,6 +43,7 @@ jobs:
           for bench in swap_edge swaps_two swaps_four swaps_five; do
             taskset -c "$cpu" cargo test --release --locked --lib "tests::$bench" -- --exact --nocapture --test-threads=1
           done
+          taskset -c "$cpu" cargo test --release --locked --lib tests::serial_slice -- --exact --ignored --nocapture --test-threads=1
       - name: Public VM tests
         run: cargo test --release --locked -- --test-threads=1 --skip swap_edge --skip swaps_two --skip swaps_four --skip swaps_five
       - run: cargo clippy --release --locked --all-targets -- -D warnings

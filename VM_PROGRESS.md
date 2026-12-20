@@ -29,3 +29,7 @@ Switch from the monolithic design to bounded groups whose outputs chain, with a 
 88ba6f3 passed 50625281264. For 1/2/4 swaps the guest needed 8,417/14,484/26,618 cycles. Four swaps fit at 251,848 KiB RSS, 2.765 s prove and 1.813 ms verify. Next checkpoint fuses input hashing, saves frames for nested CALL and compares failure gas including reentrancy and wide arithmetic.
 
 ec11ca0 passed 50625714349. 7,499 cycles and 100,844 KiB high water on a single swap. Four swaps took 2.258 s proving and 1.501 ms verifying in one proof. Next checkpoint adds parent-derived deployments and signed segmented acceptance to a standalone in-memory chain. A page accepts up to four different contracts, two senders, two assets and eight storage slots. Anyone can open an empty page, without inheriting any other page's funds. There is no cross-page transfer or proof aggregation.
+
+## Frozen Miden reference
+
+e7ee2ef ARM64 run 50626305114 passed execution tests. The only failure was two Clippy constant chunk warnings, fixed here. The pinned engine accepts at least 96 conjectured bits per proof. At this commit the verified maximum AIR height is 32,768, the max group is six, the prover uses a 512 MiB model limit, and the one-core serial benchmark exercises 58 swaps. At e7ee2ef one swap took 788.89 ms, 6,866 cycles and 101,792 KiB RSS. Five took 2,780.28 ms, 26,478 cycles, 253,424 KiB (247.5 MiB), 97,468 proof bytes and 1.820 ms verification. Proving is the next priority.

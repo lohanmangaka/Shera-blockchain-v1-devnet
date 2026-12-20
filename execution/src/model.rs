@@ -58,7 +58,9 @@ impl State {
     pub fn lookup(&self, contract: usize, owner: Option<usize>, key: u128) -> u128 {
         let tag = namespace(contract, owner);
         self.0[BAL..]
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .find(|v| v[0] == tag && v[1] == key)
             .map_or(0, |v| v[2])
     }
@@ -70,7 +72,7 @@ impl State {
         x: u128,
     ) -> Result<()> {
         let tag = namespace(contract, owner);
-        for v in self.0[BAL..].chunks_exact_mut(3) {
+        for v in self.0[BAL..].as_chunks_mut::<3>().0 {
             if v[0] == 0 || (v[0] == tag && v[1] == key) {
                 v.copy_from_slice(&[tag, key, x]);
                 return Ok(());

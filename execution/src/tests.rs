@@ -366,3 +366,66 @@ fn arithmetic_and_journal_boundaries() -> Result<()> {
     assert_eq!(r[0].events, [100]);
     Ok(())
 }
+
+#[test]
+#[ignore = "one-core CI budget experiment"]
+fn serial_slice() -> Result<()> {
+    let code = [contract::compile(AMM)?];
+    let p = compile::build(&code)?;
+    let state = pool(&code)?;
+    let ctx = Context {
+        chain: Id([3; 32]),
+        image: p.hash(),
+        pre: state.root(),
+        height: 2,
+        time: 2,
+    };
+    let key = SigningKey::generate_with(Scheme::FnDsa512)?;
+    let keys = std::array::from_fn(|_| key.verifying_key().clone());
+    for n in [58, 936] {
+        let mut c = swap();
+        // A fixed high minimum would revert most of this one-way flow.
+        c.args[2] = 1;
+        let calls = vec![c; n];
+        let sigs = ctx
+            .messages(&calls)?
+            .into_iter()
+            .map(|m| key.sign(m))
+            .collect::<Vec<_>>();
+        let signatures_ns = median_ns(7, || ctx.signatures(&keys, &calls, &sigs))?;
+        let mut post = state.clone();
+        let receipts = native::execute(&code, &mut post, &calls, 2, 2)?;
+        assert!(receipts.iter().all(|r| r.ok));
+        let native_ns = median_ns(11, || {
+            let mut s = state.clone();
+            black_box(native::execute(&code, &mut s, &calls, 2, 2)?);
+            black_box(s.root());
+            Ok(())
+        })?;
+        println!(
+            "REPLAY {}",
+            serde_json::json!({"swaps":n,"native_ns":native_ns,"signatures_ns":signatures_ns,"last_output":receipts[n-1].events[0]})
+        );
+        if n == 936 {
+            continue;
+        }
+        let start = Instant::now();
+        let (after, batch) = prover::batch(&p, &code, ctx, &state, calls, sigs, verifier::GROUP)?;
+        let prove_ms = start.elapsed().as_secs_f64() * 1000.;
+        assert_eq!(post, after);
+        assert_eq!(receipts, batch.receipts);
+        let peak = std::fs::read_to_string("/proc/self/status")?;
+        let before = ENTERED.get();
+        let accept_ns = median_ns(7, || {
+            black_box(ctx.verify(&keys, &batch)?);
+            Ok(())
+        })?;
+        assert_eq!(before, ENTERED.get());
+        let bytes: usize = batch.segments.iter().map(|s| s.proof.len()).sum();
+        println!(
+            "SLICE {}",
+            serde_json::json!({"swaps":n,"groups":batch.segments.len(),"prove_ms":prove_ms,"accept_ns":accept_ns,"proof_bytes":bytes,"peak":peak.lines().find(|s|s.starts_with("VmHWM"))})
+        );
+    }
+    Ok(())
+}

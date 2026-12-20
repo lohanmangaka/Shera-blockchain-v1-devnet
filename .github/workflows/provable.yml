@@ -21,3 +21,5 @@ jobs:
             provable-arm-${{ hashFiles('Cargo.lock') }}-
       - run: cargo fmt --check
       - run: cargo test --locked --release --lib ledger::vm -- --nocapture
+      - run: cargo test --locked --release --lib contract::tests
+      - run: cargo test --locked --release --test amm

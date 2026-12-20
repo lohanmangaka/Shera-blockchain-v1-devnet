@@ -7,3 +7,5 @@ Base f5e6707. Builds and tests only in GitHub Actions. No consensus changes.
 3. Differential tests, real signed AMM and mixed-contract measurements, report, full checks.
 
 Initial estimate for the public benchmark amounts: 33–36 executed instructions, six checked arithmetic operations (eight range rows including quotient, remainder and slack), six comparisons, 21 committed columns. The public verifier still processes control flow, BLAKE3, signatures and trie paths. These are design estimates, not measured costs. The composition is unreviewed math.
+
+61cdc52 passed ARM64 job 50573774623, including altered traces. Checkpoint 2 adds symbolic arithmetic to the original interpreter with slot spills, exact wide carries, traps, comparison and division. Next attach the same engine to nested calls in ledger execution and collect one authenticated multiproof.

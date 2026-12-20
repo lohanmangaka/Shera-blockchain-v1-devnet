@@ -350,3 +350,63 @@ fn mixed_contract_failures_match_native() -> Result<()> {
     assert!(expected[0].ok && !expected[1].ok && expected[2].ok && expected[3].ok);
     registry.verifier().verify(ctx, root(&pre), &calls, &batch)
 }
+
+#[test]
+fn append_code_then_accept_without_programs() -> Result<()> {
+    use crate::auth::{Scheme, SigningKey};
+    let genesis = Registry::new(&BTreeMap::from([(1, contract::compile("EMIT 17\nHALT")?)]))?;
+    let source = "SSTORE 19 arg0\nEMIT arg0\nHALT";
+    assert!(genesis.deploy(Id([0; 32]), 2, source).is_err());
+    assert!(genesis.deploy(genesis.digest(), 1, source).is_err());
+    let next = genesis.deploy(genesis.digest(), 2, source)?;
+    let ctx = Context {
+        parent: Id([42; 32]),
+        height: 7,
+        time: 64,
+    };
+    let key = SigningKey::generate_with(Scheme::FnDsa512)?;
+    let who = u32::MAX - 9;
+    let keys = BTreeMap::from([(who, key.verifying_key().clone())]);
+    let calls = [1, 2].map(|contract| Call {
+        sender: who,
+        contract,
+        gas: 64000,
+        args: vec![u128::MAX],
+        deposits: vec![(u64::MAX, 1)],
+    });
+    let mut s = Ledger::from([((0, who, u64::MAX.into()), u128::MAX)]);
+    let before = root(&s);
+    let (_, batch) = next.prove(ctx, &s, &calls)?;
+    assert!(
+        genesis
+            .verifier()
+            .verify(ctx, before, &calls, &batch)
+            .is_err()
+    );
+    let verifier = next.into_verifier();
+    let mut sigs = verifier
+        .messages(ctx, before, &calls)?
+        .into_iter()
+        .map(|m| key.sign(m))
+        .collect::<Vec<_>>();
+    sigs.swap(0, 1);
+    assert!(
+        verifier
+            .accept(ctx, &mut s, &calls, &batch, &keys, &sigs)
+            .is_err()
+    );
+    assert_eq!(root(&s), before);
+    sigs.swap(0, 1);
+    ENTERED.with(|x| x.set(0));
+    verifier.accept(ctx, &mut s, &calls, &batch, &keys, &sigs)?;
+    assert_eq!(ENTERED.with(|v| v.get()), 0);
+    assert_eq!(s[&(2, 0, 19)], u128::MAX);
+    assert_eq!(s[&(0, who, u64::MAX.into())], u128::MAX - 2);
+    assert_eq!(root(&s), batch.post);
+    assert!(
+        verifier
+            .accept(ctx, &mut s, &calls, &batch, &keys, &sigs)
+            .is_err()
+    );
+    Ok(())
+}

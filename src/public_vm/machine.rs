@@ -252,6 +252,7 @@ impl Image {
             );
             let ins = compile(c, contracts.len())?;
             let base = rows.len();
+            ensure!(base + ins.len() <= MAX_ROM, "code segment limit");
             rows.extend(ins.iter().enumerate().map(|(pc, i)| i.row(id, pc)));
             code.insert(id, (base, ins));
         }
@@ -287,7 +288,7 @@ pub(super) fn public(
         ensure!(
             r.gas <= c.gas
                 && r.events.len() <= 16
-                && r.payments.len() <= 65534
+                && effects.len() + r.events.len() + r.payments.len() <= MAX_CPU
                 && (r.ok || (r.events.is_empty() && r.payments.is_empty())),
             "receipt"
         );
@@ -368,7 +369,7 @@ pub(super) fn run(
         let ram = t.memory.len();
         let mut journal = BTreeMap::new();
         loop {
-            ensure!(t.cpu.len() < 65534, "CPU row budget exceeded");
+            ensure!(t.cpu.len() < MAX_CPU, "CPU row budget exceeded");
             let (base, code) = image
                 .code
                 .get(&current.id)

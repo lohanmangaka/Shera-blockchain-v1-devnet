@@ -1,7 +1,11 @@
+//! Experimental public Shera execution with a shared CPU and lookup tables.
+//! Standalone new-genesis profile. Authorization is separate from execution.
+//! A validator must pin the parent registry and key directory, never accept
+//! either from the prover. See VM_PROGRESS.md for limits and review status.
 use p3_blake3::Blake3;
 use p3_challenger::{HashChallenger, SerializingChallenger64};
 use p3_commit::ExtensionMmcs;
-use p3_dft::Radix2Dit;
+use p3_dft::Radix2DitParallel as Radix2Dit;
 use p3_field::{PrimeCharacteristicRing, PrimeField64, extension::CubicTrinomialExtensionField};
 use p3_fri::{FriParameters, TwoAdicFriPcs};
 use p3_goldilocks::Goldilocks as F;
@@ -238,12 +242,14 @@ pub struct Batch {
     pub stark: Vec<u8>,
 }
 pub struct Registry {
+    programs: BTreeMap<u32, Contract>,
     image: Image,
     data: ProverData<Config>,
     digest: Id,
 }
-pub struct Verifier<'a> {
-    common: &'a p3_batch_stark::CommonData<Config>,
+type Common = p3_batch_stark::CommonData<Config>;
+pub struct Verifier<D = Common> {
+    common: D,
     rom_bits: usize,
     digest: Id,
 }
@@ -299,6 +305,22 @@ fn scope(id: Id, ctx: Context, pre: Id, b: &Batch, calls: &[Call]) -> Result<Con
         .0,
     ))
 }
+// Limits count padded main cells. This is admission control, not an RSS promise.
+const MAX_CPU: usize = 8192;
+const MAX_ROM: usize = 16384;
+const MAX_CELLS: usize = 3_200_000;
+fn bounds(airs: &[Table], bits: &[usize]) -> Result<()> {
+    ensure!(
+        bits.len() == airs.len() && bits.iter().all(|n| (3..=16).contains(n)),
+        "trace shape"
+    );
+    let cells: usize = airs.iter().zip(bits).map(|(a, &n)| a.width << n).sum();
+    ensure!(
+        cells <= MAX_CELLS && 1usize << bits[0] <= MAX_CPU,
+        "execution exceeds batch budget"
+    );
+    Ok(())
+}
 fn height(n: usize) -> usize {
     n.next_power_of_two().max(8).ilog2() as usize
 }
@@ -307,7 +329,7 @@ impl Registry {
     pub fn new(contracts: &BTreeMap<u32, Contract>) -> Result<Self> {
         let image = Image::new(contracts)?;
         ensure!(
-            (1..=65536).contains(&image.rows.len()),
+            (1..=MAX_ROM).contains(&image.rows.len()),
             "code segment limit"
         );
         let mut airs = Public {
@@ -337,12 +359,34 @@ impl Registry {
             &data.common.preprocessed.as_ref().unwrap().commitment,
         )?;
         Ok(Self {
+            programs: contracts.clone(),
             image,
             data,
             digest,
         })
     }
-    pub fn verifier(&self) -> Verifier<'_> {
+    /// Append the next contract after the previous deployment was finalized.
+    /// Every validator computes this transition from the ordered source.
+    /// The returned digest is the one to commit in the next header.
+    pub fn deploy(&self, parent: Id, handle: u32, source: &str) -> Result<Self> {
+        ensure!(self.digest == parent, "stale registry");
+        ensure!(
+            handle as usize == self.programs.len() + 1,
+            "invalid deployment slot"
+        );
+        let mut programs = self.programs.clone();
+        programs.insert(handle, contract::compile(source)?);
+        Self::new(&programs)
+    }
+    /// Release the program image, sources and all prover-only PCS allocations.
+    pub fn into_verifier(self) -> Verifier {
+        Verifier {
+            common: self.data.common,
+            rom_bits: height(self.image.rows.len()),
+            digest: self.digest,
+        }
+    }
+    pub fn verifier(&self) -> Verifier<&Common> {
         Verifier {
             common: &self.data.common,
             rom_bits: height(self.image.rows.len()),
@@ -393,6 +437,7 @@ impl Registry {
             &public.state,
             &t.logic,
         ];
+        bounds(&airs, &input.map(|x| height(x.len())))?;
         let traces = input
             .iter()
             .zip(&airs)
@@ -407,6 +452,7 @@ impl Registry {
                 .map(|(r, m)| (r.len(), m.width, m.values.len()))
                 .collect::<Vec<_>>()
         );
+        drop(t);
         let instances = airs
             .iter()
             .zip(&traces)
@@ -426,10 +472,12 @@ impl Registry {
         Ok((post, batch))
     }
 }
-impl Verifier<'_> {
+impl<D: std::borrow::Borrow<Common>> Verifier<D> {
+    /// Check execution alone. This deliberately requires neither state nor code.
+    /// Call signatures separately unless authorization was already checked.
     pub fn verify(&self, ctx: Context, pre: Id, calls: &[Call], batch: &Batch) -> Result<()> {
         ensure!(
-            batch.stark.len() <= 4 << 20 && batch.delta.entries.len() <= 65536,
+            batch.stark.len() <= 4 << 20 && batch.delta.entries.len() <= MAX_CPU * 2,
             "proof budget"
         );
         batch.delta.check(pre, batch.post)?;
@@ -439,10 +487,8 @@ impl Verifier<'_> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let (proof, tail) = postcard::take_from_bytes::<BatchProof<Config>>(&batch.stark)?;
             let d = &proof.degree_bits;
-            ensure!(
-                tail.is_empty() && d.len() == airs.len() && d.iter().all(|i| (3..=16).contains(i)),
-                "trace shape"
-            );
+            ensure!(tail.is_empty(), "trailing proof bytes");
+            bounds(&airs, d)?;
             ensure!(
                 d[5..10]
                     == [
@@ -454,14 +500,44 @@ impl Verifier<'_> {
                     ],
                 "statement shape"
             );
-            verify_batch(&cfg, &airs, &proof, &vec![vec![]; airs.len()], self.common)
-                .map_err(|e| anyhow!("{e:?}"))
+            verify_batch(
+                &cfg,
+                &airs,
+                &proof,
+                &vec![vec![]; airs.len()],
+                self.common.borrow(),
+            )
+            .map_err(|e| anyhow!("{e:?}"))
         }))
         .map_err(|_| anyhow!("malformed batch"))?
     }
 }
 
-impl Verifier<'_> {
+impl<D: std::borrow::Borrow<Common>> Verifier<D> {
+    /// Signed batch acceptance for a validator carrying the state.
+    /// Apply each final key once, atomically, after both checks pass.
+    pub fn accept(
+        &self,
+        ctx: Context,
+        state: &mut Ledger,
+        calls: &[Call],
+        batch: &Batch,
+        keys: &BTreeMap<u32, crate::auth::PublicKey>,
+        signatures: &[crate::auth::Signature],
+    ) -> Result<()> {
+        let pre = root(state);
+        self.signatures(ctx, pre, calls, keys, signatures)?;
+        self.verify(ctx, pre, calls, batch)?;
+        let mut post = state.clone();
+        for &(k, old, new) in &batch.delta.entries {
+            if old != new {
+                post.insert(k, new)
+            }
+        }
+        ensure!(root(&post) == batch.post, "inconsistent update");
+        *state = post;
+        Ok(())
+    }
     /// The caller supplies the finalized parent and authenticated account keys.
     /// Each sender signs one position in this exact ordered proposal.
     pub fn messages(&self, ctx: Context, pre: Id, calls: &[Call]) -> Result<Vec<Id>> {

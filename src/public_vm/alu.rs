@@ -218,7 +218,17 @@ fn hash_row(a: u128, b: u128) -> (Row, u128) {
     (row, out)
 }
 pub fn hash_key(a: u128, b: u128) -> u128 {
-    hash_row(a, b).1
+    use p3_goldilocks::{Poseidon2Goldilocks, default_goldilocks_poseidon2_8};
+    use p3_symmetric::Permutation;
+    static PERM: std::sync::LazyLock<Poseidon2Goldilocks<8>> =
+        std::sync::LazyLock::new(default_goldilocks_poseidon2_8);
+    let mut x = [F::ZERO; 8];
+    store(&mut x, 0, a);
+    store(&mut x, 4, b);
+    PERM.permute_mut(&mut x);
+    x[..4].iter().rev().fold(0u128, |a, y| {
+        (a << 32) | u128::from(y.as_canonical_u64() as u32)
+    })
 }
 pub(super) fn hash_op(t: &mut Tables, a: u128, b: u128) -> u128 {
     let (row, out) = hash_row(a, b);

@@ -77,6 +77,34 @@ fn sample(n: usize) -> Result<()> {
         std::hint::black_box(root(&state));
         Ok(())
     }))?;
+    if std::env::var_os("SHERA_RECEIPT").is_some() {
+        let expected = native::execute(&code, &mut reference, ctx, &calls)?;
+        let (post, certificate) = registry.prove(ctx, &pre, &calls)?;
+        assert!(matches!(certificate.proof, Proof::Receipts(_)));
+        assert_eq!(expected, certificate.receipts);
+        assert_eq!(root(&reference), root(&post));
+        assert_eq!(root(&reference), certificate.post);
+        ENTERED.with(|n| n.set(0));
+        let prove_ns = timed(Box::new(|| {
+            std::hint::black_box(registry.prove(ctx, &pre, &calls)?);
+            Ok(())
+        }))?;
+        let verify_ns = timed(Box::new(|| {
+            verifier.verify(ctx, before, &calls, &certificate)
+        }))?;
+        let mut copy = pre.clone();
+        verifier.accept(ctx, &mut copy, &calls, &certificate, &keys, &sigs)?;
+        assert_eq!(root(&copy), root(&reference));
+        assert_eq!(ENTERED.with(|v| v.get()), 0);
+        let rss = std::fs::read_to_string("/proc/self/status")?;
+        println!(
+            "RECEIPT swaps={n} native_ns={native_ns} sig_ns={sig_ns} prove_ns={prove_ns} verify_ns={verify_ns} batch={} delta={} peak={:?}",
+            crate::types::encode(&certificate)?.len(),
+            crate::types::encode(&certificate.delta)?.len(),
+            rss.lines().find(|x| x.starts_with("VmHWM"))
+        );
+        return Ok(());
+    }
     if n == 936 {
         // One ordered, signed proposal. Proofs are checked in order and
         // chained by their state roots. No recursive aggregation.
@@ -85,7 +113,7 @@ fn sample(n: usize) -> Result<()> {
         let mut proofs = vec![];
         let clock = Instant::now();
         for chunk in calls.chunks(104) {
-            let (next, batch) = registry.prove(ctx, &state, chunk)?;
+            let (next, batch) = registry.prove_stark(ctx, &state, chunk, DEFAULT_CELLS)?;
             proofs.push(batch);
             state = next;
         }
@@ -110,7 +138,7 @@ fn sample(n: usize) -> Result<()> {
         let rss = std::fs::read_to_string("/proc/self/status")?;
         println!(
             "AIR swaps={n} proofs=9 FRI=4/39/16 native_ns={native_ns} sig_ns={sig_ns} prove_us={prove_us} verify_ns={verify_ns} stark={} delta={} peak={:?}",
-            proofs.iter().map(|p| p.stark.len()).sum::<usize>(),
+            proofs.iter().map(|p| stark(p).len()).sum::<usize>(),
             proofs
                 .iter()
                 .map(|p| crate::types::encode(&p.delta).unwrap().len())
@@ -121,9 +149,9 @@ fn sample(n: usize) -> Result<()> {
     }
     let clock = Instant::now();
     let (post, batch) = if n == 234 {
-        registry.prove_bounded(ctx, &pre, &calls, MAX_CELLS)?
+        registry.prove_stark(ctx, &pre, &calls, MAX_CELLS)?
     } else {
-        registry.prove(ctx, &pre, &calls)?
+        registry.prove_stark(ctx, &pre, &calls, DEFAULT_CELLS)?
     };
     let prove_us = clock.elapsed().as_micros();
     assert!(batch.receipts.iter().all(|r| r.ok));
@@ -151,11 +179,17 @@ fn sample(n: usize) -> Result<()> {
     println!(
         "AIR swaps={n} FRI=4/39/16 native_ns={native_ns} sig_ns={sig_ns} prove_us={prove_us} verify_us={} stark={} delta={} peak={:?}",
         times[2],
-        batch.stark.len(),
+        stark(&batch).len(),
         crate::types::encode(&batch.delta)?.len(),
         rss.lines().find(|x| x.starts_with("VmHWM"))
     );
     Ok(())
+}
+fn stark(batch: &Batch) -> &[u8] {
+    let Proof::Stark(proof) = &batch.proof else {
+        panic!("expected STARK")
+    };
+    proof
 }
 #[test]
 fn one_swap() -> Result<()> {
@@ -319,8 +353,16 @@ fn forged_execution_is_rejected() -> Result<()> {
             2 => p.receipts[0].events[0] += 1,
             3 => p.delta.entries[0].1 += 1,
             4 => p.delta.entries[0].2 += 1,
-            5 => p.stark[80] ^= 1,
-            _ => p.stark.push(0),
+            _ => {
+                let Proof::Stark(bytes) = &mut p.proof else {
+                    panic!("expected STARK")
+                };
+                if i == 5 {
+                    bytes[80] ^= 1
+                } else {
+                    bytes.push(0)
+                }
+            }
         }
         assert!(verify(&p).is_err(), "accepted mutation {i}");
     }

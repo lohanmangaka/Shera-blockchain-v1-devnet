@@ -91,3 +91,5 @@ d456649 passed 50640221765. One CPU, FRI 4/39/16, 234 swaps in 4,039.367 ms prov
 ## Receipt certificates in progress
 
 Use section 6 as the matched STARK baseline. The next experiment compiles successful translation paths at deployment. Public calls and emitted quotients determine all increments. The verifier checks bounds on batches, exact quotient inequalities and the existing authenticated state boundary. Unsupported code, ambiguous aliases, uncertain bounds or failure require the existing proof. No contract gets a built-in rule. A certificate checks public data linearly and is not a succinct general proof. This is **unreviewed math**. Keep main and the default node unchanged.
+
+Initial compiler and batch dispatch added. A public certificate checks the original gas schedule, affine slot changes, ordered transfers and emitted quotient. Plan selection uses locally compiled code. The first ARM64 trial runs native comparisons and signed acceptance on 1, 58 and 936 calls before the forced-STARK baseline. Restore the ordinary checks workflow after development.

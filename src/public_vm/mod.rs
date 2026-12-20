@@ -49,6 +49,7 @@ mod alu;
 mod ledger;
 mod machine;
 pub mod native;
+mod receipt;
 #[cfg(test)]
 thread_local! { static ENTERED: std::cell::Cell<usize> = const {std::cell::Cell::new(0)}; }
 use alu::*;
@@ -272,13 +273,21 @@ impl Context {
     }
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub enum Proof {
+    /// Deterministic public constraints. The digest binds the statement.
+    Receipts(Id),
+    /// General CPU proof, including faults and nested calls.
+    Stark(Vec<u8>),
+}
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Batch {
     pub post: Id,
     pub delta: Delta,
     pub receipts: Vec<Receipt>,
-    pub stark: Vec<u8>,
+    pub proof: Proof,
 }
 pub struct Registry {
+    catalog: receipt::Catalog,
     programs: BTreeMap<u32, Contract>,
     image: Image,
     data: ProverData<Config>,
@@ -287,6 +296,7 @@ pub struct Registry {
 type Common = p3_batch_stark::CommonData<Config>;
 pub struct Verifier<D = Common> {
     common: D,
+    catalog: receipt::Catalog,
     rom_bits: usize,
     digest: Id,
 }
@@ -416,6 +426,7 @@ impl Registry {
         )?;
         Ok(Self {
             programs: contracts.clone(),
+            catalog: receipt::Catalog::new(contracts),
             image,
             data,
             digest,
@@ -438,6 +449,7 @@ impl Registry {
     pub fn into_verifier(self) -> Verifier {
         Verifier {
             common: self.data.common,
+            catalog: self.catalog,
             rom_bits: height(self.image.rows.len()),
             digest: self.digest,
         }
@@ -445,6 +457,7 @@ impl Registry {
     pub fn verifier(&self) -> Verifier<&Common> {
         Verifier {
             common: &self.data.common,
+            catalog: self.catalog.clone(),
             rom_bits: height(self.image.rows.len()),
             digest: self.digest,
         }
@@ -458,6 +471,21 @@ impl Registry {
     /// Refuse an oversized batch before allocating the low-degree extensions.
     /// The budget is in main trace cells, not bytes of resident memory.
     pub fn prove_bounded(
+        &self,
+        ctx: Context,
+        pre: &Ledger,
+        calls: &[Call],
+        limit: usize,
+    ) -> Result<(Ledger, Batch)> {
+        if let Some(result) = self.catalog.prove(self.digest, ctx, pre, calls) {
+            return Ok(result);
+        }
+        self.prove_stark(ctx, pre, calls, limit)
+    }
+
+    /// Force the general execution proof for comparison or for a peer
+    /// requiring the original STARK profile. Uses the same state and calls.
+    pub fn prove_stark(
         &self,
         ctx: Context,
         pre: &Ledger,
@@ -485,7 +513,7 @@ impl Registry {
             post: root(&post),
             delta,
             receipts,
-            stark: vec![],
+            proof: Proof::Stark(vec![]),
         };
         let mut public = Public::new(ctx, calls, &batch.receipts, &batch.delta)?;
         let mut airs = public.tables();
@@ -548,7 +576,7 @@ impl Registry {
             &self.data,
         )
         .map_err(|e| anyhow!("{e:?}"))?;
-        batch.stark = crate::types::encode(&proof)?;
+        batch.proof = Proof::Stark(crate::types::encode(&proof)?);
         Ok((post, batch))
     }
 }
@@ -557,15 +585,26 @@ impl<D: std::borrow::Borrow<Common>> Verifier<D> {
     /// Call signatures separately unless authorization was already checked.
     pub fn verify(&self, ctx: Context, pre: Id, calls: &[Call], batch: &Batch) -> Result<()> {
         ensure!(
-            batch.stark.len() <= 4 << 20 && batch.delta.entries.len() <= MAX_CPU * 2,
+            (1..=1024).contains(&calls.len())
+                && calls.len() == batch.receipts.len()
+                && batch.delta.entries.len() <= MAX_CPU * 2,
             "proof budget"
         );
         batch.delta.check(pre, batch.post)?;
+        let stark = match &batch.proof {
+            Proof::Receipts(tag) => {
+                return self
+                    .catalog
+                    .verify(self.digest, ctx, pre, calls, batch, *tag);
+            }
+            Proof::Stark(s) => s,
+        };
+        ensure!(stark.len() <= 4 << 20, "proof budget");
         let public = Public::new(ctx, calls, &batch.receipts, &batch.delta)?;
         let airs = public.tables();
         let cfg = scope(self.digest, ctx, pre, batch, calls)?;
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (proof, tail) = postcard::take_from_bytes::<BatchProof<Config>>(&batch.stark)?;
+            let (proof, tail) = postcard::take_from_bytes::<BatchProof<Config>>(stark)?;
             let d = &proof.degree_bits;
             ensure!(tail.is_empty(), "trailing proof bytes");
             bounds(&airs, d, MAX_CELLS)?;

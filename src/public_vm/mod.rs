@@ -330,7 +330,7 @@ impl Public {
             Table::plain(Kind::Memory, ledger::MEM),
             byte,
             rom,
-            Table::public("header", &self.headers, 13),
+            Table::public("header", &self.headers, 16),
             Table::public("effects", &self.effects, 13),
             Table::public("state", &self.state, 15),
             Table::plain(Kind::Logic, LOGIC),
@@ -343,7 +343,7 @@ fn scope(id: Id, ctx: Context, pre: Id, b: &Batch, calls: &[Call]) -> Result<Con
     let data = crate::types::encode(&(calls, &b.receipts, &b.delta))?;
     Ok(config(
         &hash(
-            "Shera CPU v2 FRI4-39-16 Goldilocks cubic BLAKE3",
+            "Shera CPU v3 FRI4-39-16 Goldilocks cubic BLAKE3",
             &[
                 &id.0,
                 &ctx.parent.0,
@@ -511,6 +511,10 @@ impl Registry {
                 .collect::<Vec<_>>()
         );
         drop(t);
+        #[cfg(test)]
+        if std::env::var_os("SHERA_COMMIT").is_some() {
+            tests::measure_commitment(&traces, &self.data.common)?;
+        }
         let instances = airs
             .iter()
             .zip(&traces)

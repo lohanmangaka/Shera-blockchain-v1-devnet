@@ -144,6 +144,8 @@ pub fn root(s: &Ledger) -> Id {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Call {
     pub sender: u32,
+    /// Additional account handles follow the sender in the signed call.
+    pub accounts: Vec<u32>,
     pub contract: u32,
     pub gas: u32,
     pub args: Vec<u128>,

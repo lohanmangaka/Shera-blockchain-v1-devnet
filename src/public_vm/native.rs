@@ -164,7 +164,9 @@ pub fn execute(
             let mut host = Local {
                 code,
                 state: &mut work,
-                accounts: vec![c.sender],
+                accounts: std::iter::once(c.sender)
+                    .chain(c.accounts.iter().copied())
+                    .collect(),
                 stack: vec![c.contract],
                 height: ctx.height,
                 time: ctx.time,
@@ -177,7 +179,11 @@ pub fn execute(
             let env = Env {
                 args: &c.args,
                 deposits: &c.deposits,
-                accounts: &[contract::id_from_words(0, c.sender as u128)],
+                accounts: &host
+                    .accounts
+                    .iter()
+                    .map(|&a| contract::id_from_words(0, a.into()))
+                    .collect::<Vec<_>>(),
                 height: ctx.height,
                 time: ctx.time,
             };

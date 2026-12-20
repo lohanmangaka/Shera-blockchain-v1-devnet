@@ -32,7 +32,11 @@ jobs:
           path: target/release
       - run: |
           cpu=$(python3 -c 'import os;print(min(os.sched_getaffinity(0)))')
-          for size in 1 5 58 100 234; do
-            SHERA_CALLS=$size taskset -c "$cpu" cargo test --release --locked --features public-vm --lib public_vm::tests::one_swap -- --nocapture --test-threads=1
-          done
+          measure() {
+            SHERA_CALLS=$1 taskset -c "$cpu" cargo test --release --locked --features public-vm --lib public_vm::tests::one_swap -- --nocapture --test-threads=1
+          }
           taskset -c "$cpu" cargo test --release --locked --features public-vm --lib public_vm -- --skip one_swap --nocapture --test-threads=1
+          for size in 1 5 58 100 234 936; do
+            measure "$size"
+          done
+          SHERA_COMMIT=1 measure 58

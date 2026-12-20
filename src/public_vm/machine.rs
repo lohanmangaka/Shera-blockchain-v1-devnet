@@ -71,7 +71,8 @@ const CLOCK: usize = MATCH + 8;
 const REASONS: usize = CLOCK + 4;
 const ASSET: usize = REASONS + 1;
 const LAST_IN: usize = ASSET + 2;
-pub(super) const CPU: usize = LAST_IN + 2;
+const ABSENT: usize = LAST_IN + 2;
+pub(super) const CPU: usize = ABSENT + 2;
 pub(super) const ROM: usize = 23;
 
 #[derive(Clone)]
@@ -261,6 +262,15 @@ impl Image {
         Ok(Self { rows, code })
     }
 }
+fn participants(c: &Call) -> Result<[u32; 4]> {
+    ensure!(
+        c.accounts.len() < contract::MAX_ACCOUNTS && c.accounts.iter().all(|&n| n >= 1 << 31),
+        "invalid participants"
+    );
+    let mut a = [c.sender, 0, 0, 0];
+    a[1..1 + c.accounts.len()].copy_from_slice(&c.accounts);
+    Ok(a)
+}
 pub(super) fn env(c: &Call) -> Result<[u128; WORDS]> {
     ensure!(
         c.sender >= 1 << 31
@@ -269,6 +279,7 @@ pub(super) fn env(c: &Call) -> Result<[u128; WORDS]> {
             && c.deposits.len() <= contract::MAX_DEPOSITS,
         "bad call"
     );
+    participants(c)?;
     let mut v = [0; WORDS];
     v[..c.args.len()].copy_from_slice(&c.args);
     for (i, &(a, n)) in c.deposits.iter().enumerate() {
@@ -308,6 +319,7 @@ pub(super) fn public(
             f(c.args.len()),
             f(c.deposits.len()),
         ];
+        row.extend(participants(c)?[1..].iter().copied().map(F::from_u32));
         row.extend(ctx.fields());
         headers.push(row);
         for (j, &x) in r.events.iter().enumerate() {
@@ -360,7 +372,7 @@ pub(super) fn run(
         t.reads.extend([F::ZERO; WORDS]);
         let mut current = Frame {
             id: c.contract,
-            accounts: [c.sender, 0, 0, 0],
+            accounts: participants(c)?,
             args: env(c)?,
             argc: c.args.len(),
             deposits: c.deposits.len(),
@@ -486,7 +498,7 @@ pub(super) fn run(
             };
             bits(&mut r[LIMITBITS..LIMITBITS + 5], count as u64);
             let optional = op == ENTER && d == 0;
-            let mut fault = oog || (!optional && (missing || instr.account > stack.len()));
+            let mut fault = oog || (!optional && (missing || accounts[instr.account] == 0));
             let last_in = pc == current.deposits;
             r[LAST_IN] = F::from_bool(last_in);
             r[LAST_IN + 1] = inv(r[12] - r[11]);
@@ -669,6 +681,7 @@ pub(super) fn run(
             store(&mut r, DIFF, diff);
             store(&mut r, RES, out);
             r[CARRY] = F::from_bool(carry);
+            zero(&mut r, ABSENT, accounts[instr.account].into());
             zero(&mut r, ASSET, a >> 64);
             zero(&mut r, CARRY + 1, a);
             zero(&mut r, CARRY + 3, if op == PAY { b } else { diff });
@@ -767,12 +780,7 @@ pub(super) fn run(
 fn failure<R: PrimeCharacteristicRing, T: Into<R> + Copy>(r: &[T]) -> R {
     let x = |i: usize| -> R { r[i].into() };
     let op = |i| x(i + 20);
-    let mut unavailable = R::ZERO;
-    for i in 0..4 {
-        for j in 0..i {
-            unavailable += x(NEED + i) * x(DEPTH + j)
-        }
-    }
+    let unavailable = x(ABSENT);
     let mut bad = x(CARRY + 7) + (R::ONE - op(ENTER) * x(CARRY + 5)) * (x(CARRY + 8) + unavailable);
     bad += (op(ADD_OP) + op(SUB) + op(IN) + op(PAY) + op(MULDIV) + op(MOD)) * x(CARRY);
     bad += (op(IN) + op(PAY)) * (x(CARRY + 9) + x(CARRY + 1) + R::ONE - x(ASSET));
@@ -830,17 +838,7 @@ pub(super) fn cpu<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n: &
     }
     b.assert_eq(sum(&r[DEPTH..GLOBAL]), on);
     b.when(start).assert_one(r[DEPTH]);
-    for i in [
-        6,
-        12,
-        15,
-        16,
-        FRAME,
-        ANCESTORS,
-        ANCESTORS + 1,
-        ANCESTORS + 2,
-        GLOBAL,
-    ] {
+    for i in [6, 12, 15, 16, FRAME, GLOBAL] {
         b.when(start).assert_zero(r[i])
     }
     for &x in &r[REG..SEL] {
@@ -851,6 +849,7 @@ pub(super) fn cpu<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n: &
         header.push(e(i))
     }
 
+    header.extend(ext::<AB>(&r[ANCESTORS..DEPTH]));
     header.extend(ext::<AB>(&r[CLOCK..CLOCK + 4]));
     bus(b, "header", header, start.into());
     for k in [OWNER, NEED] {
@@ -859,6 +858,11 @@ pub(super) fn cpu<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n: &
         }
         b.assert_eq(sum(&r[k..k + 4]), on);
     }
+    let required = r[NEED] * r[4]
+        + r[NEED + 1] * r[ANCESTORS]
+        + r[NEED + 2] * r[ANCESTORS + 1]
+        + r[NEED + 3] * r[ANCESTORS + 2];
+    is_zero(b, required, r[ABSENT], r[ABSENT + 1], on);
     let which = |k: usize| r[k + 1] + r[k + 2] * f(2) + r[k + 3] * f(3);
     b.assert_eq(
         which(OWNER),

@@ -8,6 +8,7 @@ fn sample(n: usize) -> Result<()> {
     let initial = Ledger::from([((0, USER, 1), 1_000_000), ((0, USER, 2), 1_000_000)]);
     let add = Call {
         sender: USER,
+        accounts: vec![],
         contract: 1,
         gas: 64000,
         args: vec![0, 0],
@@ -33,6 +34,7 @@ fn sample(n: usize) -> Result<()> {
     let calls = vec![
         Call {
             sender: USER,
+            accounts: vec![],
             contract: 1,
             gas: 64000,
             args: vec![1, 2, 1],
@@ -75,6 +77,48 @@ fn sample(n: usize) -> Result<()> {
         std::hint::black_box(root(&state));
         Ok(())
     }))?;
+    if n == 936 {
+        // One ordered, signed proposal. Proofs are checked in order and
+        // chained by their state roots. No recursive aggregation.
+        let expected = native::execute(&code, &mut reference, ctx, &calls)?;
+        let mut state = pre.clone();
+        let mut proofs = vec![];
+        let clock = Instant::now();
+        for chunk in calls.chunks(104) {
+            let (next, batch) = registry.prove(ctx, &state, chunk)?;
+            proofs.push(batch);
+            state = next;
+        }
+        let prove_us = clock.elapsed().as_micros();
+        assert_eq!(proofs.len(), 9);
+        assert!(expected.iter().all(|r| r.ok));
+        assert_eq!(root(&reference), root(&state));
+        for (chunk, batch) in expected.chunks(104).zip(&proofs) {
+            assert_eq!(chunk, batch.receipts)
+        }
+        ENTERED.with(|v| v.set(0));
+        let verify_ns = timed(Box::new(|| {
+            let mut parent = before;
+            for (chunk, batch) in calls.chunks(104).zip(&proofs) {
+                verifier.verify(ctx, parent, chunk, batch)?;
+                parent = batch.post;
+            }
+            ensure!(parent == root(&reference), "broken group chain");
+            Ok(())
+        }))?;
+        assert_eq!(ENTERED.with(|v| v.get()), 0);
+        let rss = std::fs::read_to_string("/proc/self/status")?;
+        println!(
+            "AIR swaps={n} proofs=9 FRI=4/39/16 native_ns={native_ns} sig_ns={sig_ns} prove_us={prove_us} verify_ns={verify_ns} stark={} delta={} peak={:?}",
+            proofs.iter().map(|p| p.stark.len()).sum::<usize>(),
+            proofs
+                .iter()
+                .map(|p| crate::types::encode(&p.delta).unwrap().len())
+                .sum::<usize>(),
+            rss.lines().find(|x| x.starts_with("VmHWM"))
+        );
+        return Ok(());
+    }
     let clock = Instant::now();
     let (post, batch) = registry.prove(ctx, &pre, &calls)?;
     let prove_us = clock.elapsed().as_micros();
@@ -123,6 +167,7 @@ fn logic_and_wide() -> Result<()> {
     let x = u128::MAX - 1234;
     let calls = [0, 1, 32, 63, 127, 128, u128::MAX].map(|n| Call {
         sender: USER,
+        accounts: vec![],
         contract: 1,
         gas: 50000,
         args: vec![x, n],
@@ -184,6 +229,7 @@ fn frames_and_public_cells() -> Result<()> {
     ]
     .map(|v| Call {
         sender: USER,
+        accounts: vec![],
         contract: 1,
         gas: 64000,
         args: v.to_vec(),
@@ -230,6 +276,7 @@ fn forged_execution_is_rejected() -> Result<()> {
     let pre = Ledger::from([((1, 0, 7), 31)]);
     let calls = [Call {
         sender: USER,
+        accounts: vec![],
         contract: 1,
         gas: 40000,
         args: vec![76],
@@ -312,6 +359,7 @@ fn mixed_contract_failures_match_native() -> Result<()> {
     ]);
     let call = |contract, args: Vec<u128>, deposits: Vec<(u64, u128)>| Call {
         sender: USER,
+        accounts: vec![],
         contract,
         gas: 64000,
         args,
@@ -369,6 +417,7 @@ fn append_code_then_accept_without_programs() -> Result<()> {
     let keys = BTreeMap::from([(who, key.verifying_key().clone())]);
     let calls = [1, 2].map(|contract| Call {
         sender: who,
+        accounts: vec![],
         contract,
         gas: 64000,
         args: vec![u128::MAX],
@@ -431,6 +480,7 @@ fn full_input_range_and_zero_fill() -> Result<()> {
     let pre = Ledger::from([((0, USER, 5), 1000)]);
     let calls = [(16, 4), (16, 3), (15, 1), (0, 0)].map(|(n, d)| Call {
         sender: USER,
+        accounts: vec![],
         contract: 1,
         args: vec![u128::MAX; n],
         gas: 64000,
@@ -445,4 +495,89 @@ fn full_input_range_and_zero_fill() -> Result<()> {
     assert_eq!(expected[1].events, [u128::MAX, 0, 5, 0]);
     assert!(!expected[2].ok && !expected[3].ok);
     registry.verifier().verify(ctx, root(&pre), &calls, &batch)
+}
+
+#[test]
+fn additional_accounts_are_signed_inputs() -> Result<()> {
+    let code = BTreeMap::from([(
+        1,
+        contract::compile("PAY 1 7 3\nASTORE 1 6 acct3_lo\nALOAD r0 1 6\nEMIT r0\nHALT")?,
+    )]);
+    let registry = Registry::new(&code)?;
+    let pre = Ledger::from([((0, 1, 1), 100)]);
+    let ctx = Context {
+        parent: Id([7; 32]),
+        height: 11,
+        time: 42,
+    };
+    let mut calls = [vec![USER + 1, USER + 2, USER + 3], vec![USER + 1]].map(|accounts| Call {
+        sender: USER,
+        accounts,
+        contract: 1,
+        args: vec![],
+        gas: 64000,
+        deposits: vec![],
+    });
+    let mut reference = pre.clone();
+    let expected = native::execute(&code, &mut reference, ctx, &calls)?;
+    let (s, batch) = registry.prove(ctx, &pre, &calls)?;
+    assert_eq!(batch.receipts, expected);
+    assert_eq!(batch.post, root(&reference));
+    assert!(expected[0].ok && !expected[1].ok);
+    assert_eq!(s[&(0, USER + 3, 1)], 7);
+    assert_eq!(s[&(1, USER + 1, 6)], u128::from(USER + 3));
+    registry
+        .verifier()
+        .verify(ctx, root(&pre), &calls, &batch)?;
+    calls[0].accounts.swap(0, 2);
+    assert!(
+        registry
+            .verifier()
+            .verify(ctx, root(&pre), &calls, &batch)
+            .is_err()
+    );
+    Ok(())
+}
+
+// Measure just the first PCS round in its own process. Same padded matrices,
+// same transform, same Merkle backend. Leave trace cloning outside the clock.
+pub(super) fn measure_commitment(traces: &[RowMajorMatrix<F>], common: &Common) -> Result<()> {
+    use p3_commit::Pcs as PcsTrait;
+    use p3_uni_stark::StarkGenericConfig;
+    type Backend = Pcs;
+    let main: usize = traces.iter().map(|t| t.values.len()).sum();
+    let aux: usize = traces
+        .iter()
+        .zip(&common.lookups)
+        .map(|(t, l)| {
+            if l.is_empty() {
+                0
+            } else {
+                (l.len() + 1) * 3 * (t.values.len() / t.width)
+            }
+        })
+        .sum();
+    let mut times = vec![];
+    for _ in 0..3 {
+        let cfg = config(&[]);
+        let pcs = cfg.pcs();
+        let input = traces
+            .iter()
+            .map(|t| {
+                let domain = <Backend as PcsTrait<Ext, Challenger>>::natural_domain_for_degree(
+                    pcs,
+                    t.values.len() / t.width,
+                );
+                (domain, t.clone())
+            })
+            .collect::<Vec<_>>();
+        let start = Instant::now();
+        let commitment = <Backend as PcsTrait<Ext, Challenger>>::commit(pcs, input)
+            .map_err(|e| anyhow!("{e:?}"))?;
+        times.push(start.elapsed().as_micros());
+        drop(std::hint::black_box(commitment));
+    }
+    times.sort_unstable();
+    println!("FLOOR FRI=4/39/16 padded={main} aux={aux} commit_us={times:?}");
+    Ok(())
 }

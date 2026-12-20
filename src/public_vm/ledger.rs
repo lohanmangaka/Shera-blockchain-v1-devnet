@@ -3,12 +3,144 @@
 use super::*;
 use crate::types::{Id, hash};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// Balance: (0, holder, asset). Storage: (contract, owner or 0, slot).
 /// Nonzero IDs are global handles in one address space.
 pub type Key = (u32, u32, u128);
-pub type Ledger = BTreeMap<Key, u128>;
+// Immutable path-compressed radix tree. A snapshot is a single Arc. A
+// point update allocates at most 192 forks and keeps sibling hashes intact.
+use std::sync::Arc;
+
+#[derive(Clone, Default)]
+pub struct Ledger(Option<Arc<Tree>>);
+
+struct Tree {
+    node: Node,
+    digest: Id,
+    body: Body,
+}
+enum Body {
+    Value(u128),
+    Fork(usize, Arc<Tree>, Arc<Tree>),
+}
+fn common(a: Key, b: Key) -> usize {
+    if a.0 != b.0 {
+        (a.0 ^ b.0).leading_zeros() as usize
+    } else if a.1 != b.1 {
+        32 + (a.1 ^ b.1).leading_zeros() as usize
+    } else {
+        64 + (a.2 ^ b.2).leading_zeros() as usize
+    }
+}
+fn right(k: Key, depth: usize) -> bool {
+    path(k)[depth / 8] & (128 >> (depth % 8)) != 0
+}
+impl Tree {
+    fn new(node: Node, body: Body) -> Arc<Self> {
+        Arc::new(Tree {
+            digest: node.root(),
+            node,
+            body,
+        })
+    }
+    fn leaf(k: Key, v: u128) -> Arc<Self> {
+        Self::new(Node::leaf(k, v), Body::Value(v))
+    }
+    fn fork(depth: usize, l: Arc<Self>, r: Arc<Self>) -> Arc<Self> {
+        let node = Node {
+            lo: l.node.lo,
+            hi: r.node.hi,
+            inner: hash("Shera fork 1", &[&l.digest.0, &r.digest.0]),
+        };
+        Self::new(node, Body::Fork(depth, l, r))
+    }
+    fn update(self: &Arc<Self>, k: Key, v: u128) -> Option<Arc<Self>> {
+        let depth = common(self.node.lo, self.node.hi);
+        let meet = common(k, self.node.lo);
+        if meet < depth {
+            if v == 0 {
+                return Some(self.clone());
+            }
+            let leaf = Self::leaf(k, v);
+            return Some(if k < self.node.lo {
+                Self::fork(meet, leaf, self.clone())
+            } else {
+                Self::fork(meet, self.clone(), leaf)
+            });
+        }
+        match &self.body {
+            Body::Value(_) => (v != 0).then(|| Self::leaf(k, v)),
+            Body::Fork(d, l, r) => Some(if right(k, *d) {
+                r.update(k, v)
+                    .map_or_else(|| l.clone(), |new| Self::fork(*d, l.clone(), new))
+            } else {
+                l.update(k, v)
+                    .map_or_else(|| r.clone(), |new| Self::fork(*d, new, r.clone()))
+            }),
+        }
+    }
+    fn collect(&self, keys: &BTreeSet<Key>, out: &mut Vec<Node>) {
+        // Also open a branch for insertion *outside* its old endpoints
+        // when the new key shares that branch's prefix.
+        let lo = self.node.lo;
+        let d = common(lo, self.node.hi);
+        let overlap = keys.range(lo..).next().is_some_and(|&k| common(lo, k) >= d)
+            || keys
+                .range(..lo)
+                .next_back()
+                .is_some_and(|&k| common(lo, k) >= d);
+        if !overlap {
+            out.push(self.node.clone())
+        } else if let Body::Fork(_, l, r) = &self.body {
+            l.collect(keys, out);
+            r.collect(keys, out)
+        }
+    }
+}
+impl Ledger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn get(&self, k: &Key) -> Option<&u128> {
+        let mut cur = self.0.as_deref()?;
+        loop {
+            match &cur.body {
+                Body::Value(v) => return (cur.node.lo == *k).then_some(v),
+                Body::Fork(d, l, r) => cur = if right(*k, *d) { r } else { l },
+            }
+        }
+    }
+    pub fn insert(&mut self, k: Key, v: u128) {
+        self.0 = match &self.0 {
+            None => (v != 0).then(|| Tree::leaf(k, v)),
+            Some(t) => t.update(k, v),
+        }
+    }
+    pub fn remove(&mut self, k: &Key) {
+        self.insert(*k, 0)
+    }
+}
+impl std::ops::Index<&Key> for Ledger {
+    type Output = u128;
+    fn index(&self, k: &Key) -> &u128 {
+        self.get(k).expect("missing ledger entry")
+    }
+}
+impl<const N: usize> From<[(Key, u128); N]> for Ledger {
+    fn from(entries: [(Key, u128); N]) -> Self {
+        let mut s = Self::new();
+        for (k, v) in entries {
+            s.insert(k, v);
+        }
+        s
+    }
+}
+pub fn root(s: &Ledger) -> Id {
+    s.0.as_ref()
+        .map_or_else(|| hash("Shera empty 1", &[]), |t| t.digest)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Call {
     pub sender: u32,
@@ -52,12 +184,9 @@ fn path((a, b, c): Key) -> [u8; 24] {
     p[8..].copy_from_slice(&c.to_be_bytes());
     p
 }
-fn tree(nodes: &[Node], keys: &BTreeSet<Key>, frontier: &mut Vec<Node>) -> Result<Node> {
+fn tree(nodes: &[Node]) -> Result<Node> {
     let lo = nodes[0].lo;
     let hi = nodes.last().unwrap().hi;
-    let hide = keys.range(lo..=hi).next().is_none();
-    let mut unused = vec![];
-    let dest = if hide { &mut unused } else { &mut *frontier };
     let node = if nodes.len() == 1 {
         nodes[0].clone()
     } else {
@@ -71,17 +200,14 @@ fn tree(nodes: &[Node], keys: &BTreeSet<Key>, frontier: &mut Vec<Node>) -> Resul
             mid > 0 && mid < nodes.len() && path(nodes[mid - 1].hi)[i] & mask == 0,
             "non-canonical branch"
         );
-        let a = tree(&nodes[..mid], keys, dest)?;
-        let b = tree(&nodes[mid..], keys, dest)?;
+        let a = tree(&nodes[..mid])?;
+        let b = tree(&nodes[mid..])?;
         Node {
             lo,
             hi,
             inner: hash("Shera fork 1", &[&a.root().0, &b.root().0]),
         }
     };
-    if hide {
-        frontier.push(node.clone())
-    }
     Ok(node)
 }
 fn combine(mut nodes: Vec<Node>) -> Result<Id> {
@@ -93,15 +219,7 @@ fn combine(mut nodes: Vec<Node>) -> Result<Id> {
         nodes.iter().all(|v| v.lo <= v.hi) && nodes.windows(2).all(|w| w[0].hi < w[1].lo),
         "overlapping intervals"
     );
-    Ok(tree(&nodes, &BTreeSet::new(), &mut vec![])?.root())
-}
-fn leaves(s: &Ledger) -> Vec<Node> {
-    s.iter()
-        .filter_map(|(&k, &v)| (v != 0).then(|| Node::leaf(k, v)))
-        .collect()
-}
-pub fn root(s: &Ledger) -> Id {
-    combine(leaves(s)).expect("canonical BTreeMap")
+    Ok(tree(&nodes)?.root())
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Delta {
@@ -111,9 +229,8 @@ pub struct Delta {
 impl Delta {
     pub(super) fn new(pre: &Ledger, post: &Ledger, keys: BTreeSet<Key>) -> Result<Self> {
         let mut frontier = vec![];
-        let nodes = leaves(pre);
-        if !nodes.is_empty() {
-            tree(&nodes, &keys, &mut frontier)?;
+        if let Some(t) = &pre.0 {
+            t.collect(&keys, &mut frontier)
         }
         let entries = keys
             .into_iter()
@@ -123,6 +240,10 @@ impl Delta {
     }
     pub(super) fn check(&self, pre: Id, post: Id) -> Result<()> {
         ensure!(self.frontier.len() <= 65536, "frontier too large");
+        ensure!(
+            self.entries.windows(2).all(|w| w[0].0 < w[1].0),
+            "state rows out of order"
+        );
         let mut keys = BTreeSet::new();
         for &(k, old, new) in &self.entries {
             ensure!(
@@ -247,5 +368,50 @@ pub(super) fn memory<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n
         b.when(start).assert_eq(r[20 + j], r[47 + j]);
         b.when(last)
             .assert_eq(r[24 + j], r[47 + j] + r[9] * (r[14 + j] - r[47 + j]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sparse_changes_reuse_old_subtrees() -> Result<()> {
+        let mut s = Ledger::new();
+        for i in 0..1024 {
+            s.insert((i + 1, i * 7, u128::MAX), i as u128 + 1);
+        }
+        let old = s.clone();
+        let mut keys = BTreeSet::new();
+        for (k, v) in [
+            ((1024, 1023 * 7, u128::MAX), 0),
+            ((77, 0, 91), 1000),
+            ((1, 0, 0), 4),
+            ((59, 58 * 7, u128::MAX), 202),
+            ((5000, 0, 0), 99),
+            ((75, 3, 4), 0),
+        ] {
+            s.insert(k, v);
+            keys.insert(k);
+        }
+        let mut delta = Delta::new(&old, &s, keys)?;
+        assert!(delta.frontier.len() < 55);
+        delta.check(root(&old), root(&s))?;
+        delta.frontier[0].inner = Id([0; 32]);
+        assert!(delta.check(root(&old), root(&s)).is_err());
+        // 8 is outside [10,13] but belongs under the same compressed fork.
+        let x = Ledger::from([((1, 0, 10), 1), ((1, 0, 13), 2)]);
+        let mut y = x.clone();
+        y.insert((1, 0, 8), 3);
+        let d = Delta::new(&x, &y, BTreeSet::from([(1, 0, 8)]))?;
+        d.check(root(&x), root(&y))?;
+        assert_eq!(
+            root(&y),
+            root(&Ledger::from([
+                ((1, 0, 8), 3),
+                ((1, 0, 13), 2),
+                ((1, 0, 10), 1)
+            ]))
+        );
+        Ok(())
     }
 }

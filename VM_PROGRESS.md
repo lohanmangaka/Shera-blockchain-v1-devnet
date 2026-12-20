@@ -33,3 +33,17 @@ ec11ca0 passed 50625714349. 7,499 cycles and 100,844 KiB high water on a single 
 ## Frozen Miden reference
 
 e7ee2ef ARM64 run 50626305114 passed execution tests. The only failure was two Clippy constant chunk warnings, fixed here. The pinned engine accepts at least 96 conjectured bits per proof. At this commit the verified maximum AIR height is 32,768, the max group is six, the prover uses a 512 MiB model limit, and the one-core serial benchmark exercises 58 swaps. At e7ee2ef one swap took 788.89 ms, 6,866 cycles and 101,792 KiB RSS. Five took 2,780.28 ms, 26,478 cycles, 253,424 KiB (247.5 MiB), 97,468 proof bytes and 1.820 ms verification. Proving is the next priority.
+
+## Shera AIR sizing before implementation
+
+The frozen Miden reference ac3f8eb passed ARM64 run 50629718946 (one core, 96 conjectured bits). Serial proving of 58 swaps actually took 23.403 s in ten groups, 275,004 KiB peak, 970,584 proof bytes, 17.710 ms for signed acceptance. Native replay of those calls took 0.243 ms plus 1.862 ms for signatures. At 936 calls it took 3.375 ms plus 30.105 ms for signatures. This bounded fixture has cheaper replay than protocol 4. Linear extrapolation from the 58-call proof gives about 378 s serial or 11.8 s at ideal 32-way distribution before communication. The guard is six calls and 32,768 rows, not thirteen.
+
+First custom design, **unreviewed math**. Target a shared Goldilocks batch STARK and separate lookup tables. Estimate from the unchanged forward swap path, before padding and auxiliary columns.
+
+- About 35 executed instructions plus entry, deposit, payment and exit. Budget 40–50 CPU rows at 200–300 fields each for register flow, operands, code address, control and gas.
+- Fewer than 20 arithmetic rows including four balance changes, two products and a wide quotient. Budget 2,000–5,000 values including range checks.
+- Three storage HASH operations with a Poseidon2 permutation table. Budget under 1,000 values.
+- Eight logical ledger operations across six distinct keys. Budget around 400 values plus a single ordered public state delta for the batch. The goal is to authenticate unique keys once and avoid trie work per instruction.
+- A code table shared by all calls to registered programs, an ordered public input and receipt table, and a small range table. Fixed overhead matters on one call. No swap-specific opcodes.
+
+Target roughly 12k–22k active values per swap versus 593,920 padded Miden main values at one. They are different counts. Use elapsed time, proof bytes and high-water memory to decide. Pin the Shera FRI settings of blowup 16, 39 queries, 16 query grinding bits, cubic extension and BLAKE3. The nominal query budget is 172 bits, not an end-to-end security claim for a composition with lookups.

@@ -308,6 +308,7 @@ dependencies = [
  "ml-dsa",
  "num-bigint",
  "p3-air",
+ "p3-batch-stark",
  "p3-blake3",
  "p3-challenger",
  "p3-circuit",

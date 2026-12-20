@@ -35,6 +35,7 @@ required-features = ["node"]
 [features]
 default = ["node"]
 light = ["dep:clap", "dep:tempfile", "dep:ureq"]
+public-vm = ["node", "dep:p3-batch-stark", "dep:p3-lookup"]
 recursion = ["node", "dep:p3-circuit", "dep:p3-circuit-prover", "dep:p3-lookup", "dep:p3-recursion"]
 node = [
     "light", "dep:chrono", "dep:rand", "dep:rusqlite", "dep:tiny_http", "dep:toml", "dep:num-bigint",
@@ -57,6 +58,7 @@ num-bigint = { version = "0.5.1", optional = true }
 zeroize = "1.8"
 hex = "0.4"
 p3-air = { version = "=0.9.0-rc.2", optional = true }
+p3-batch-stark = { version = "=0.9.0-rc.2", optional = true }
 p3-blake3 = { version = "=0.9.0-rc.2", optional = true }
 p3-challenger = { version = "=0.9.0-rc.2", optional = true }
 p3-circuit = { git = "https://github.com/Plonky3/Plonky3-recursion", rev = "3a69ba61f713c8400b14eb3d8f0e52caa13512c7", optional = true }

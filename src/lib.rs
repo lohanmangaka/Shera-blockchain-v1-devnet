@@ -28,3 +28,6 @@ mod storage;
 pub mod transport;
 #[cfg(feature = "node")]
 pub mod wallet;
+
+#[cfg(feature = "public-vm")]
+pub mod public_vm;

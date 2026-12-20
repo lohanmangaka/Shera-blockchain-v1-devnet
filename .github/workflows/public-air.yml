@@ -1,0 +1,34 @@
+name: Shera public AIR
+on:
+  push:
+    branches: [research/provable-vm]
+    paths: ['src/public_vm/**', '.github/workflows/public-air.yml', 'Cargo.*', 'src/contract.rs']
+permissions:
+  contents: read
+jobs:
+  air:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    env:
+      RAYON_NUM_THREADS: 1
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/cache/restore@v4
+        with:
+          key: air-arm-1-${{ github.sha }}
+          restore-keys: air-arm-1-
+          path: target/release
+      - run: cargo fmt --check
+      - run: cargo test --release --locked --features public-vm --lib public_vm --no-run
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          key: air-arm-1-${{ github.sha }}
+          path: target/release
+      - run: |
+          cpu=$(python3 -c 'import os;print(min(os.sched_getaffinity(0)))')
+          taskset -c "$cpu" cargo test --release --locked --features public-vm --lib public_vm -- --nocapture --test-threads=1

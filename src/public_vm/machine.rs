@@ -67,7 +67,8 @@ const NEED: usize = OWNER + 4;
 const MATCH: usize = NEED + 4;
 const CLOCK: usize = MATCH + 8;
 const REASONS: usize = CLOCK + 4;
-pub(super) const CPU: usize = REASONS + 1;
+const ASSET: usize = REASONS + 1;
+pub(super) const CPU: usize = ASSET + 2;
 pub(super) const ROM: usize = 23;
 
 #[derive(Clone)]
@@ -257,7 +258,7 @@ impl Image {
         Ok(Self { rows, code })
     }
 }
-fn env(c: &Call) -> Result<[u128; 12]> {
+pub(super) fn env(c: &Call) -> Result<[u128; 12]> {
     ensure!(
         c.sender >= 1 << 31 && c.contract != 0 && c.args.len() <= 8 && c.deposits.len() <= 2,
         "bad call"
@@ -347,6 +348,8 @@ pub(super) fn run(
     state: &mut Ledger,
     calls: &[Call],
 ) -> Result<Vec<Receipt>> {
+    #[cfg(test)]
+    ENTERED.with(|x| x.set(x.get() + 1));
     t.freq = vec![vec![F::ZERO]; image.rows.len()];
     let mut receipts = vec![];
     for (index, c) in calls.iter().enumerate() {
@@ -585,6 +588,7 @@ pub(super) fn run(
                     store(&mut r, OLD, old);
                     let mut new = old;
                     if transfer {
+                        fault |= a == 0 || a > u64::MAX as u128;
                         (diff, carry) = add(t, old, b, true);
                         let dest = if op == IN { current.id } else { who };
                         let to = (0, dest, a);
@@ -650,6 +654,7 @@ pub(super) fn run(
             store(&mut r, DIFF, diff);
             store(&mut r, RES, out);
             r[CARRY] = F::from_bool(carry);
+            zero(&mut r, ASSET, a >> 64);
             zero(&mut r, CARRY + 1, a);
             zero(&mut r, CARRY + 3, if op == PAY { b } else { diff });
             zero(
@@ -747,7 +752,7 @@ fn failure<R: PrimeCharacteristicRing, T: Into<R> + Copy>(r: &[T]) -> R {
     }
     let mut bad = x(CARRY + 7) + (R::ONE - op(ENTER) * x(CARRY + 5)) * (x(CARRY + 8) + unavailable);
     bad += (op(ADD_OP) + op(SUB) + op(IN) + op(PAY) + op(MULDIV) + op(MOD)) * x(CARRY);
-    bad += (op(IN) + op(PAY)) * x(CARRY + 9);
+    bad += (op(IN) + op(PAY)) * (x(CARRY + 9) + x(CARRY + 1) + R::ONE - x(ASSET));
     bad += op(PAY) * x(CARRY + 3) + (op(PAY) + op(EMIT)) * x(LIMITBITS + 4);
     bad += (op(MULDIV) + op(MOD)) * x(CARRY + 5);
     bad += op(ASSERT) * (R::ONE - x(CARRY + 3)) + op(REQUIRE) * x(CARRY + 1);
@@ -909,6 +914,7 @@ pub(super) fn cpu<AB: InteractionBuilder<F = F>>(b: &mut AB, r: &[AB::Var], n: &
     let az = r[CARRY + 1];
     let eq = r[CARRY + 3];
     let dz = r[CARRY + 5];
+    is_zero(b, r[X + 2] + r[X + 3], r[ASSET], r[ASSET + 1], on);
     is_zero(b, sum(&r[X..Y]), az, r[CARRY + 2], on);
     is_zero(
         b,

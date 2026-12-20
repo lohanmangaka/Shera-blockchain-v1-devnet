@@ -44,6 +44,9 @@ use std::borrow::Cow;
 mod alu;
 mod ledger;
 mod machine;
+pub mod native;
+#[cfg(test)]
+thread_local! { static ENTERED: std::cell::Cell<usize> = const {std::cell::Cell::new(0)}; }
 use alu::*;
 pub use ledger::{Call, Delta, Ledger, Receipt};
 use machine::*;
@@ -340,10 +343,21 @@ impl Registry {
         self.digest
     }
     pub fn prove(&self, ctx: Context, pre: &Ledger, calls: &[Call]) -> Result<(Ledger, Batch)> {
+        self.build(ctx, pre, calls, |_| {})
+    }
+    fn build(
+        &self,
+        ctx: Context,
+        pre: &Ledger,
+        calls: &[Call],
+        alter: impl FnOnce(&mut Tables),
+    ) -> Result<(Ledger, Batch)> {
+        ensure!((1..=1024).contains(&calls.len()), "batch size");
         let mut post = pre.clone();
         let mut t = Tables::default();
         let receipts = run(ctx, &mut t, &self.image, &mut post, calls)?;
         let delta = ledger::finish(&mut t, pre, &post)?;
+        alter(&mut t);
         let mut batch = Batch {
             post: root(&post),
             delta,
@@ -434,6 +448,46 @@ impl Verifier<'_> {
                 .map_err(|e| anyhow!("{e:?}"))
         }))
         .map_err(|_| anyhow!("malformed batch"))?
+    }
+}
+
+impl Verifier<'_> {
+    /// The caller supplies the finalized parent and authenticated account keys.
+    /// Each sender signs one position in this exact ordered proposal.
+    pub fn messages(&self, ctx: Context, pre: Id, calls: &[Call]) -> Result<Vec<Id>> {
+        ensure!((1..=1024).contains(&calls.len()), "batch size");
+        let proposal = crate::types::digest(
+            "Shera public CPU proposal v1",
+            &(self.digest, ctx, pre, calls),
+        )?;
+        Ok((0..calls.len() as u32)
+            .map(|i| hash("Shera CPU slot v1", &[&proposal.0, &i.to_le_bytes()]))
+            .collect())
+    }
+    pub fn signatures(
+        &self,
+        ctx: Context,
+        pre: Id,
+        calls: &[Call],
+        keys: &BTreeMap<u32, crate::auth::PublicKey>,
+        signatures: &[crate::auth::Signature],
+    ) -> Result<()> {
+        ensure!(signatures.len() == calls.len(), "signature count");
+        for ((c, m), s) in calls
+            .iter()
+            .zip(self.messages(ctx, pre, calls)?)
+            .zip(signatures)
+        {
+            let key = keys
+                .get(&c.sender)
+                .ok_or_else(|| anyhow!("unknown sender"))?;
+            ensure!(
+                key.scheme() == crate::auth::Scheme::FnDsa512,
+                "expected FN-DSA-512"
+            );
+            key.verify(m, s)?;
+        }
+        Ok(())
     }
 }
 

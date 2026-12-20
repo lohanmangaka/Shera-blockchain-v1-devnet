@@ -3,7 +3,8 @@ use super::*;
 use std::time::Instant;
 const AMM: &str = include_str!("../../examples/amm.shera");
 fn sample(n: usize) -> Result<()> {
-    let registry = Registry::new(&BTreeMap::from([(1, contract::compile(AMM)?)]))?;
+    let code = BTreeMap::from([(1, contract::compile(AMM)?)]);
+    let registry = Registry::new(&code)?;
     let initial = Ledger::from([((0, USER, 1), 1_000_000), ((0, USER, 2), 1_000_000)]);
     let add = Call {
         sender: USER,
@@ -12,7 +13,7 @@ fn sample(n: usize) -> Result<()> {
         args: vec![0, 0],
         deposits: vec![(1, 300000), (2, 400000)],
     };
-    let mut pre = initial;
+    let mut pre = initial.clone();
     let ctx = Context {
         parent: Id([3; 32]),
         height: 21,
@@ -23,9 +24,12 @@ fn sample(n: usize) -> Result<()> {
         &mut Tables::default(),
         &registry.image,
         &mut pre,
-        &[add],
+        std::slice::from_ref(&add),
     )?;
     assert!(setup[0].ok);
+    let mut reference = initial;
+    assert_eq!(native::execute(&code, &mut reference, ctx, &[add])?, setup);
+    assert_eq!(root(&pre), root(&reference));
     let calls = vec![
         Call {
             sender: USER,
@@ -38,6 +42,39 @@ fn sample(n: usize) -> Result<()> {
     ];
 
     let before = root(&pre);
+    let verifier = registry.verifier();
+    use crate::auth::{Scheme, SigningKey};
+    let key = SigningKey::generate_with(Scheme::FnDsa512)?;
+    let keys = BTreeMap::from([(USER, key.verifying_key().clone())]);
+    let sigs = verifier
+        .messages(ctx, before, &calls)?
+        .into_iter()
+        .map(|m| key.sign(m))
+        .collect::<Vec<_>>();
+    let timed = |mut job: Box<dyn FnMut() -> Result<()> + '_>| -> Result<u128> {
+        let mut ns = vec![];
+        for _ in 0..7 {
+            let clock = Instant::now();
+            job()?;
+            ns.push(clock.elapsed().as_nanos());
+        }
+        ns.sort_unstable();
+        Ok(ns[3])
+    };
+    let sig_ns = timed(Box::new(|| {
+        verifier.signatures(ctx, before, &calls, &keys, &sigs)
+    }))?;
+    assert!(
+        verifier
+            .signatures(ctx, Id([1; 32]), &calls, &keys, &sigs)
+            .is_err()
+    );
+    let native_ns = timed(Box::new(|| {
+        let mut state = pre.clone();
+        std::hint::black_box(native::execute(&code, &mut state, ctx, &calls)?);
+        std::hint::black_box(root(&state));
+        Ok(())
+    }))?;
     let clock = Instant::now();
     let (post, batch) = registry.prove(ctx, &pre, &calls)?;
     let prove_us = clock.elapsed().as_micros();
@@ -45,17 +82,23 @@ fn sample(n: usize) -> Result<()> {
     assert_eq!(batch.receipts[0].events, [132]);
     assert_eq!(batch.receipts[0].gas, 32026);
     assert_eq!(post[&(0, USER, 1)], 700000 - 100 * n as u128);
-    let verifier = registry.verifier();
+    assert_eq!(
+        native::execute(&code, &mut reference, ctx, &calls)?,
+        batch.receipts
+    );
+    assert_eq!(root(&reference), batch.post);
+    ENTERED.with(|v| v.set(0));
     let mut times = vec![];
     for _ in 0..5 {
         let clock = Instant::now();
         verifier.verify(ctx, before, &calls, &batch)?;
         times.push(clock.elapsed().as_micros());
     }
+    assert_eq!(ENTERED.with(|v| v.get()), 0);
     times.sort_unstable();
     let rss = std::fs::read_to_string("/proc/self/status")?;
     println!(
-        "AIR swaps={n} FRI=4/39/16 prove_us={prove_us} verify_us={} stark={} delta={} peak={:?}",
+        "AIR swaps={n} FRI=4/39/16 native_ns={native_ns} sig_ns={sig_ns} prove_us={prove_us} verify_us={} stark={} delta={} peak={:?}",
         times[2],
         batch.stark.len(),
         crate::types::encode(&batch.delta)?.len(),
@@ -123,7 +166,8 @@ fn frames_and_public_cells() -> Result<()> {
     let reader = contract::compile(
         "SCELL r0 1 2 3\nACELL r1 1 1 2 3\nEMIT r0\nEMIT r1\nEMIT height\nEMIT time\nHALT",
     )?;
-    let registry = Registry::new(&BTreeMap::from([(1, router), (2, worker), (3, reader)]))?;
+    let code = BTreeMap::from([(1, router), (2, worker), (3, reader)]);
+    let registry = Registry::new(&code)?;
     let k = hash_key(hash_key(1, 2), 3);
     let pre = Ledger::from([
         ((0, 1, 1), 200),
@@ -154,6 +198,12 @@ fn frames_and_public_cells() -> Result<()> {
     registry
         .verifier()
         .verify(ctx, root(&pre), &calls, &proof)?;
+    let mut reference = pre.clone();
+    assert_eq!(
+        native::execute(&code, &mut reference, ctx, &calls)?,
+        proof.receipts
+    );
+    assert_eq!(root(&reference), proof.post);
     let r = proof.receipts;
     assert_eq!(r[0].events, [17, 1, 0]);
     assert_eq!(r[0].payments, [(USER, 1, 5)]);
@@ -164,4 +214,139 @@ fn frames_and_public_cells() -> Result<()> {
     assert_eq!(post[&(2, 0, 7)], 20);
     assert_eq!(post[&(0, USER, 1)], 10);
     Ok(())
+}
+#[test]
+fn forged_execution_is_rejected() -> Result<()> {
+    let code = BTreeMap::from([(
+        1,
+        contract::compile("SLOAD r0 7\nJUMP r0 ok\nREQUIRE 0\nok:\nSSTORE 7 arg0\nEMIT r0\nHALT")?,
+    )]);
+    let registry = Registry::new(&code)?;
+    let ctx = Context {
+        parent: Id([9; 32]),
+        height: 23,
+        time: 1,
+    };
+    let pre = Ledger::from([((1, 0, 7), 31)]);
+    let calls = [Call {
+        sender: USER,
+        contract: 1,
+        gas: 40000,
+        args: vec![76],
+        deposits: vec![],
+    }];
+    let (post, proof) = registry.prove(ctx, &pre, &calls)?;
+    let verifier = registry.verifier();
+    let verify = |b: &Batch| verifier.verify(ctx, root(&pre), &calls, b);
+    verify(&proof)?;
+    assert_eq!(post[&(1, 0, 7)], 76);
+    assert!(verifier.verify(ctx, root(&post), &calls, &proof).is_err());
+    assert!(
+        verifier
+            .verify(Context { height: 22, ..ctx }, root(&pre), &calls, &proof)
+            .is_err()
+    );
+    let mut changed = calls.clone();
+    changed[0].args[0] += 1;
+    assert!(verifier.verify(ctx, root(&pre), &changed, &proof).is_err());
+    let other = Registry::new(&BTreeMap::from([(1, contract::compile("HALT")?)]))?;
+    assert!(
+        other
+            .verifier()
+            .verify(ctx, root(&pre), &calls, &proof)
+            .is_err()
+    );
+    for i in 0..7 {
+        let mut p = proof.clone();
+        match i {
+            0 => p.post = root(&pre),
+            1 => p.receipts[0].gas -= 1,
+            2 => p.receipts[0].events[0] += 1,
+            3 => p.delta.entries[0].1 += 1,
+            4 => p.delta.entries[0].2 += 1,
+            5 => p.stark[80] ^= 1,
+            _ => p.stark.push(0),
+        }
+        assert!(verify(&p).is_err(), "accepted mutation {i}");
+    }
+    // Corrupt the witness *before* commitment, preserving all public inputs.
+    for i in 0..5 {
+        let result = registry.build(ctx, &pre, &calls, |t| match i {
+            0 => t.cpu[3][12] -= F::ONE,      // take fall-through PC instead
+            1 => t.cpu[1][7] += F::ONE,       // gas after SLOAD
+            2 => t.cpu[2][13] += F::ONE,      // forged ROM jump target
+            3 => t.memory[0][10] += F::ONE,   // old storage
+            _ => t.cpu[2][20 + 32] += F::ONE, // r0
+        });
+        if let Ok((_, bad)) = result {
+            assert!(verify(&bad).is_err(), "accepted corrupt trace {i}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mixed_contract_failures_match_native() -> Result<()> {
+    let programs = [
+        AMM,
+        "MUL r0 arg0 arg1\nDIV r1 r0 arg1\nMOD r2 r0 arg1\nEMIT r1\nEMIT r2\nHALT",
+        "PAY arg0 arg1 0\nHALT",
+        "ADD r0 arg0 1\nSUB r1 r0 2\nMAX r2 r0 r1\nLE r3 r1 r2\nEMIT r3",
+        "MULDIV r0 arg0 arg0 arg1\nEMIT r0\nHALT",
+        "SSTORE 9 1\nEMIT acct1_lo",
+    ];
+    let mut code = BTreeMap::new();
+    for (i, src) in programs.into_iter().enumerate() {
+        code.insert(1 + i as u32, contract::compile(src)?);
+    }
+    let registry = Registry::new(&code)?;
+    let ctx = Context {
+        parent: Id([9; 32]),
+        height: 23,
+        time: 1,
+    };
+    let pre = Ledger::from([
+        ((0, USER, 1), 500_000),
+        ((0, USER, 2), 500_000),
+        ((0, 3, 1), 100),
+    ]);
+    let call = |contract, args: Vec<u128>, deposits: Vec<(u64, u128)>| Call {
+        sender: USER,
+        contract,
+        gas: 64000,
+        args,
+        deposits,
+    };
+    let mut calls = vec![
+        call(1, vec![0, 0], vec![(1, 300000), (2, 400000)]),
+        call(1, vec![1, 2, u128::MAX], vec![(1, 100)]),
+        call(1, vec![1, 2, 1], vec![(1, 100)]),
+        call(1, vec![2, 1, 2, 1000, 1, 1], vec![]),
+        call(1, vec![], vec![]),
+        call(1, vec![1, 2, 1], vec![(1, u128::MAX)]),
+        call(2, vec![u128::MAX, 2], vec![]),
+        call(2, vec![42, 0], vec![]),
+        call(2, vec![1 << 115, 8], vec![]),
+        call(3, vec![1 << 100, 2], vec![]),
+        call(3, vec![1, 1], vec![]),
+        call(4, vec![0], vec![]),
+        call(4, vec![u128::MAX], vec![]),
+        call(4, vec![123], vec![]),
+        call(5, vec![u128::MAX, 1], vec![]),
+        call(5, vec![u128::MAX, u128::MAX], vec![]),
+        call(6, vec![], vec![]),
+    ];
+    for gas in [0, 21000, 23000, 23500, 32025, 32026] {
+        calls.push(Call {
+            gas,
+            ..calls[2].clone()
+        });
+    }
+    let mut reference = pre.clone();
+    let expected = native::execute(&code, &mut reference, ctx, &calls)?;
+    let (_, batch) = registry.prove(ctx, &pre, &calls)?;
+    assert_eq!(batch.receipts, expected);
+    assert_eq!(batch.post, root(&reference));
+    assert!(expected[0].ok && !expected[1].ok && expected[2].ok && expected[3].ok);
+    registry.verifier().verify(ctx, root(&pre), &calls, &batch)
 }

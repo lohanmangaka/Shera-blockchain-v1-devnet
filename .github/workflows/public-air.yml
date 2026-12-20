@@ -24,6 +24,7 @@ jobs:
           path: target/release
       - run: cargo fmt --check
       - run: cargo test --release --locked --features public-vm --lib public_vm --no-run
+      - run: cargo clippy --release --locked --features public-vm --lib --tests -- -D warnings
       - uses: actions/cache/save@v4
         if: always()
         with:

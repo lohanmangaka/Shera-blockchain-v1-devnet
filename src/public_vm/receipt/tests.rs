@@ -42,6 +42,12 @@ fn pool(scale: u128, users: usize) -> Result<(Registry, Ledger)> {
 fn check(registry: &Registry, pre: &Ledger, calls: &[Call]) -> Result<Batch> {
     let mut reference = pre.clone();
     let expected = native::execute(&registry.programs, &mut reference, CTX, calls)?;
+    let mut buffered = pre.clone();
+    assert_eq!(
+        native::execute_buffered(&registry.programs, &mut buffered, CTX, calls)?,
+        expected
+    );
+    assert_eq!(root(&buffered), root(&reference));
     ENTERED.with(|x| x.set(0));
     let (post, batch) = registry.prove(CTX, pre, calls)?;
     assert!(matches!(batch.proof, Proof::Receipts(_)));
@@ -325,6 +331,17 @@ fn profile() -> Result<()> {
         assert_eq!(root(&s), batch.post);
         Ok(())
     }))?;
+    let replay = || -> Result<()> {
+        let mut s = pre.clone();
+        std::hint::black_box(native::execute_buffered(&r.programs, &mut s, CTX, &calls)?);
+        assert_eq!(root(&s), batch.post);
+        Ok(())
+    };
+    let buffered = measure(Box::new(replay))?;
+    let signed_replay = measure(Box::new(|| {
+        v.bundles(CTX, before, &calls, &keys, &signatures)?;
+        replay()
+    }))?;
     ENTERED.with(|v| v.set(0));
     let prove = measure(Box::new(|| {
         let (post, b) = r.prove(CTX, &pre, &calls)?;
@@ -346,7 +363,7 @@ fn profile() -> Result<()> {
     assert_eq!(ENTERED.with(|v| v.get()), 0);
     let rss = std::fs::read_to_string("/proc/self/status")?;
     println!(
-        "PROFILE users={users} n=936 ns_median_max native={native:?} prove={prove:?} verify={verify:?} auth={auth:?} accept={accept:?} state_keys={} calls={} batch={} delta={} signatures={} peak={:?}",
+        "PROFILE users={users} n=936 ns_median_max native={native:?} buffered={buffered:?} signed_replay={signed_replay:?} prove={prove:?} verify={verify:?} auth={auth:?} accept={accept:?} state_keys={} calls={} batch={} delta={} signatures={} peak={:?}",
         batch.delta.entries.len(),
         crate::types::encode(&calls)?.len(),
         crate::types::encode(&batch)?.len(),
@@ -577,5 +594,31 @@ fn reject_before_effects_needs_a_valid_deposit_and_the_first_failure() -> Result
             .prove(after_write.digest(), CTX, &s, &calls[1..2])
             .is_none()
     );
+    Ok(())
+}
+
+#[test]
+fn buffered_storage_keeps_tombstones_and_rolls_back_every_write() -> Result<()> {
+    let program =
+        contract::compile("SLOAD r0 7\nEMIT r0\nSSTORE 7 88\nSSTORE 7 arg0\nREQUIRE arg1\nHALT")?;
+    let code = BTreeMap::from([(1, program)]);
+    let initial = Ledger::from([((1, 0, 7), 33)]);
+    let mut slow = initial.clone();
+    let mut fast = initial.clone();
+    let calls = [(7, 0), (0, 1), (9, 0), (12, 1)].map(|(v, ok)| call(1, vec![v, ok], vec![]));
+    let receipts = native::execute(&code, &mut slow, CTX, &calls)?;
+    assert_eq!(receipts[1].events, [33]);
+    assert_eq!(receipts[3].events, [0]);
+    assert_eq!(
+        native::execute_buffered(&code, &mut fast, CTX, &calls)?,
+        receipts
+    );
+    assert_eq!(root(&fast), root(&slow));
+    let before = root(&fast);
+    let malformed = [calls[1].clone(), call(99, vec![], vec![])];
+    assert!(native::execute_buffered(&code, &mut fast, CTX, &malformed).is_err());
+    assert_eq!(root(&fast), before);
+    assert!(native::execute(&code, &mut slow, CTX, &malformed).is_err());
+    assert_eq!(root(&slow), before);
     Ok(())
 }

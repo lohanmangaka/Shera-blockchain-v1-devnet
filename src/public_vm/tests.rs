@@ -84,6 +84,12 @@ fn sample(n: usize) -> Result<()> {
         assert_eq!(expected, certificate.receipts);
         assert_eq!(root(&reference), root(&post));
         assert_eq!(root(&reference), certificate.post);
+        let buffered_ns = timed(Box::new(|| {
+            let mut s = pre.clone();
+            std::hint::black_box(native::execute_buffered(&code, &mut s, ctx, &calls)?);
+            assert_eq!(root(&s), certificate.post);
+            Ok(())
+        }))?;
         ENTERED.with(|n| n.set(0));
         let prove_ns = timed(Box::new(|| {
             std::hint::black_box(registry.prove(ctx, &pre, &calls)?);
@@ -98,7 +104,7 @@ fn sample(n: usize) -> Result<()> {
         assert_eq!(ENTERED.with(|v| v.get()), 0);
         let rss = std::fs::read_to_string("/proc/self/status")?;
         println!(
-            "RECEIPT swaps={n} native_ns={native_ns} sig_ns={sig_ns} prove_ns={prove_ns} verify_ns={verify_ns} batch={} delta={} peak={:?}",
+            "RECEIPT swaps={n} native_ns={native_ns} buffered_ns={buffered_ns} sig_ns={sig_ns} prove_ns={prove_ns} verify_ns={verify_ns} batch={} delta={} peak={:?}",
             crate::types::encode(&certificate)?.len(),
             crate::types::encode(&certificate.delta)?.len(),
             rss.lines().find(|x| x.starts_with("VmHWM"))
@@ -291,6 +297,12 @@ fn frames_and_public_cells() -> Result<()> {
         proof.receipts
     );
     assert_eq!(root(&reference), proof.post);
+    let mut buffered = pre.clone();
+    assert_eq!(
+        native::execute_buffered(&code, &mut buffered, ctx, &calls)?,
+        proof.receipts
+    );
+    assert_eq!(root(&buffered), proof.post);
     let r = proof.receipts;
     assert_eq!(r[0].events, [17, 1, 0]);
     assert_eq!(r[0].payments, [(USER, 1, 5)]);
@@ -442,6 +454,12 @@ fn mixed_contract_failures_match_native() -> Result<()> {
     }
     let mut reference = pre.clone();
     let expected = native::execute(&code, &mut reference, ctx, &calls)?;
+    let mut buffered = pre.clone();
+    assert_eq!(
+        native::execute_buffered(&code, &mut buffered, ctx, &calls)?,
+        expected
+    );
+    assert_eq!(root(&buffered), root(&reference));
     let (_, batch) = registry.prove(ctx, &pre, &calls)?;
     assert_eq!(batch.receipts, expected);
     assert_eq!(batch.post, root(&reference));
@@ -538,6 +556,12 @@ fn full_input_range_and_zero_fill() -> Result<()> {
     });
     let mut reference = pre.clone();
     let expected = native::execute(&code, &mut reference, ctx, &calls)?;
+    let mut buffered = pre.clone();
+    assert_eq!(
+        native::execute_buffered(&code, &mut buffered, ctx, &calls)?,
+        expected
+    );
+    assert_eq!(root(&buffered), root(&reference));
     let (_, batch) = registry.prove(ctx, &pre, &calls)?;
     assert_eq!(batch.receipts, expected);
     assert_eq!(batch.post, root(&reference));

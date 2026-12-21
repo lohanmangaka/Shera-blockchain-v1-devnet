@@ -474,6 +474,13 @@ impl Registry {
     pub fn digest(&self) -> Id {
         self.digest
     }
+    /// Try just the bounded public relation. Never construct a CPU trace.
+    /// None means this whole order cannot be certified here. It confers
+    /// no validity and must never be treated as an empty or skipped block.
+    pub fn certify(&self, ctx: Context, pre: &Ledger, calls: &[Call]) -> Option<(Ledger, Batch)> {
+        self.catalog.prove(self.digest, ctx, pre, calls)
+    }
+
     pub fn prove(&self, ctx: Context, pre: &Ledger, calls: &[Call]) -> Result<(Ledger, Batch)> {
         self.prove_bounded(ctx, pre, calls, DEFAULT_CELLS)
     }
@@ -486,7 +493,7 @@ impl Registry {
         calls: &[Call],
         limit: usize,
     ) -> Result<(Ledger, Batch)> {
-        if let Some(result) = self.catalog.prove(self.digest, ctx, pre, calls) {
+        if let Some(result) = self.certify(ctx, pre, calls) {
             return Ok(result);
         }
         self.prove_stark(ctx, pre, calls, limit)

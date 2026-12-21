@@ -63,7 +63,7 @@ impl Registry {
     /// probe starts at the same immutable snapshot. Only the selected
     /// segment advances the root. Prefix selection is a local heuristic.
     fn next_segment(&self, ctx: Context, pre: &Ledger, calls: &[Call]) -> Result<(Ledger, Batch)> {
-        let certify = |n| self.catalog.prove(self.digest, ctx, pre, &calls[..n]);
+        let certify = |n| self.certify(ctx, pre, &calls[..n]);
         if let Some(full) = certify(calls.len()) {
             return Ok(full);
         }

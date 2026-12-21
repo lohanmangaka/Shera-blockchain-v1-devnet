@@ -378,10 +378,12 @@ fn profile() -> Result<()> {
 fn one_failure_does_not_expand_the_surrounding_block() -> Result<()> {
     let (r, pre) = pool(1, 1)?;
     let mut calls = vec![call(1, vec![1, 2, 1], vec![(1, 100)]); 936];
-    calls[467].gas = 24000;
-    // An extra account deliberately requires the general backend even
-    // though this particular contract does not read it.
-    calls[467].accounts.push(USER + 1);
+    // A two-asset liquidity call really does need the general backend.
+    // It fails its minimum share requirement and must undo both deposits.
+    calls[467] = call(1, vec![0, u128::MAX], vec![(1, 300), (2, 400)]);
+    ENTERED.with(|x| x.set(0));
+    assert!(r.certify(CTX, &pre, &calls).is_none());
+    assert_eq!(ENTERED.with(|x| x.get()), 0);
     let mut reference = pre.clone();
     let expected = native::execute(&r.programs, &mut reference, CTX, &calls)?;
     assert_eq!(expected.iter().filter(|x| !x.ok).count(), 1);
@@ -419,7 +421,7 @@ fn one_failure_does_not_expand_the_surrounding_block() -> Result<()> {
     v.verify_block(CTX, before, &calls, &proof)?;
     let verify = start.elapsed();
     println!(
-        "MIXED receipts=935 reverts=1 extra_accounts=1 prove_us={} verify_us={} block_bytes={}",
+        "MIXED receipts=935 reverts=1 liquidity=1 prove_us={} verify_us={} block_bytes={}",
         prove.as_micros(),
         verify.as_micros(),
         encoded.len()
@@ -692,7 +694,44 @@ fn gas_exhaustion_rolls_back_even_after_a_successful_payment() -> Result<()> {
     rebind(r.digest(), &pre, &changed, &mut forged)?;
     assert!(v.verify(CTX, before, &changed, &forged).is_err());
 
-    profile_revert("gas_reverts", &r, &pre, &calls, &original)
+    profile_revert("gas_reverts", &r, &pre, &calls, &original)?;
+    // A caller cannot force CPU proving by attaching unused accounts.
+    // Their order is still part of both the statement and authorization.
+    let msg = v.bundle_messages(CTX, before, &calls)?;
+    calls[467].accounts.push(USER + 1);
+    assert_ne!(msg, v.bundle_messages(CTX, before, &calls)?);
+    assert!(v.verify(CTX, before, &calls, &original).is_err());
+    let (post, with_extra) = r.certify(CTX, &pre, &calls).expect("unused account");
+    assert_eq!(root(&post), original.post);
+    assert_eq!(with_extra.receipts, original.receipts);
+    profile_revert("gas_with_unused_account", &r, &pre, &calls, &with_extra)?;
+    calls[467].accounts[0] = 1;
+    assert!(r.certify(CTX, &pre, &calls).is_none());
+    Ok(())
+}
+
+#[test]
+fn account_dependent_operations_cannot_use_the_public_relation() -> Result<()> {
+    let code = [
+        "PAY 1 5 1\nHALT",
+        "EMIT acct1_lo\nHALT",
+        "ALOAD r0 1 7\nEMIT r0\nHALT",
+        "ASTORE 1 7 9\nHALT",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, src)| Ok((i as u32 + 1, contract::compile(src)?)))
+    .collect::<Result<BTreeMap<_, _>>>()?;
+    let r = Registry::new(&code)?;
+    let pre = Ledger::from([((0, 1, 1), 5)]);
+    ENTERED.with(|n| n.set(0));
+    for &id in code.keys() {
+        let mut c = call(id, vec![], vec![]);
+        c.accounts.push(USER + 1);
+        assert!(r.certify(CTX, &pre, &[c]).is_none());
+    }
+    assert_eq!(ENTERED.with(|n| n.get()), 0);
+    Ok(())
 }
 
 #[test]

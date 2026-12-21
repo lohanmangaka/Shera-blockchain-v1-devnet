@@ -529,7 +529,6 @@ impl Group<'_> {
 impl Catalog {
     pub(super) fn candidate(&self, c: &Call) -> bool {
         c.deposits.len() <= 1
-            && c.accounts.is_empty()
             && self
                 .0
                 .get(&c.contract)
@@ -546,7 +545,9 @@ impl Catalog {
             return None;
         }
         for c in calls {
-            if c.deposits.len() > 1 || !c.accounts.is_empty() {
+            // Plans have no account operands and may only pay account 0.
+            // Extra handles remain validated and bound in the signed order.
+            if c.deposits.len() > 1 {
                 return None;
             }
             env(c).ok()?;

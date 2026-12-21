@@ -2,6 +2,8 @@
 
 Shera is a Rust devnet for contracts on edge hardware such as phones. Contracts run on every validator in a small 128-bit integer VM, hold tokens and pay them out. Private templates let a caller prove a state change with a Goldilocks STARK without revealing its inputs. Each transaction carries its own post-quantum signature, FN-DSA-512 or ML-DSA-44, and stays valid until its expiry height.
 
+On `research/provable-vm`, the optional `public-vm` library checks some batches of public contract calls from their receipts and authenticated state changes. Other calls use a shared STARK. The running devnet still replays every transaction. See the [ARM64 measurements and limits](RESEARCH.md#7-checking-public-receipts) and [library guide](VM_PROGRESS.md).
+
 ## Run Shera
 
 ```bash

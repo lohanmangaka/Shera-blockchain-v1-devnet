@@ -12,7 +12,9 @@ use crt_zkvm::{
     ledger::{self, Import, Ledger},
     network::LightClient,
     proof, state_proof,
-    types::{Amount, GWEI, Id, NATIVE, SUPPLY, UNIT, address, decode, encode, public},
+    types::{
+        Amount, GWEI, Id, NATIVE, NATIVE_ASSET, SUPPLY, UNIT, address, decode, encode, public,
+    },
 };
 use tempfile::tempdir;
 
@@ -561,7 +563,7 @@ fn retained_history_keeps_certified_headers_and_merkle_paths() {
     for height in [head.height - 1, head.height] {
         let root = l.block(height).unwrap().unwrap().header.state_root;
         let path = observer
-            .path(height, ledger::balance_key(wallet(&bob), "AAA"), false)
+            .path(height, ledger::balance_key(wallet(&bob), 1), false)
             .unwrap();
         assert!(path.verify(root).unwrap().is_some());
     }
@@ -603,14 +605,18 @@ fn ledger_commits_only_valid_transactions_and_preserves_historical_paths() {
     assert!(l.seal(&validator, vec![tx]).is_err());
 
     let root = l.head().unwrap();
-    let absent = l.path(0, ledger::balance_key(b, NATIVE), false).unwrap();
+    let absent = l
+        .path(0, ledger::balance_key(b, NATIVE_ASSET), false)
+        .unwrap();
     assert!(
         absent
             .verify(l.block(0).unwrap().unwrap().header.state_root)
             .unwrap()
             .is_none()
     );
-    let present = l.path(1, ledger::balance_key(b, NATIVE), false).unwrap();
+    let present = l
+        .path(1, ledger::balance_key(b, NATIVE_ASSET), false)
+        .unwrap();
     assert_eq!(
         decode::<Amount>(present.verify(root.state_root).unwrap().unwrap()).unwrap(),
         Amount(2 * UNIT)

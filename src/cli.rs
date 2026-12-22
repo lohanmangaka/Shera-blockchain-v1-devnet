@@ -1684,7 +1684,12 @@ fn light(app: &App, command: LightCommand) -> Result<()> {
                 .value(&client, &peer, ledger::token_key(&token), false)?
                 .context("unknown token")?;
             let asset: crt_zkvm::chain::Token = decode(&data)?;
-            let data = light.value(&client, &peer, ledger::balance_key(address, &token), false)?;
+            let data = light.value(
+                &client,
+                &peer,
+                ledger::balance_key(address, asset.number),
+                false,
+            )?;
             let amount = data
                 .map(|d| decode::<Amount>(&d))
                 .transpose()?

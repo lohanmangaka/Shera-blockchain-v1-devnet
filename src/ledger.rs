@@ -26,7 +26,7 @@ use crate::{
     staking::{self, Bond, Exit, StakeRules},
     state_proof::{contract_account, contract_key, token_count_key, token_number_key},
     storage,
-    types::{Amount, GWEI, Id, NATIVE, UNIT, address, decode, encode, hash, public},
+    types::{Amount, GWEI, Id, NATIVE, NATIVE_ASSET, UNIT, address, decode, encode, hash, public},
 };
 
 const SCHEMA: &str = "
@@ -141,11 +141,8 @@ fn set_value<T: Serialize>(tree: &Trie<'_>, key: Id, value: &T) -> Result<()> {
     Ok(())
 }
 
-pub use crate::state_proof::{balance_key, signer_key, token_key};
+pub use crate::state_proof::{account_key, balance_key, signer_key, token_key};
 
-pub fn account_key(a: Id) -> Id {
-    hash("Shera v1 account key", &[&a.0])
-}
 fn registered_key(tree: &Trie<'_>, id: Id) -> Result<Option<PublicKey>> {
     get_value(tree, signer_key(id))
 }
@@ -155,31 +152,35 @@ pub fn slot_key(template: Id, owner: Id, slot: u64) -> Id {
         &[&template.0, &owner.0, &slot.to_le_bytes()],
     )
 }
-fn balance(tree: &Trie<'_>, a: Id, symbol: &str) -> Result<u128> {
-    Ok(get_value::<Amount>(tree, balance_key(a, symbol))?
+fn balance(tree: &Trie<'_>, a: Id, asset: u64) -> Result<u128> {
+    Ok(get_value::<Amount>(tree, balance_key(a, asset))?
         .unwrap_or_default()
         .0)
 }
-fn set_balance(tree: &Trie<'_>, a: Id, symbol: &str, n: u128) -> Result<()> {
-    set_value(tree, balance_key(a, symbol), &Amount(n))
+fn set_balance(tree: &Trie<'_>, a: Id, asset: u64, n: u128) -> Result<()> {
+    set_value(tree, balance_key(a, asset), &Amount(n))
 }
-fn add_balance(tree: &Trie<'_>, a: Id, symbol: &str, n: u128) -> Result<()> {
-    let value = balance(tree, a, symbol)?
+fn add_balance(tree: &Trie<'_>, a: Id, asset: u64, n: u128) -> Result<()> {
+    let value = balance(tree, a, asset)?
         .checked_add(n)
         .context("balance overflow")?;
-    set_balance(tree, a, symbol, value)
+    set_balance(tree, a, asset, value)
 }
-fn sub_balance(tree: &Trie<'_>, a: Id, symbol: &str, n: u128) -> Result<()> {
-    let value = balance(tree, a, symbol)?
-        .checked_sub(n)
-        .with_context(|| format!("insufficient {symbol} balance"))?;
-    set_balance(tree, a, symbol, value)
+fn sub_balance(tree: &Trie<'_>, a: Id, asset: u64, n: u128) -> Result<()> {
+    let Some(value) = balance(tree, a, asset)?.checked_sub(n) else {
+        bail!("insufficient {} balance", symbol(tree, asset)?);
+    };
+    set_balance(tree, a, asset, value)
 }
 fn account(tree: &Trie<'_>, a: Id) -> Result<Account> {
     Ok(get_value(tree, account_key(a))?.unwrap_or_default())
 }
 fn token(tree: &Trie<'_>, symbol: &str) -> Result<Token> {
     get_value(tree, token_key(symbol))?.with_context(|| format!("unknown token {symbol}"))
+}
+fn symbol(tree: &Trie<'_>, asset: u64) -> Result<String> {
+    get_value(tree, token_number_key(asset))?
+        .with_context(|| format!("unknown asset number {asset}"))
 }
 fn write_token(tree: &Trie<'_>, t: &Token) -> Result<()> {
     set_value(tree, token_key(&t.symbol), t)?;
@@ -514,7 +515,7 @@ impl Ledger {
             write_token(&tree, &Token::native())?;
             set_value(&tree, token_count_key(), &1u64)?;
             for (a, n) in &genesis.allocations {
-                set_balance(&tree, *a, NATIVE, n.0)?;
+                set_balance(&tree, *a, NATIVE_ASSET, n.0)?;
             }
             let committee = genesis.committee();
             let set_id = committee.id()?;
@@ -522,7 +523,7 @@ impl Ledger {
                 for v in &committee.members {
                     let owner = address(v.key);
                     let locked = u128::from(v.power) * UNIT;
-                    sub_balance(&tree, owner, NATIVE, locked)?;
+                    sub_balance(&tree, owner, NATIVE_ASSET, locked)?;
                     let b = Bond {
                         owner,
                         validator_key: v.public_key.clone(),
@@ -758,7 +759,10 @@ impl Ledger {
         })
     }
     pub fn balance(&self, a: Id, symbol: &str) -> Result<u128> {
-        self.read(|tree| balance(tree, a, symbol))
+        self.read(|tree| match get_value::<Token>(tree, token_key(symbol))? {
+            Some(asset) => balance(tree, a, asset.number),
+            None => Ok(0),
+        })
     }
     pub fn token(&self, symbol: &str) -> Result<Token> {
         self.read(|tree| token(tree, symbol))
@@ -2067,11 +2071,10 @@ impl LedgerHost<'_> {
         let mut credited = Vec::new();
         if let Some((asset, amount)) = deposit {
             let number = u64::try_from(asset).context("unknown asset number")?;
-            let symbol: String = get_value(self.tree, token_number_key(number))?
-                .with_context(|| format!("unknown asset number {number}"))?;
-            sub_balance(self.tree, self.holder, &symbol, amount)
+            symbol(self.tree, number)?;
+            sub_balance(self.tree, self.holder, number, amount)
                 .context("contract balance is too low for the call deposit")?;
-            add_balance(self.tree, contract_account(callee), &symbol, amount)?;
+            add_balance(self.tree, contract_account(callee), number, amount)?;
             credited.push((number, amount));
         }
         Ok((code, credited))
@@ -2093,12 +2096,11 @@ impl contract::Host for LedgerHost<'_> {
     }
     fn pay(&mut self, asset: u128, amount: u128, account: usize) -> Result<()> {
         let number = u64::try_from(asset).context("unknown asset number")?;
-        let symbol: String = get_value(self.tree, token_number_key(number))?
-            .with_context(|| format!("unknown asset number {number}"))?;
+        let symbol = symbol(self.tree, number)?;
         let to = self.accounts[account];
-        sub_balance(self.tree, self.holder, &symbol, amount)
+        sub_balance(self.tree, self.holder, number, amount)
             .context("contract balance is too low for the payout")?;
-        add_balance(self.tree, to, &symbol, amount)?;
+        add_balance(self.tree, to, number, amount)?;
         self.payouts.push(Payout {
             symbol,
             amount: Amount(amount),
@@ -2409,7 +2411,7 @@ impl Execution<'_> {
             .and_then(|v| v.checked_add(i.action.native_value()))
             .context("fee reservation overflow")?;
         ensure!(
-            balance(tree, i.sender, NATIVE)? >= reserve,
+            balance(tree, i.sender, NATIVE_ASSET)? >= reserve,
             "insufficient SHERA for value and fee cap"
         );
         let savepoint = tree.savepoint();
@@ -2439,13 +2441,18 @@ impl Execution<'_> {
         let gas = intrinsic + effects.gas;
         let tip = i.tip.0.min(i.fee_cap.0 - self.base_fee) * u128::from(gas);
         let base = self.base_fee * u128::from(gas);
-        sub_balance(tree, i.sender, NATIVE, base + tip + effects.registration)?;
+        sub_balance(
+            tree,
+            i.sender,
+            NATIVE_ASSET,
+            base + tip + effects.registration,
+        )?;
         if tip > 0 {
-            add_balance(tree, address(self.producer), NATIVE, tip)?;
+            add_balance(tree, address(self.producer), NATIVE_ASSET, tip)?;
         }
         let maintenance = effects.registration - effects.burn;
         if maintenance > 0 {
-            add_balance(tree, self.genesis.maintenance, NATIVE, maintenance)?;
+            add_balance(tree, self.genesis.maintenance, NATIVE_ASSET, maintenance)?;
         }
         let burned = base + effects.burn;
         a.nonce = a.nonce.checked_add(1).context("wallet nonce exhausted")?;
@@ -2530,7 +2537,7 @@ impl Execution<'_> {
                         issuer: Some(i.sender),
                     },
                 )?;
-                set_balance(tree, i.sender, symbol, supply.0)?;
+                set_balance(tree, i.sender, number, supply.0)?;
                 fx.registration = REGISTER_FEE;
                 fx.burn = REGISTER_FEE;
                 Ok(Some(id))
@@ -2689,7 +2696,7 @@ impl Execution<'_> {
                     .0
                     .checked_add(amount.0)
                     .context("bond amount overflow")?;
-                sub_balance(tree, i.sender, NATIVE, amount.0)?;
+                sub_balance(tree, i.sender, NATIVE_ASSET, amount.0)?;
                 save_bond(tree, id, &record)?;
                 Ok(Some(id))
             }
@@ -2732,7 +2739,7 @@ impl Execution<'_> {
                             .is_some_and(|unlock| self.time >= unlock),
                     "stake is still locked"
                 );
-                add_balance(tree, i.sender, NATIVE, record.amount.0)?;
+                add_balance(tree, i.sender, NATIVE_ASSET, record.amount.0)?;
                 record.amount = Amount(0);
                 save_bond(tree, *validator, &record)?;
                 Ok(Some(*validator))
@@ -2769,8 +2776,8 @@ impl Execution<'_> {
         let mut credited = Vec::with_capacity(call.deposits.len());
         for d in call.deposits {
             let asset = token(tree, &d.symbol)?;
-            sub_balance(tree, sender, &d.symbol, d.amount.0)?;
-            add_balance(tree, holder, &d.symbol, d.amount.0)?;
+            sub_balance(tree, sender, asset.number, d.amount.0)?;
+            add_balance(tree, holder, asset.number, d.amount.0)?;
             credited.push((asset.number, d.amount.0));
         }
         let mut members = Vec::with_capacity(1 + call.accounts.len());
@@ -2802,9 +2809,9 @@ impl Execution<'_> {
     }
     fn apply_send(&self, from: Id, to: Id, symbol: &str, amount: u128) -> Result<()> {
         ensure!(to != from, "cannot transfer to the sender");
-        token(self.tree, symbol)?;
-        sub_balance(self.tree, from, symbol, amount)?;
-        add_balance(self.tree, to, symbol, amount).context("recipient balance overflow")
+        let asset = token(self.tree, symbol)?.number;
+        sub_balance(self.tree, from, asset, amount)?;
+        add_balance(self.tree, to, asset, amount).context("recipient balance overflow")
     }
 }
 /// The parts of an `Invoke` action that execution reads.

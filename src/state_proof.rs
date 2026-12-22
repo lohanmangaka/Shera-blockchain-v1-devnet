@@ -1,24 +1,60 @@
 //! Portable Merkle inclusion and absence proofs.
-use crate::types::{Id, hash};
+use crate::types::{Id, address, hash};
 use anyhow::{Result, ensure};
+use blake3::{
+    Hasher,
+    hazmat::{ContextKey, HasherExt, hash_derive_key_context},
+};
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 
 pub const EMPTY: Id = Id([0; 32]);
 pub(crate) fn bit(key: Id, depth: u8) -> bool {
     key.0[usize::from(depth) / 8] & (0x80_u8 >> (depth % 8)) != 0
 }
+/// The BLAKE3 contexts of the tree's hashes, derived once. Branches have one
+/// for each depth, so a branch fits a single 64-byte block.
+struct Contexts {
+    leaf: ContextKey,
+    branch: [ContextKey; 256],
+}
+static CONTEXTS: LazyLock<Contexts> = LazyLock::new(|| Contexts {
+    leaf: hash_derive_key_context("Shera v5 trie leaf"),
+    branch: std::array::from_fn(|depth| {
+        hash_derive_key_context(&format!("Shera v5 trie branch {depth}"))
+    }),
+});
+/// A key has 32 bytes, so the two parts of a leaf need no separator.
 pub(crate) fn leaf(key: Id, value: &[u8]) -> Id {
-    hash("Shera v1 trie leaf", &[&key.0, value])
+    let mut h = Hasher::new_from_context_key(&CONTEXTS.leaf);
+    Id(*h.update(&key.0).update(value).finalize().as_bytes())
 }
 pub(crate) fn branch(depth: u8, left: Id, right: Id) -> Id {
-    hash("Shera v1 trie branch", &[&[depth], &left.0, &right.0])
+    let mut h = Hasher::new_from_context_key(&CONTEXTS.branch[usize::from(depth)]);
+    Id(*h.update(&left.0).update(&right.0).finalize().as_bytes())
 }
 
-pub fn balance_key(a: Id, symbol: &str) -> Id {
-    hash("Shera v1 balance key", &[&a.0, symbol.as_bytes()])
+/// Leading bytes that the keys of one account share. Buckets hold neighbouring
+/// keys, so a node reads and writes an account's entries together.
+const GROUP: usize = 3;
+/// Move a key next to an account. The shared bytes are a hash too. Whoever
+/// picks addresses therefore cannot fill one bucket with their entries.
+fn beside(a: Id, mut key: Id) -> Id {
+    key.0[..GROUP].copy_from_slice(&account_key(a).0[..GROUP]);
+    key
+}
+pub fn account_key(a: Id) -> Id {
+    hash("Shera v5 account key", &[&a.0])
+}
+/// A balance, by the number the chain gave the asset. Its issuer chose the
+/// symbol, so a key made from that could be aimed at one bucket.
+pub fn balance_key(a: Id, asset: u64) -> Id {
+    let key = hash("Shera v5 balance key", &[&a.0, &asset.to_le_bytes()]);
+    beside(a, key)
 }
 pub fn signer_key(key_id: Id) -> Id {
-    hash("Shera v2 registered signing key", &[&key_id.0])
+    let key = hash("Shera v5 registered signing key", &[&key_id.0]);
+    beside(address(key_id), key)
 }
 pub fn token_key(symbol: &str) -> Id {
     hash("Shera v1 asset key", &[symbol.as_bytes()])
@@ -35,7 +71,8 @@ pub fn token_count_key() -> Id {
 pub fn contract_account(contract: Id) -> Id {
     hash("Shera v4 contract account", &[&contract.0])
 }
-/// A contract storage entry, global when `owner` is None or scoped to one account.
+/// A contract storage entry, global when `owner` is None or scoped to one
+/// account. Callers choose `key`, so these entries stay apart from the account.
 pub fn contract_key(contract: Id, owner: Option<Id>, key: u128) -> Id {
     match owner {
         None => hash(
@@ -83,5 +120,38 @@ impl Path {
         }
         ensure!(current == root, "Merkle root mismatch");
         Ok((*terminal == self.key).then_some(value.as_slice()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashes_are_plain_derived_keys() {
+        let [a, b] = [1, 2].map(|byte| Id([byte; 32]));
+        let expected = blake3::derive_key("Shera v5 trie leaf", &[&a.0[..], b"value"].concat());
+        assert_eq!(leaf(a, b"value"), Id(expected));
+        for depth in [0, 9, 255] {
+            let context = format!("Shera v5 trie branch {depth}");
+            let expected = blake3::derive_key(&context, &[a.0, b.0].concat());
+            assert_eq!(branch(depth, a, b), Id(expected));
+        }
+    }
+    #[test]
+    fn only_entries_that_nobody_can_aim_sit_beside_their_account() {
+        let group = |key: Id| key.0[..GROUP].to_vec();
+        let id = Id([7; 32]);
+        let a = address(id);
+        let mut keys = vec![account_key(a), signer_key(id)];
+        keys.extend((0..20).map(|asset| balance_key(a, asset)));
+        assert!(keys.iter().all(|&key| group(key) == group(keys[0])));
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), 22);
+        let near = Id([6; 32]);
+        assert_ne!(group(balance_key(near, 0)), group(balance_key(id, 0)));
+        let cells = [1, 2, 3].map(|key| group(contract_key(id, Some(a), key)));
+        assert!(cells.iter().all(|cell| *cell != group(account_key(a))));
     }
 }

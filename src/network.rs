@@ -2129,13 +2129,13 @@ mod tests {
     fn rounds_double_from_a_short_base_and_then_stay_level() {
         let zero = format!("0x{}", "00".repeat(32));
         let mut g: Genesis = serde_json::from_value(serde_json::json!({
-            "protocol": 4, "chain_id": "rounds", "timestamp": 0, "block_millis": 250,
+            "protocol": crate::chain::VERSION, "chain_id": "rounds", "timestamp": 0, "block_millis": 250,
             "validators": [], "allocations": {}, "maintenance": zero,
             "faucet": null, "faucet_limit": "0"
         }))
         .unwrap();
         let parent: Header = serde_json::from_value(serde_json::json!({
-            "protocol": 4, "genesis": zero, "height": 1, "round": 0, "parent": zero,
+            "protocol": crate::chain::VERSION, "genesis": zero, "height": 1, "round": 0, "parent": zero,
             "time": 1_000, "producer": zero, "validators": zero, "next_validators": zero,
             "state_root": zero, "registry_root": zero, "tx_root": zero, "receipt_root": zero,
             "tx_count": 0, "gas_used": 0, "base_fee": "1"

@@ -14,7 +14,7 @@ use crate::{
     circuit::{MAX_PUBLIC, MAX_SOURCE, STATE_CELLS},
     contract::{DEPOSIT_GAS, INVOKE_GAS, MAX_ACCOUNTS, MAX_ARGS, MAX_DEPOSITS},
     proof::{MAX_PROOF, VerificationKey},
-    types::{NATIVE, address},
+    types::{NATIVE, NATIVE_ASSET, address},
 };
 use crate::{
     auth::{PublicKey, Scheme, Signature, SigningKey},
@@ -22,7 +22,7 @@ use crate::{
     types::{Amount, GWEI, Id, SUPPLY, UNIT, digest, hash, public, valid_name},
 };
 
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 /// A full-target block of swaps takes about half a second of validator
 /// processing on a Kirin 710 phone with either signature scheme, because
 /// ML-DSA-44 signatures pay for their extra cost. See EDGE_RESULTS.md.
@@ -727,7 +727,7 @@ mod node {
         pub fn native() -> Self {
             Self {
                 id: Id::default(),
-                number: 0,
+                number: NATIVE_ASSET,
                 symbol: NATIVE.to_owned(),
                 name: "Shera".to_owned(),
                 decimals: 18,

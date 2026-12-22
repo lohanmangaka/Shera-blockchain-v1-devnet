@@ -91,6 +91,8 @@ pub const UNIT: u128 = 1_000_000_000_000_000_000;
 pub const SUPPLY: u128 = 100_000_000 * UNIT;
 pub const GWEI: u128 = 1_000_000_000;
 pub const NATIVE: &str = "SHERA";
+/// The asset number of SHERA.
+pub const NATIVE_ASSET: u64 = 0;
 
 /// An unsigned 128-bit value, such as an amount in an asset's smallest unit.
 /// JSON uses a canonical decimal string and the canonical encoding a varint.

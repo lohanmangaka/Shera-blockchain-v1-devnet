@@ -14,9 +14,9 @@ jobs:
     strategy:
       matrix:
         include:
-          - {variant: main, ref: b63bcfc9fe650c3f00b70f1212f95d879542aedc, keys: symbol-keys, ids: plain-ids, bucket: 16}
-          - {variant: p5, ref: e5acd90a6a468d4a34a5f8daf85d90c846810142, keys: number-keys, ids: aged-ids, bucket: 16}
-          - {variant: p5-32, ref: e5acd90a6a468d4a34a5f8daf85d90c846810142, keys: number-keys, ids: aged-ids, bucket: 32}
+          - {variant: main, ref: b63bcfc9fe650c3f00b70f1212f95d879542aedc, keys: symbol-keys, ids: random-ids, bucket: 16}
+          - {variant: p5, ref: 6dcc7d21083fdf2c3a6c3c12beefba49334ec4b7, keys: number-keys, ids: aged-ids, bucket: 16}
+          - {variant: p5-32, ref: 6dcc7d21083fdf2c3a6c3c12beefba49334ec4b7, keys: number-keys, ids: aged-ids, bucket: 32}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:

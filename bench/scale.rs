@@ -18,7 +18,7 @@ use crate::{auth::Scheme, contract::hash_words, types::SUPPLY};
 
 /// What differs between the versions: the keys of balances and receipts.
 mod adapter;
-use adapter::{held, old_id};
+use adapter::{held, old_id, put_old};
 
 const SWAPS: usize = 936;
 /// This is a test build, and tests use small limits. The workflow puts back
@@ -149,13 +149,12 @@ fn fill_receipts(db: &Connection) -> Result<()> {
     let like: Receipt = decode(&like)?;
     let mut ids: Vec<Id> = (0..OLD_RECEIPTS).map(|i| old_id("old", i)).collect();
     ids.sort_unstable();
-    let mut put = db.prepare("INSERT INTO receipts(id,bytes) VALUES(?,?)")?;
-    for hash in ids {
+    for (i, hash) in (0..).zip(ids) {
         let receipt = Receipt {
             hash,
             ..like.clone()
         };
-        put.execute(rusqlite::params![hash, encode(&receipt)?])?;
+        put_old(db, i - OLD_RECEIPTS as i64, &receipt)?;
     }
     Ok(())
 }

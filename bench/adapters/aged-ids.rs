@@ -9,3 +9,10 @@ pub fn old_id(kind: &str, i: u64) -> Id {
     id.0[..4].fill(0);
     id
 }
+/// Store an old receipt. The table is in the order of blocks. Negative numbers
+/// come before the receipts of every block.
+pub fn put_old(db: &Connection, seq: i64, receipt: &Receipt) -> Result<()> {
+    db.prepare_cached("INSERT INTO receipts(seq,bytes) VALUES(?,?)")?
+        .execute(rusqlite::params![seq, encode(receipt)?])?;
+    Ok(())
+}

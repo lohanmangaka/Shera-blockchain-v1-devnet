@@ -421,6 +421,11 @@ fn measure() -> Result<()> {
         let ns = start.elapsed().as_nanos() as u64;
         let after = io()?;
         ensure!(ledger.head()? == block.header, "the replayed head differs");
+        let undo: i64 = ledger.db.query_row(
+            "SELECT length(bytes) FROM undo WHERE height=?1",
+            [block.header.height as i64],
+            |r| r.get(0),
+        )?;
         println!(
             "SCALE {}",
             serde_json::json!({
@@ -434,6 +439,7 @@ fn measure() -> Result<()> {
                 "disk_write_bytes": after[2] - before[2],
                 "entries_read": entries.reads.len(),
                 "entries_written": entries.writes.len(),
+                "undo_bytes": undo,
             })
         );
     }

@@ -66,7 +66,7 @@ enum Command {
         genesis: Option<PathBuf>,
         #[arg(long)]
         export_genesis: Option<PathBuf>,
-        /// Keep only this many recent block bodies and receipts. Set at genesis.
+        /// Keep only this many recent block bodies and receipts.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         retain_blocks: Option<u64>,
     },
@@ -545,16 +545,27 @@ enum NodeCommand {
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..=32))]
         relay_fanout: Option<u16>,
     },
+    /// Follow a peer to its latest block by replaying every block.
     Sync {
         #[arg(long)]
         peer: String,
     },
     /// Join at a peer's latest certified state without replaying history.
+    /// Run it again to continue a download that stopped.
     Snapshot {
         #[arg(long)]
         peer: String,
-        #[arg(long)]
-        genesis: PathBuf,
+        #[arg(long, required_unless_present = "checkpoint")]
+        genesis: Option<PathBuf>,
+        /// Start from a light checkpoint that you trust instead of genesis.
+        #[arg(long, conflicts_with = "genesis")]
+        checkpoint: Option<PathBuf>,
+    },
+    /// Keep only this many recent block bodies and receipts from now on, and
+    /// delete older ones.
+    Retain {
+        #[arg(value_parser = clap::value_parser!(u64).range(1..))]
+        blocks: u64,
     },
 }
 #[derive(Subcommand)]
@@ -1300,17 +1311,31 @@ pub fn run() -> Result<()> {
                 )
             }
             NodeCommand::Sync { peer } => {
-                let head = network::synchronize(&mut app.ledger()?, &network::agent(), &peer)?;
+                let client = network::download_agent();
+                let head = network::synchronize(&mut app.ledger()?, &client, &peer)?;
                 print_json(&head)
             }
-            NodeCommand::Snapshot { peer, genesis } => {
-                ensure!(
-                    !app.db.try_exists()?,
-                    "snapshot sync creates a new database"
-                );
-                let genesis = read_json(&genesis, GENESIS_LIMIT)?;
-                let head = network::snapshot(&app.db, genesis, &network::agent(), &peer)?;
+            NodeCommand::Snapshot {
+                peer,
+                genesis,
+                checkpoint,
+            } => {
+                let light = match (genesis, checkpoint) {
+                    (Some(file), _) => LightClient::new(read_json(&file, GENESIS_LIMIT)?)?,
+                    (None, Some(file)) => read_json(&file, GENESIS_LIMIT)?,
+                    (None, None) => bail!("snapshot needs a genesis file or a checkpoint"),
+                };
+                let client = network::download_agent();
+                let head = network::snapshot(&app.db, light, &client, &peer)?;
                 print_json(&head)
+            }
+            NodeCommand::Retain { blocks } => {
+                let mut ledger = app.ledger()?;
+                ledger.retain_blocks(blocks)?;
+                print_json(&serde_json::json!({
+                    "height": ledger.head()?.height,
+                    "retained_blocks": blocks
+                }))
             }
         },
         Command::Devnet(args) => devnet(args),

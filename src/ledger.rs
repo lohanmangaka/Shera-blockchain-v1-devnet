@@ -33,11 +33,14 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS blocks (height INTEGER PRIMARY KEY, bytes BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS certificates (
-    height INTEGER PRIMARY KEY, bytes BLOB NOT NULL, receipt_ids BLOB,
-    handoff INTEGER NOT NULL DEFAULT 0
+    height INTEGER PRIMARY KEY, bytes BLOB NOT NULL,
+    handoff INTEGER NOT NULL, receipts INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS certificates_handoff ON certificates(handoff, height);
-CREATE TABLE IF NOT EXISTS receipts (id BLOB PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS receipts (id INTEGER PRIMARY KEY, bytes BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS receipt_index (
+    part INTEGER, hash INTEGER, id INTEGER, PRIMARY KEY(part,hash,id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS votes (
     height INTEGER NOT NULL, round INTEGER NOT NULL, phase INTEGER NOT NULL, hash BLOB NOT NULL,
     PRIMARY KEY(height,round,phase)
@@ -54,7 +57,11 @@ CREATE INDEX IF NOT EXISTS pending_sender ON pending(sender, nonce);
 CREATE INDEX IF NOT EXISTS pending_expiry ON pending(expires);";
 
 /// The layout of the tables. A node syncs a fresh database when it changes.
-const DB_VERSION: i64 = 7;
+const DB_VERSION: i64 = 8;
+/// Receipts in one part of their index, as a power of two. Hashes arrive in
+/// random order, so a block touches most pages of the newest part. A small one
+/// keeps that cheap, and old parts are dropped whole.
+const PART: u32 = if cfg!(test) { 2 } else { 15 };
 
 const KEY_CACHE: usize = 64;
 /// Threads that check a batch's signatures before ordered execution.
@@ -356,12 +363,16 @@ impl Registration<'_> {
         }
     }
 }
-fn metadata<T: DeserializeOwned>(db: &Connection, name: &str) -> Result<T> {
-    let bytes: Vec<u8> =
-        db.query_row("SELECT bytes FROM metadata WHERE name=?", [name], |row| {
+fn find_metadata<T: DeserializeOwned>(db: &Connection, name: &str) -> Result<Option<T>> {
+    let bytes: Option<Vec<u8>> = db
+        .query_row("SELECT bytes FROM metadata WHERE name=?", [name], |row| {
             row.get(0)
-        })?;
-    Ok(serde_json::from_slice(&bytes)?)
+        })
+        .optional()?;
+    bytes.map(|b| Ok(serde_json::from_slice(&b)?)).transpose()
+}
+fn metadata<T: DeserializeOwned>(db: &Connection, name: &str) -> Result<T> {
+    find_metadata(db, name)?.with_context(|| format!("the database has no {name} record"))
 }
 fn set_metadata<T: Serialize>(db: &Connection, name: &str, data: &T) -> Result<()> {
     db.execute("INSERT INTO metadata(name,bytes) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET bytes=excluded.bytes",
@@ -369,15 +380,13 @@ fn set_metadata<T: Serialize>(db: &Connection, name: &str, data: &T) -> Result<(
     Ok(())
 }
 
-fn body_window(db: &Connection) -> Result<Option<u64>> {
-    let bytes: Option<Vec<u8>> = db
-        .query_row(
-            "SELECT bytes FROM metadata WHERE name='body_window'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    bytes.map(|b| Ok(serde_json::from_slice(&b)?)).transpose()
+/// A database that is still downloading its state is not a ledger yet.
+fn ensure_complete(db: &Connection) -> Result<()> {
+    ensure!(
+        find_metadata::<Progress>(db, "import")?.is_none(),
+        "this database is still downloading its state. Continue with `node snapshot`"
+    );
+    Ok(())
 }
 
 fn stored_header(db: &Connection, height: u64) -> Result<Option<Header>> {
@@ -453,6 +462,11 @@ impl TransitionCache {
 }
 impl Ledger {
     pub fn initialize(path: &Path, genesis: Genesis) -> Result<Self> {
+        Self::create(path, genesis, None)
+    }
+    /// Create a chain's database, or reopen it. One that downloads its state
+    /// from height `import` on stays marked until the state is complete.
+    fn create(path: &Path, genesis: Genesis, import: Option<u64>) -> Result<Self> {
         genesis.validate()?;
         let id = genesis.id()?;
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -462,9 +476,10 @@ impl Ledger {
             Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         setup(&db)?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let tables: i64 = db.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |r| r.get(0))?;
         ensure!(
-            matches!(version, 0 | DB_VERSION),
-            "this database has another storage format. Sync a fresh one from a peer"
+            version == DB_VERSION || (version, tables) == (0, 0),
+            "this file holds another database or storage format. Sync a new one from a peer"
         );
         db.pragma_update(None, "journal_mode", "WAL")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -481,7 +496,17 @@ impl Ledger {
                 old == genesis,
                 "database already belongs to a different genesis"
             );
+            match import {
+                None => ensure_complete(&tx)?,
+                Some(_) => ensure!(
+                    find_metadata::<Progress>(&tx, "import")?.is_some(),
+                    "a snapshot needs a new database"
+                ),
+            }
         } else {
+            if let Some(from) = import {
+                set_metadata(&tx, "import", &Progress::new(from))?;
+            }
             let tree = Trie::new(&tx);
             for validator in &genesis.validators {
                 set_value(&tree, signer_key(validator.key), &validator.public_key)?;
@@ -587,6 +612,7 @@ impl Ledger {
             version == DB_VERSION,
             "database is uninitialized or has another storage format"
         );
+        ensure_complete(&db)?;
         let genesis: Genesis = metadata(&db, "genesis")?;
         genesis.validate()?;
         let id = genesis.id()?;
@@ -627,18 +653,16 @@ impl Ledger {
     pub fn load_index(&self) -> Result<()> {
         self.trees().map(drop)
     }
-    /// Opt in at genesis. Body retention is local and never changes block validity.
+    /// Keep the bodies and receipts of this many recent blocks from now on, and
+    /// delete older ones. This is local and never changes block validity.
     pub fn retain_blocks(&mut self, count: u64) -> Result<()> {
         ensure!(count > 0, "keep at least one finalized block");
         let db = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let head: Header = metadata(&db, "head")?;
-        ensure!(
-            head.height == 0,
-            "configure body retention before the first block"
-        );
         set_metadata(&db, "body_window", &count)?;
+        expire(&db, head.height, count)?;
         db.commit()?;
         Ok(())
     }
@@ -650,6 +674,7 @@ impl Ledger {
             genesis_hash: initial.id()?,
             header: metadata(&snapshot, "head")?,
             committee: metadata(&snapshot, "committee")?,
+            last: None,
         };
         checkpoint.check_checkpoint()?;
         Ok(checkpoint)
@@ -799,23 +824,6 @@ impl Ledger {
         let head: Header = metadata(&db, "head")?;
         let changes = merkle::changes_after(&db, after, head.height)?;
         Ok((head, changes))
-    }
-    /// Copy a peer's state into this fresh database. The peer has finalized
-    /// height `from`, so what it returns is at least that recent.
-    pub fn import(&mut self, from: u64) -> Result<Import<'_>> {
-        let db = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let head: Header = metadata(&db, "head")?;
-        ensure!(head.height == 0, "snapshot import needs a fresh database");
-        Ok(Import {
-            nodes: Nodes::scan(&db, 0)?,
-            db,
-            index: &self.index,
-            chain: self.id,
-            next: Some((Space::State, 0)),
-            through: from,
-        })
     }
     fn prepared(&self, tree: &Trie<'_>, t: &Template) -> Result<Arc<PreparedCircuit>> {
         let mut cache = self.prepared.borrow_mut();
@@ -1565,89 +1573,158 @@ impl Ledger {
         Ok((ids, refused))
     }
 }
-/// A peer's state on its way into a fresh database. Nothing is stored before
-/// `adopt`, and dropping this discards it.
-pub struct Import<'a> {
-    db: Transaction<'a>,
-    index: &'a Index,
-    chain: Id,
-    nodes: Nodes,
+/// How far a joining node got.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+struct Progress {
+    /// The next page, or `None` once both trees are complete.
     next: Option<(Space, u64)>,
+    /// Every stored entry holds its value at this height or a later one.
     through: u64,
+    /// No stored entry is newer than this height.
+    latest: u64,
 }
-impl Import<'_> {
+impl Progress {
+    fn new(from: u64) -> Self {
+        Self {
+            next: Some((Space::State, 0)),
+            through: from,
+            latest: from,
+        }
+    }
+}
+/// A peer's state on its way into a new database. Every step is stored, so a
+/// download that stopped can continue. Only `adopt` makes this a ledger.
+pub struct Import {
+    ledger: Ledger,
+    nodes: Nodes,
+    at: Progress,
+}
+impl Import {
+    /// Start in a new database, or continue in an unfinished one. The peer
+    /// has finalized height `from`, so what it returns is at least that recent.
+    pub fn open(path: &Path, genesis: Genesis, from: u64) -> Result<Self> {
+        let ledger = Ledger::create(path, genesis, Some(from))?;
+        // A power cut can cost the last pages. It cannot damage the database.
+        ledger.db.pragma_update(None, "synchronous", "NORMAL")?;
+        let (at, nodes) = {
+            let db = ledger.db.unchecked_transaction()?;
+            (metadata::<Progress>(&db, "import")?, Nodes::scan(&db, 0)?)
+        };
+        ensure!(
+            from >= at.latest,
+            "the peer is at block {from} but this download already holds state of block {}",
+            at.latest
+        );
+        Ok(Self { ledger, nodes, at })
+    }
     /// The next page to ask for, or `None` once both trees are complete.
     pub fn wanted(&self) -> Option<(Space, u64)> {
-        self.next
+        self.at.next
     }
-    /// Every entry stored so far holds its value at this height or a later one.
+    /// The height after which to ask for changes.
     pub fn through(&self) -> u64 {
-        self.through
+        self.at.through
+    }
+    /// How much of the state is stored, in percent.
+    pub fn percent(&self) -> u64 {
+        match self.at.next {
+            Some((Space::State, start)) => merkle::percent(start),
+            _ => 100,
+        }
+    }
+    /// Whether this holds the state that a header commits.
+    pub fn matches(&self, header: &Header) -> bool {
+        self.nodes.roots() == roots(header)
     }
     /// Store the wanted page after checking it against a certified header.
     pub fn page(&mut self, header: &Header, page: StatePage) -> Result<()> {
-        let (space, start) = self.next.context("both trees are complete")?;
+        let (space, start) = self.at.next.context("both trees are complete")?;
         ensure!(
-            header.height >= self.through,
+            header.height >= self.at.latest,
             "peer returned the state of an earlier block"
         );
-        let next = page.verify(start, roots(header)[space as usize])?;
-        self.store(
-            page.entries
-                .into_iter()
-                .map(|(key, value)| (space, key, value)),
-        )?;
-        self.next = match (next, space) {
+        let next = match (page.verify(start, roots(header)[space as usize])?, space) {
             (Some(start), _) => Some((space, start)),
             (None, Space::State) => Some((Space::Registry, 0)),
             (None, Space::Registry) => None,
         };
-        Ok(())
+        let entries = page.entries.into_iter();
+        self.store(
+            entries.map(|(key, value)| (space, key, value)),
+            Progress {
+                next,
+                latest: header.height,
+                ..self.at
+            },
+        )
     }
     /// Store what blocks after `through` changed, up to a certified header.
     /// Only `adopt` can tell whether the peer returned all of it.
     pub fn changes(&mut self, header: &Header, changes: StateChanges) -> Result<()> {
+        let through = changes.through;
         ensure!(
-            changes.through > self.through && changes.through <= header.height,
+            header.height >= self.at.latest
+                && through > self.at.through
+                && through <= header.height,
             "peer returned the changes of other blocks"
         );
-        self.store(changes.entries)?;
-        self.through = changes.through;
-        Ok(())
+        let at = Progress {
+            through,
+            latest: header.height,
+            ..self.at
+        };
+        self.store(changes.entries, at)
     }
-    fn store(&mut self, entries: impl IntoIterator<Item = (Space, Id, Vec<u8>)>) -> Result<()> {
-        let tree = Trie::new(&self.db);
+    fn store(
+        &mut self,
+        entries: impl IntoIterator<Item = (Space, Id, Vec<u8>)>,
+        at: Progress,
+    ) -> Result<()> {
+        let db = self
+            .ledger
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            find_metadata(&db, "import")? == Some(self.at),
+            "another process continues this download"
+        );
+        let tree = Trie::new(&db);
         for (space, key, value) in entries {
             tree.set(space, key, value);
         }
         let changes = tree.finish(&self.nodes)?;
-        changes.apply(&self.db, None)?;
+        changes.apply(&db, None)?;
+        set_metadata(&db, "import", &at)?;
+        db.commit()?;
         self.nodes.patch(&changes);
+        self.at = at;
         Ok(())
     }
     /// Start from a certified header whose state this now holds. The caller
     /// verified the header, for example with a light client from genesis.
-    pub fn adopt(self, certified: &CertifiedHeader, committee: &ValidatorSet) -> Result<()> {
-        let Self {
-            db,
-            index,
-            chain,
-            nodes,
-            ..
-        } = self;
+    pub fn adopt(
+        mut self,
+        certified: &CertifiedHeader,
+        committee: &ValidatorSet,
+    ) -> Result<Ledger> {
         let target = &certified.header;
         ensure!(
-            target.height > 0 && target.genesis == chain,
-            "a snapshot extends a fresh database of the same chain"
+            target.height > 0 && target.genesis == self.ledger.id,
+            "a snapshot extends a new database of the same chain"
         );
         ensure!(
             committee.id()? == target.next_validators,
             "committee does not follow the snapshot header"
         );
         ensure!(
-            nodes.roots() == roots(target),
-            "imported state differs from the snapshot header"
+            self.matches(target),
+            "the downloaded state is not the certified one"
         );
+        self.ledger.db.pragma_update(None, "synchronous", "FULL")?;
+        let db = self
+            .ledger
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         // The token and template lists follow from the state.
         let tree = Trie::new(&db);
         let count: u64 = get_value(&tree, token_count_key())?.context("missing asset counter")?;
@@ -1665,22 +1742,13 @@ impl Import<'_> {
             }
             Ok(())
         })?;
-        tree.finish(&nodes)?.apply(&db, None)?;
-        db.execute(
-            "INSERT INTO certificates(height,bytes,receipt_ids,handoff) VALUES(?,?,NULL,?)",
-            params![
-                i64::try_from(target.height)?,
-                encode(certified)?,
-                certified.next_committee.is_some()
-            ],
-        )?;
+        tree.finish(&self.nodes)?.apply(&db, None)?;
+        store_certificate(&db, certified, 0)?;
         set_metadata(&db, "head", target)?;
         set_metadata(&db, "committee", committee)?;
-        set_metadata(&db, "snapshot", &target.height)?;
-        let mut index = index.hold()?;
+        db.execute("DELETE FROM metadata WHERE name='import'", [])?;
         db.commit()?;
-        index.replace(target.height, nodes);
-        Ok(())
+        Ok(self.ledger)
     }
 }
 // Keep the caller as a worker and use at most one additional core. Each
@@ -1802,13 +1870,27 @@ fn load_row<T: DeserializeOwned>(
     let bytes: Option<Vec<u8>> = db.query_row(sql, [id], |r| r.get(0)).optional()?;
     bytes.map(|v| decode(&v)).transpose()
 }
+/// Look for a transaction's receipt from the newest part of the index back.
 fn read_receipt(db: &Connection, id: Id) -> Result<Option<Receipt>> {
-    let mut stmt = db.prepare_cached("SELECT bytes FROM receipts WHERE id=?")?;
-    let mut rows = stmt.query([id])?;
-    let Some(row) = rows.next()? else {
+    let (first, last): (Option<i64>, Option<i64>) = db
+        .prepare_cached("SELECT (SELECT MIN(id) FROM receipts), (SELECT MAX(id) FROM receipts)")?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let (Some(first), Some(last)) = (first, last) else {
         return Ok(None);
     };
-    Ok(Some(storage::receipt(id, row.get_ref(0)?.as_blob()?)?))
+    let mut find = db.prepare_cached(
+        "SELECT r.bytes FROM receipt_index i JOIN receipts r USING(id) WHERE i.part=? AND i.hash=?",
+    )?;
+    for part in (first >> PART..=last >> PART).rev() {
+        let mut rows = find.query([part, short_hash(id)])?;
+        while let Some(row) = rows.next()? {
+            let receipt: Receipt = decode(row.get_ref(0)?.as_blob()?)?;
+            if receipt.hash == id {
+                return Ok(Some(receipt));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn store_block(db: &Connection, block: &Block) -> Result<()> {
@@ -1841,15 +1923,13 @@ fn finalize(
 }
 fn commit_block(db: &Connection, block: &Block, receipts: &[Receipt]) -> Result<()> {
     store_block(db, block)?;
-    retain_history(db, block, receipts, body_window(db)?)?;
+    let last = store_receipts(db, block.header.height, receipts)?;
+    store_certificate(db, &CertifiedHeader::try_from(block)?, last)?;
     if let Some(next) = &block.next_committee {
         set_metadata(db, "committee", next)?;
     }
-    {
-        let mut stmt = db.prepare_cached("INSERT INTO receipts(id,bytes) VALUES(?,?)")?;
-        for r in receipts {
-            stmt.execute(params![r.hash, storage::outcome(r)?])?;
-        }
+    if let Some(window) = find_metadata(db, "body_window")? {
+        expire(db, block.header.height, window)?;
     }
     let height = i64::try_from(block.header.height)?;
     // Pending transactions survive the block unless it included them, used
@@ -1869,61 +1949,63 @@ fn commit_block(db: &Connection, block: &Block, receipts: &[Receipt]) -> Result<
     Ok(())
 }
 
-// In the same SQLite transaction as finality, expire just one old body and
-// its receipts. The receipt ID list avoids decoding an old block.
-fn retain_history(
-    db: &Connection,
-    block: &Block,
-    receipts: &[Receipt],
-    window: Option<u64>,
-) -> Result<()> {
-    let height = block.header.height;
-    let certificate = CertifiedHeader::try_from(block)?;
-    let ids: Option<Vec<u8>> = window.map(|_| receipts.iter().flat_map(|r| r.hash.0).collect());
+/// Store a certified header with the row of the last receipt up to its block.
+fn store_certificate(db: &Connection, certified: &CertifiedHeader, last: i64) -> Result<()> {
     db.execute(
-        "INSERT INTO certificates(height,bytes,receipt_ids,handoff) VALUES(?,?,?,?)",
+        "INSERT INTO certificates(height,bytes,handoff,receipts) VALUES(?,?,?,?)",
         params![
-            i64::try_from(height)?,
-            encode(&certificate)?,
-            ids,
-            block.next_committee.is_some()
+            i64::try_from(certified.header.height)?,
+            encode(certified)?,
+            certified.next_committee.is_some(),
+            last
         ],
     )?;
-    if let Some(window) = window
-        && height > window
-    {
-        let expired = i64::try_from(height - window)?;
-        let old: Vec<u8> = db.query_row(
-            "SELECT receipt_ids FROM certificates WHERE height=?",
-            [expired],
-            |r| r.get(0),
-        )?;
-        let (ids, remainder) = old.as_chunks::<32>();
-        ensure!(remainder.is_empty(), "malformed receipt index");
-        let mut remove = db.prepare_cached("DELETE FROM receipts WHERE id=?")?;
-        for id in ids {
-            ensure!(
-                remove.execute([Id(*id)])? == 1,
-                "missing historical receipt"
-            );
-        }
-        // Light clients skip to committee handoffs, so a node with a window
-        // keeps only those older certificates.
+    Ok(())
+}
+/// The row of the last receipt up to a block, if its certificate is stored.
+fn last_receipt(db: &Connection, height: u64) -> Result<Option<i64>> {
+    Ok(db
+        .prepare_cached("SELECT receipts FROM certificates WHERE height=?")?
+        .query_row([i64::try_from(height)?], |r| r.get(0))
+        .optional()?)
+}
+/// Append a block's receipts. Returns the row of the last one.
+fn store_receipts(db: &Connection, height: u64, receipts: &[Receipt]) -> Result<i64> {
+    let mut row = last_receipt(db, height - 1)?.unwrap_or(0);
+    let mut put = db.prepare_cached("INSERT INTO receipts(id,bytes) VALUES(?,?)")?;
+    let mut index = db.prepare_cached("INSERT INTO receipt_index(part,hash,id) VALUES(?,?,?)")?;
+    for r in receipts {
+        row += 1;
+        put.execute(params![row, encode(r)?])?;
+        index.execute([row >> PART, short_hash(r.hash), row])?;
+    }
+    Ok(row)
+}
+/// Leading bytes of a transaction hash, which find its receipt.
+fn short_hash(hash: Id) -> i64 {
+    i64::from_be_bytes(*hash.0.first_chunk().expect("hashes have 32 bytes"))
+}
+/// Drop the blocks that a node's window no longer covers. Genesis stays.
+fn expire(db: &Connection, height: u64, window: u64) -> Result<()> {
+    let Some(old) = height.checked_sub(window) else {
+        return Ok(());
+    };
+    if let Some(last) = last_receipt(db, old)? {
+        db.execute("DELETE FROM receipts WHERE id<=?", [last])?;
         db.execute(
-            "UPDATE certificates SET receipt_ids=NULL WHERE height=?",
-            [expired],
+            "DELETE FROM receipt_index WHERE part<?",
+            [(last + 1) >> PART],
         )?;
-        db.execute(
-            "DELETE FROM certificates WHERE height=? AND handoff=0",
-            [expired],
-        )?;
-        ensure!(
-            db.execute("DELETE FROM blocks WHERE height=?", [expired])? == 1,
-            "missing historical block"
-        );
-        if let Some(old) = height.checked_sub(window.max(merkle::HISTORY)) {
-            merkle::forget(db, old)?;
-        }
+    }
+    let row = i64::try_from(old)?;
+    db.execute("DELETE FROM blocks WHERE height BETWEEN 1 AND ?", [row])?;
+    // Light clients skip to committee handoffs, so those certificates stay.
+    db.execute(
+        "DELETE FROM certificates WHERE handoff=0 AND height<=?",
+        [row],
+    )?;
+    if let Some(old) = height.checked_sub(window.max(merkle::HISTORY)) {
+        merkle::forget(db, old)?;
     }
     Ok(())
 }
@@ -2920,4 +3002,58 @@ fn assemble(
         receipts,
     };
     Ok((block, transition))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receipts_are_found_until_their_block_is_dropped() {
+        const WINDOW: u64 = 5;
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(merkle::SCHEMA).unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let mut stored: Vec<Receipt> = Vec::new();
+        for height in 1..=40 {
+            // Long runs of empty blocks leave nothing but the certificates.
+            let count = if height % 20 < 12 { height % 4 } else { 0 };
+            let receipts: Vec<Receipt> = (0..count)
+                .map(|n| Receipt {
+                    hash: hash("Shera test receipt", &[&[height as u8, n as u8]]),
+                    height,
+                    sender: Id::default(),
+                    status: Status::Success,
+                    gas_used: 0,
+                    fee: Amount(0),
+                    burned: Amount(0),
+                    output: None,
+                    events: Vec::new(),
+                    payouts: Vec::new(),
+                })
+                .collect();
+            let last = store_receipts(&db, height, &receipts).unwrap();
+            db.execute(
+                "INSERT INTO certificates(height,bytes,handoff,receipts) VALUES(?,x'',0,?)",
+                params![height as i64, last],
+            )
+            .unwrap();
+            stored.extend(receipts);
+            if height > 15 {
+                expire(&db, height, WINDOW).unwrap();
+            }
+            for r in &stored {
+                let kept = height <= 15 || r.height > height - WINDOW;
+                let found = read_receipt(&db, r.hash).unwrap();
+                assert_eq!(found.as_ref(), kept.then_some(r), "at height {height}");
+            }
+            assert!(read_receipt(&db, Id::default()).unwrap().is_none());
+        }
+        let count = |table: &str| -> i64 {
+            db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert!(count("receipt_index") < count("receipts") + (1 << PART));
+        assert_eq!(count("certificates"), WINDOW as i64);
+    }
 }

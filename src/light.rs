@@ -73,6 +73,9 @@ pub struct LightClient {
     pub genesis_hash: Id,
     pub header: Header,
     pub committee: ValidatorSet,
+    /// The certificate of the header, once this client has applied one.
+    #[serde(skip)]
+    pub last: Option<CertifiedHeader>,
 }
 impl LightClient {
     #[cfg(feature = "node")]
@@ -85,21 +88,14 @@ impl LightClient {
     }
     /// Advance to the peer's head, applying at most `max_handoffs` committee changes.
     pub fn update_bounded(&mut self, client: &Agent, peer: &str, max_handoffs: u64) -> Result<()> {
-        self.sync(client, peer, max_handoffs, false).map(drop)
+        self.sync(client, peer, max_handoffs, false)
     }
     /// Try one bounded request within an epoch. Older peers and epoch
     /// crossings use the standard committee handoff path.
     pub fn update_compact(&mut self, client: &Agent, peer: &str, max_handoffs: u64) -> Result<()> {
-        self.sync(client, peer, max_handoffs, true).map(drop)
+        self.sync(client, peer, max_handoffs, true)
     }
-    /// Follow a peer to its head. Returns the last certificate applied.
-    pub(crate) fn sync(
-        &mut self,
-        client: &Agent,
-        peer: &str,
-        max_handoffs: u64,
-        compact: bool,
-    ) -> Result<Option<CertifiedHeader>> {
+    fn sync(&mut self, client: &Agent, peer: &str, max_handoffs: u64, compact: bool) -> Result<()> {
         self.check_checkpoint()?;
         if let Some(rules) = &self.genesis.staking {
             let now = std::time::SystemTime::now()
@@ -108,7 +104,8 @@ impl LightClient {
             ensure!(
                 now.saturating_sub(u128::from(self.header.time))
                     < u128::from(rules.withdrawal_delay_ms),
-                "light checkpoint is older than the withdrawal delay"
+                "light checkpoint is older than the withdrawal delay. \
+                 Export a newer one from a node you trust"
             );
         }
         ensure!(
@@ -143,19 +140,19 @@ impl LightClient {
         };
         self.reach(client, peer, &remote, max_handoffs)
     }
-    /// Follow a peer to a header it returned. Returns the last certificate applied.
+    /// Follow a peer to a header it returned. After an error this client is
+    /// still at a header it verified.
     pub(crate) fn reach(
         &mut self,
         client: &Agent,
         peer: &str,
         remote: &Header,
         max_handoffs: u64,
-    ) -> Result<Option<CertifiedHeader>> {
+    ) -> Result<()> {
         ensure!(
             remote.genesis == self.genesis.id()?,
             "peer has a different genesis"
         );
-        let mut last = None;
         let mut applied = 0;
         while self.header.height < remote.height {
             let page: Vec<CertifiedHeader> = fetch(
@@ -176,7 +173,7 @@ impl LightClient {
                     applied < max_handoffs,
                     "more than {max_handoffs} committee handoffs to apply"
                 );
-                last = self.apply(next)?;
+                self.apply(next)?;
                 applied += 1;
             }
         }
@@ -188,17 +185,18 @@ impl LightClient {
                 MAX_HEADER_BYTES,
             )?;
             ensure!(latest.header == *remote, "peer reported a conflicting tip");
-            last = self.apply(latest)?;
+            self.apply(latest)?;
         }
         if self.header.height == remote.height {
             ensure!(self.header == *remote, "peer reported a conflicting tip");
         }
-        Ok(last)
+        Ok(())
     }
-    fn apply(&mut self, next: CertifiedHeader) -> Result<Option<CertifiedHeader>> {
+    fn apply(&mut self, next: CertifiedHeader) -> Result<()> {
         self.committee = next.verify_skip(&self.header, &self.genesis, &self.committee)?;
         self.header = next.header.clone();
-        Ok(Some(next))
+        self.last = Some(next);
+        Ok(())
     }
     pub fn check_checkpoint(&self) -> Result<()> {
         self.genesis.validate()?;

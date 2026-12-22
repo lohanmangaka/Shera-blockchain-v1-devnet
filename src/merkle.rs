@@ -102,6 +102,10 @@ fn position(key: Id) -> u64 {
 fn span(depth: u8) -> u64 {
     1 << (DEPTH - depth)
 }
+/// How much of a tree lies before a position. Keys are spread evenly.
+pub(crate) fn percent(position: u64) -> u64 {
+    position / (span(0) / 100)
+}
 /// Whether a position lies in the right half of its prefix of `depth` bits.
 fn on_right(position: u64, depth: u8) -> bool {
     position & span(depth + 1) != 0
@@ -874,9 +878,6 @@ impl Held<'_> {
             nodes.patch(changes);
             nodes.height = height;
         }
-    }
-    pub fn replace(&mut self, height: u64, nodes: Nodes) {
-        *self.0 = Some(Arc::new(Nodes { height, ..nodes }));
     }
 }
 

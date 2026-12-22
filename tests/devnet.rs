@@ -539,7 +539,6 @@ fn retained_history_keeps_certified_headers_and_merkle_paths() {
     let mut observer = Ledger::open(&tmp.path().join("observer.db")).unwrap();
     let first = l.block(1).unwrap().unwrap();
     let first_id = first.transactions[0].intent.id().unwrap();
-    assert!(observer.retain_blocks(10).is_err());
     assert!(observer.block(0).unwrap().is_some());
     assert!(observer.block(1).unwrap().is_none());
     assert!(observer.receipt(first_id).unwrap().is_none());
@@ -568,6 +567,19 @@ fn retained_history_keeps_certified_headers_and_merkle_paths() {
     }
     assert_eq!(observer.light_checkpoint().unwrap().header, head);
     assert_eq!(observer.head().unwrap(), head);
+
+    // An archive can start to forget at any time.
+    l.retain_blocks(1).unwrap();
+    assert!(l.block(0).unwrap().is_some());
+    assert!(l.block(head.height - 1).unwrap().is_none());
+    assert!(l.block(head.height).unwrap().is_some());
+    assert!(l.receipt(receipts[1].hash).unwrap().is_none());
+    assert_eq!(l.receipt(last.hash).unwrap().as_ref(), Some(last));
+    let tx = prepare(&l, &alice, send(wallet(&bob), 1, "AAA"));
+    let (block, r) = l.seal(&v, vec![tx]).unwrap();
+    assert!(l.receipt(last.hash).unwrap().is_none());
+    assert_eq!(l.receipt(r[0].hash).unwrap().as_ref(), r.first());
+    observer.accept(&block).unwrap();
 }
 
 #[test]
@@ -869,7 +881,16 @@ fn stored_blocks_round_trip_reject_corruption_and_refuse_old_schemas() {
         .execute_batch("PRAGMA user_version=6;")
         .unwrap();
     assert!(Ledger::open(&old).is_err());
-    assert!(Ledger::initialize(&old, genesis).is_err());
+    assert!(Ledger::initialize(&old, genesis.clone()).is_err());
+
+    // Neither a new chain nor a snapshot takes over another program's file.
+    let foreign = tmp.path().join("foreign.db");
+    rusqlite::Connection::open(&foreign)
+        .unwrap()
+        .execute_batch("CREATE TABLE notes (text);")
+        .unwrap();
+    assert!(Ledger::initialize(&foreign, genesis.clone()).is_err());
+    assert!(Import::open(&foreign, genesis, 1).is_err());
 }
 
 #[test]
@@ -921,14 +942,14 @@ fn snapshot_import_joins_at_a_certified_head_and_follows_new_blocks() {
         let block = l.block(head.height).unwrap().unwrap();
         (head, CertifiedHeader::try_from(&block).unwrap())
     };
-    let next_page = |l: &Ledger, import: &Import<'_>| {
+    let next_page = |l: &Ledger, import: &Import| {
         let (space, start) = import.wanted().unwrap();
         l.page(space, start).unwrap()
     };
     let committee = a.committee().unwrap();
 
-    let mut b = Ledger::initialize(&tmp.path().join("b.db"), g).unwrap();
-    let mut import = b.import(3).unwrap();
+    let path = tmp.path().join("b.db");
+    let mut import = Import::open(&path, g.clone(), 3).unwrap();
     let (head, page) = next_page(&a, &import);
     let mut forged = page.clone();
     forged.entries.pop();
@@ -941,23 +962,24 @@ fn snapshot_import_joins_at_a_certified_head_and_follows_new_blocks() {
         let (head, page) = next_page(&a, &import);
         import.page(&head, page).unwrap();
     }
-    // Those pages lead to no certified header, and nothing of them stays.
-    assert!(import.adopt(&latest(&a).1, &committee).is_err());
-    assert_eq!(b.head().unwrap().height, 0);
-    assert_eq!(b.tokens().unwrap().len(), 1);
-    assert_eq!(b.balance(wallet(&bob), NATIVE).unwrap(), 0);
-
-    let mut import = b.import(3).unwrap();
-    while import.wanted().is_some() {
-        let (head, page) = next_page(&a, &import);
-        import.page(&head, page).unwrap();
-    }
-    let (head, changes) = a.changes(import.through()).unwrap();
-    assert!(import.changes(&head, changes.clone()).is_ok());
-    assert_eq!(import.through(), 4);
-    assert!(import.changes(&head, changes).is_err());
+    // Those pages lead to no certified header, so this is no ledger yet.
     let (head, certified) = latest(&a);
-    import.adopt(&certified, &committee).unwrap();
+    assert!(!import.matches(&head));
+    assert!(import.adopt(&certified, &committee).is_err());
+    assert!(Ledger::open(&path).is_err());
+    assert!(Ledger::initialize(&path, g.clone()).is_err());
+
+    // The download continues later, but not with a peer that is behind it.
+    assert!(Import::open(&path, g.clone(), 3).is_err());
+    let mut import = Import::open(&path, g.clone(), 4).unwrap();
+    let mut second = Import::open(&path, g.clone(), 4).unwrap();
+    assert_eq!((import.wanted(), import.through()), (None, 3));
+    let (_, changes) = a.changes(import.through()).unwrap();
+    import.changes(&head, changes.clone()).unwrap();
+    assert_eq!(import.through(), 4);
+    assert!(import.changes(&head, changes.clone()).is_err());
+    assert!(second.changes(&head, changes).is_err());
+    let mut b = import.adopt(&certified, &committee).unwrap();
     assert_eq!(b.head().unwrap(), head);
     assert_eq!(b.balance(wallet(&alice), "GOLD").unwrap(), 750);
     assert_eq!(
@@ -966,7 +988,7 @@ fn snapshot_import_joins_at_a_certified_head_and_follows_new_blocks() {
     );
     assert_eq!(b.tokens().unwrap(), a.tokens().unwrap());
     assert_eq!(b.templates().unwrap(), a.templates().unwrap());
-    assert!(b.import(4).is_err());
+    assert!(Import::open(&path, g, 4).is_err());
     let gold = ledger::token_key("GOLD");
     let path = b.path(head.height, gold, false).unwrap();
     assert!(path.verify(head.state_root).unwrap().is_some());

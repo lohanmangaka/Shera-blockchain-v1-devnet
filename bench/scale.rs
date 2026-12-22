@@ -16,9 +16,9 @@ use std::{
 use super::*;
 use crate::{auth::Scheme, contract::hash_words, types::SUPPLY};
 
-/// What differs between the versions: keys of balances and stored receipts.
+/// What differs between the versions: the keys of balances and receipts.
 mod adapter;
-use adapter::{fill_receipts, held};
+use adapter::{held, old_id};
 
 const SWAPS: usize = 936;
 /// This is a test build, and tests use small limits. The workflow puts back
@@ -26,6 +26,9 @@ const SWAPS: usize = 936;
 const _: () = assert!(merkle::HISTORY == 1024);
 /// Receipts of earlier blocks, about 1,070 blocks of swaps.
 const OLD_RECEIPTS: u64 = 1_000_000;
+/// Blocks until a trader's transaction expires. Most keep the default of the
+/// command line and signed up to five blocks ago.
+const LIFETIMES: [u64; 8] = [59, 60, 61, 62, 63, 64, 256, 1024];
 /// Three blocks for each pairing of warm or cold cache with full replay or
 /// storage work alone.
 const BLOCKS: usize = 12;
@@ -130,9 +133,30 @@ fn fill(path: &Path, idle: usize) -> Result<()> {
     }
     head.state_root = nodes.roots()[0];
     set_metadata(&tx, "head", &head)?;
-    fill_receipts(&tx, head.height, OLD_RECEIPTS)?;
+    fill_receipts(&tx)?;
     tx.commit()?;
     db.pragma_update(None, "journal_mode", "WAL")?;
+    Ok(())
+}
+
+/// Adds receipts of old transactions, like the longest one so far.
+fn fill_receipts(db: &Connection) -> Result<()> {
+    let like: Vec<u8> = db.query_row(
+        "SELECT bytes FROM receipts ORDER BY length(bytes) DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    let like: Receipt = decode(&like)?;
+    let mut ids: Vec<Id> = (0..OLD_RECEIPTS).map(|i| old_id("old", i)).collect();
+    ids.sort_unstable();
+    let mut put = db.prepare("INSERT INTO receipts(id,bytes) VALUES(?,?)")?;
+    for hash in ids {
+        let receipt = Receipt {
+            hash,
+            ..like.clone()
+        };
+        put.execute(rusqlite::params![hash, encode(&receipt)?])?;
+    }
     Ok(())
 }
 
@@ -166,12 +190,20 @@ fn prepare() -> Result<()> {
     fs::write(dir.join("genesis.json"), serde_json::to_vec(&genesis)?)?;
     let mut chain = Ledger::initialize(&path, genesis)?;
     let seal = |chain: &mut Ledger, actions: Vec<(usize, Action, u64)>| -> Result<_> {
-        let options = BatchOptions {
-            lifetime: 8,
-            limit: MAX_BLOCK_TXS,
-            fee_cap: None,
-        };
-        let transactions = chain.sign_actions(&keys, actions, options)?;
+        let mut groups: BTreeMap<u64, Vec<_>> = BTreeMap::new();
+        for action in actions {
+            let lifetime = LIFETIMES[action.0 % LIFETIMES.len()];
+            groups.entry(lifetime).or_default().push(action);
+        }
+        let mut transactions = Vec::new();
+        for (lifetime, actions) in groups {
+            let options = BatchOptions {
+                lifetime,
+                limit: MAX_BLOCK_TXS,
+                fee_cap: None,
+            };
+            transactions.extend(chain.sign_actions(&keys, actions, options)?);
+        }
         let (block, receipts) = chain.seal(issuer, transactions)?;
         for receipt in &receipts {
             ensure!(receipt.succeeded(), "{:?}", receipt.status);
@@ -463,7 +495,7 @@ fn measure() -> Result<()> {
 }
 
 /// Asks for a full block's worth of receipts, as `POST /v1/receipts` allows:
-/// the latest ones, the oldest ones and ones that do not exist.
+/// the latest ones, old ones and ones that do not exist.
 #[test]
 #[ignore = "looks up receipts in the database that `prepare` left in SHERA_SCALE_DIR"]
 fn lookup() -> Result<()> {
@@ -477,15 +509,11 @@ fn lookup() -> Result<()> {
         .iter()
         .map(|tx| tx.intent.id())
         .collect::<Result<Vec<_>>>()?;
-    let made = |domain: &str| -> Vec<Id> {
-        (0..SWAPS as u64)
-            .map(|i| hash(domain, &[&i.to_le_bytes()]))
-            .collect()
-    };
+    let made = |kind: &str| -> Vec<Id> { (0..SWAPS as u64).map(|i| old_id(kind, i)).collect() };
     let cases = [
         ("latest", latest, true),
-        ("oldest", made("Shera scale receipt"), true),
-        ("unknown", made("Shera scale unknown"), false),
+        ("old", made("old"), true),
+        ("unknown", made("unknown"), false),
     ];
     // SQLite deletes its log with the last connection, and `arrange` reads it.
     let _open = Ledger::open(&path)?;

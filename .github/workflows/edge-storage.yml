@@ -1,6 +1,6 @@
 name: Shera edge storage
-# Block replay and joining with up to 1 million accounts: main before this
-# work, receipts indexed by age, and each account's entries stored together.
+# Block replay, receipt lookups and joining with up to 1 million accounts:
+# main before protocol 5, and protocol 5 with buckets of 16 and 32 entries.
 on:
   push:
     branches: [bench/edge-storage]
@@ -14,10 +14,9 @@ jobs:
     strategy:
       matrix:
         include:
-          - {variant: main, ref: b63bcfc9fe650c3f00b70f1212f95d879542aedc, keys: symbol-keys, receipts: hash-receipts, bucket: 16}
-          - {variant: receipts, ref: b81453ad105da41e40780808a550618538265d3f, keys: symbol-keys, receipts: part-receipts, bucket: 16}
-          - {variant: grouped, ref: db032bd75ebe7065aea7564c426d84d7f06dc246, keys: number-keys, receipts: part-receipts, bucket: 16}
-          - {variant: grouped-32, ref: db032bd75ebe7065aea7564c426d84d7f06dc246, keys: number-keys, receipts: part-receipts, bucket: 32}
+          - {variant: main, ref: b63bcfc9fe650c3f00b70f1212f95d879542aedc, keys: symbol-keys, ids: plain-ids, bucket: 16}
+          - {variant: p5, ref: e5acd90a6a468d4a34a5f8daf85d90c846810142, keys: number-keys, ids: aged-ids, bucket: 16}
+          - {variant: p5-32, ref: e5acd90a6a468d4a34a5f8daf85d90c846810142, keys: number-keys, ids: aged-ids, bucket: 32}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
@@ -37,10 +36,10 @@ jobs:
           # The benchmark is a test build. Give it the limits of a release.
           sed -i -E 's/if cfg!\(test\) \{ ([^{}]+) \} else \{ ([^{}]+) \}/\2/' tree/src/*.rs
           if grep -rn 'cfg!(test)' tree/src; then exit 1; fi
-          grep -rnE 'const (PART|HISTORY|PAGE_BYTES|PAUSE):' tree/src
+          grep -rnE 'const (HISTORY|PAGE_BYTES|PAUSE):' tree/src
           mkdir -p tree/src/ledger/scale
           cp bench/scale.rs tree/src/ledger/scale.rs
-          cat bench/adapters/${{ matrix.keys }}.rs bench/adapters/${{ matrix.receipts }}.rs > tree/src/ledger/scale/adapter.rs
+          cat bench/adapters/${{ matrix.keys }}.rs bench/adapters/${{ matrix.ids }}.rs > tree/src/ledger/scale/adapter.rs
           printf '\n#[cfg(test)]\nmod scale;\n' >> tree/src/ledger.rs
           sed -i 's/^const BUCKET: usize = .*;/const BUCKET: usize = ${{ matrix.bucket }};/' tree/src/merkle.rs
           grep -q '^const BUCKET: usize = ${{ matrix.bucket }};' tree/src/merkle.rs
@@ -58,11 +57,11 @@ jobs:
           path: scale-${{ matrix.variant }}
           if-no-files-found: error
       - name: Build the node
-        if: matrix.variant == 'main' || matrix.variant == 'grouped'
+        if: matrix.variant != 'p5-32'
         working-directory: tree
         run: cargo build --release --locked --bin shera && cp target/release/shera ../shera-${{ matrix.variant }}
       - uses: actions/upload-artifact@v4
-        if: matrix.variant == 'main' || matrix.variant == 'grouped'
+        if: matrix.variant != 'p5-32'
         with:
           name: shera-${{ matrix.variant }}
           path: shera-${{ matrix.variant }}
@@ -94,10 +93,10 @@ jobs:
           run() { "${@:3}" "./scale-$1" --exact "ledger::scale::$2" --ignored --nocapture --test-threads=1; }
           { lscpu | grep -E 'Model name|^CPU\(s\)'; df -h .; free -m; } | tee machine.txt
           # Each machine starts with another version.
-          variants=(main receipts grouped grouped-32)
+          variants=(main p5 p5-32)
           for accounts in ${{ matrix.accounts }}; do
-            for i in 0 1 2 3; do
-              variant=${variants[$(( (i + ${{ matrix.trial }}) % 4 ))]}
+            for i in 0 1 2; do
+              variant=${variants[$(( (i + ${{ matrix.trial }}) % 3 ))]}
               export SHERA_VARIANT=$variant SHERA_ACCOUNTS=$accounts SHERA_SCALE_DIR=$PWD/state
               mkdir state
               run "$variant" prepare
@@ -107,7 +106,7 @@ jobs:
           done | tee results.txt
           # A misspelled test name would otherwise pass without measuring anything.
           sizes=(${{ matrix.accounts }})
-          test "$(grep -c 'SCALE {' results.txt)" = $((60 * ${#sizes[@]}))
+          test "$(grep -c 'SCALE {' results.txt)" = $((45 * ${#sizes[@]}))
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -132,7 +131,7 @@ jobs:
           chmod +x scale-*
           cpu=$(python3 -c 'import os;print(min(os.sched_getaffinity(0)))')
           run() { "${@:3}" "./scale-$1" --exact "ledger::scale::$2" --ignored --nocapture --test-threads=1; }
-          for variant in main grouped; do
+          for variant in main p5; do
             export SHERA_VARIANT=$variant SHERA_ACCOUNTS=1000 SHERA_SCALE_DIR=$PWD/state
             mkdir state
             run "$variant" prepare
@@ -153,7 +152,7 @@ jobs:
       matrix:
         include:
           - {variant: main, trouble: ''}
-          - {variant: grouped, trouble: trouble}
+          - {variant: p5, trouble: trouble}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:

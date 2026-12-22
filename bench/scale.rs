@@ -21,6 +21,9 @@ mod adapter;
 use adapter::{fill_receipts, held};
 
 const SWAPS: usize = 936;
+/// This is a test build, and tests use small limits. The workflow puts back
+/// the ones of a release, or the results would describe another program.
+const _: () = assert!(merkle::HISTORY == 1024);
 /// Receipts of earlier blocks, about 1,070 blocks of swaps.
 const OLD_RECEIPTS: u64 = 1_000_000;
 /// Three blocks for each pairing of warm or cold cache with full replay or

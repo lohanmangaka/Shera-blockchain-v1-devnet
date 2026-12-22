@@ -34,6 +34,10 @@ jobs:
           path: tree/target/release
       - name: Add the benchmark to this version
         run: |
+          # The benchmark is a test build. Give it the limits of a release.
+          sed -i -E 's/if cfg!\(test\) \{ ([^{}]+) \} else \{ ([^{}]+) \}/\2/' tree/src/*.rs
+          if grep -rn 'cfg!(test)' tree/src; then exit 1; fi
+          grep -rnE 'const (PART|HISTORY|PAGE_BYTES|PAUSE):' tree/src
           mkdir -p tree/src/ledger/scale
           cp bench/scale.rs tree/src/ledger/scale.rs
           cat bench/adapters/${{ matrix.keys }}.rs bench/adapters/${{ matrix.receipts }}.rs > tree/src/ledger/scale/adapter.rs

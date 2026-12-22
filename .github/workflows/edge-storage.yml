@@ -1,0 +1,141 @@
+name: Shera edge storage
+# Block replay and joining with up to 1 million accounts: main before this
+# work, receipts indexed by age, and each account's entries stored together.
+on:
+  push:
+    branches: [bench/edge-storage]
+    paths: ['bench/**', '.github/workflows/edge-storage.yml']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - {variant: main, ref: b63bcfc9fe650c3f00b70f1212f95d879542aedc, keys: symbol-keys, receipts: hash-receipts, bucket: 16}
+          - {variant: receipts, ref: b81453ad105da41e40780808a550618538265d3f, keys: symbol-keys, receipts: part-receipts, bucket: 16}
+          - {variant: grouped, ref: db032bd75ebe7065aea7564c426d84d7f06dc246, keys: number-keys, receipts: part-receipts, bucket: 16}
+          - {variant: grouped-32, ref: db032bd75ebe7065aea7564c426d84d7f06dc246, keys: number-keys, receipts: part-receipts, bucket: 32}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          path: tree
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache/restore@v4
+        with:
+          key: edge-storage-${{ matrix.variant }}-${{ github.sha }}
+          restore-keys: edge-storage-${{ matrix.variant }}-
+          path: tree/target/release
+      - name: Add the benchmark to this version
+        run: |
+          mkdir -p tree/src/ledger/scale
+          cp bench/scale.rs tree/src/ledger/scale.rs
+          cat bench/adapters/${{ matrix.keys }}.rs bench/adapters/${{ matrix.receipts }}.rs > tree/src/ledger/scale/adapter.rs
+          printf '\n#[cfg(test)]\nmod scale;\n' >> tree/src/ledger.rs
+          sed -i 's/^const BUCKET: usize = .*;/const BUCKET: usize = ${{ matrix.bucket }};/' tree/src/merkle.rs
+          grep -q '^const BUCKET: usize = ${{ matrix.bucket }};' tree/src/merkle.rs
+      - name: Build the benchmark
+        shell: bash
+        working-directory: tree
+        run: |
+          cargo test --release --locked --lib --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .executable != null) | .executable' > built
+          test "$(wc -l < built)" = 1
+          cp "$(cat built)" ../scale-${{ matrix.variant }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scale-${{ matrix.variant }}
+          path: scale-${{ matrix.variant }}
+          if-no-files-found: error
+      - name: Build the node
+        if: matrix.variant == 'main' || matrix.variant == 'grouped'
+        working-directory: tree
+        run: cargo build --release --locked --bin shera && cp target/release/shera ../shera-${{ matrix.variant }}
+      - uses: actions/upload-artifact@v4
+        if: matrix.variant == 'main' || matrix.variant == 'grouped'
+        with:
+          name: shera-${{ matrix.variant }}
+          path: shera-${{ matrix.variant }}
+          if-no-files-found: error
+      - uses: actions/cache/save@v4
+        with:
+          key: edge-storage-${{ matrix.variant }}-${{ github.sha }}
+          path: tree/target/release
+  measure:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [1, 2, 3]
+        accounts: ['1000 100000', '1000000']
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: scale-*
+          merge-multiple: true
+      - name: Measure every version on this machine
+        shell: bash
+        run: |
+          chmod +x scale-*
+          cpu=$(python3 -c 'import os;print(min(os.sched_getaffinity(0)))')
+          run() { "${@:3}" "./scale-$1" --exact "ledger::scale::$2" --ignored --nocapture --test-threads=1; }
+          { lscpu | grep -E 'Model name|^CPU\(s\)'; df -h .; free -m; } | tee machine.txt
+          # Each machine starts with another version.
+          variants=(main receipts grouped grouped-32)
+          for accounts in ${{ matrix.accounts }}; do
+            for i in 0 1 2 3; do
+              variant=${variants[$(( (i + ${{ matrix.trial }}) % 4 ))]}
+              export SHERA_VARIANT=$variant SHERA_ACCOUNTS=$accounts SHERA_SCALE_DIR=$PWD/state
+              mkdir state
+              run "$variant" prepare
+              run "$variant" measure taskset -c "$cpu"
+              rm -r state
+            done
+          done | tee results.txt
+          # A misspelled test name would otherwise pass without measuring anything.
+          sizes=(${{ matrix.accounts }})
+          test "$(grep -c 'SCALE {' results.txt)" = $((60 * ${#sizes[@]}))
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.trial }}-${{ strategy.job-index }}
+          path: '*.txt'
+  join:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {variant: main, trouble: ''}
+          - {variant: grouped, trouble: trouble}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*-${{ matrix.variant }}'
+          merge-multiple: true
+      - name: Join at 1 million accounts
+        shell: bash
+        run: |
+          chmod +x scale-* shera-*
+          mkdir state
+          SHERA_ACCOUNTS=1000000 SHERA_SCALE_DIR=$PWD/state \
+            ./scale-${{ matrix.variant }} --exact ledger::scale::prepare --ignored --nocapture --test-threads=1
+          rm state/observer.db state/blocks.bin
+          python3 bench/join.py ./shera-${{ matrix.variant }} state ${{ matrix.variant }} ${{ matrix.trouble }} | tee join.txt
+          grep -q '^JOIN {' join.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: join-${{ matrix.variant }}
+          path: join.txt

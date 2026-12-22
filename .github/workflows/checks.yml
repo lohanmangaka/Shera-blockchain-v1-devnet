@@ -1,6 +1,7 @@
 name: Shera checks
 on:
   push:
+    branches-ignore: ['bench/**']
   pull_request:
 jobs:
   validate:

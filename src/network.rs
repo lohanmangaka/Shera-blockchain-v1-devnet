@@ -17,9 +17,7 @@
 //! them through that poll. Consensus messages carry their own signatures,
 //! so a hub can delay them but cannot forge them.
 pub use crate::light::LightClient;
-use crate::transport::{
-    CANONICAL, MAX_HEADER_BYTES, MAX_ROUND_BYTES, fetch, json_limit, read_canonical, url,
-};
+use crate::transport::{CANONICAL, MAX_ROUND_BYTES, fetch, json_limit, read_canonical, url};
 pub use crate::transport::{agent, get, post, send};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},

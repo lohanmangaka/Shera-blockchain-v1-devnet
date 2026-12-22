@@ -33,7 +33,7 @@ To measure a single validator and compare full block replay with light sync, run
 
 The `fuzz` directory holds cargo-fuzz targets for the canonical decoders, the contract compiler and VM, and the private template compiler. With a nightly toolchain and `cargo install cargo-fuzz`, run one with `cargo fuzz run decode`. CI fuzzes each target for five minutes on every push and keeps each target's corpus between runs.
 
-For a reproducible phone workload, see the [50-block measurements](EDGE_RESULTS.md). They report wallet preparation time, admission, finality, memory and storage. The same page shows four validators on simulated links: with 4G links they finalized 235 transfers per second in a median 1.2 seconds, and with unshaped links 1,970 per second in 0.44 seconds. With a million accounts and a million old receipts in the database, one ARM64 server core replays a full block of 936 swaps in 0.11 seconds from memory and 0.50 seconds from disk.
+For a reproducible phone workload, see the [50-block measurements](EDGE_RESULTS.md). They report wallet preparation time, admission, finality, memory and storage. The same page shows four validators on simulated links: with 4G links they finalized 235 transfers per second in a median 1.2 seconds, and with unshaped links 1,970 per second in 0.44 seconds. With a million accounts and a million old receipts in the database, one ARM64 server core replays a full block of 936 swaps in 0.11 seconds from memory and 0.76 seconds from disk.
 
 ## How it works
 

@@ -50,7 +50,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: f5e6707
+          ref: f5e670712f31fad49efa39d454be78b216c54f14
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/cache@v4
         with:
@@ -84,6 +84,7 @@ jobs:
           merge-multiple: true
       - run: chmod +x shera-new shera-old && python3 scripts/mixed_versions.py shera-new shera-old
   measure:
+    if: "!contains(github.event.head_commit.message, '[mixed only]')"
     needs: build
     strategy:
       fail-fast: false

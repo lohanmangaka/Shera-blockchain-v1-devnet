@@ -498,15 +498,10 @@ fn retained_history_keeps_certified_headers_and_merkle_paths() {
     let mut observer = Ledger::initialize(&tmp.path().join("observer.db"), g).unwrap();
     assert!(observer.retain_blocks(0).is_err());
     observer.retain_blocks(2).unwrap();
-    // These expire with the next block, so their receipts go when it does.
-    let brief = |l: &Ledger, action: Action| {
-        let mut i = intent(l, wallet(&alice), action);
-        i.expires = l.head().unwrap().height + 1;
-        l.prove_transaction(i, &[&alice], &[], &[]).unwrap()
-    };
     for symbol in ["AAA", "BBB"] {
-        let tx = brief(
+        let tx = prepare(
             &l,
+            &alice,
             Action::CreateToken {
                 name: symbol.into(),
                 symbol: symbol.into(),
@@ -522,7 +517,7 @@ fn retained_history_keeps_certified_headers_and_merkle_paths() {
         send(wallet(&bob), 500, "AAA"),
         send(wallet(&bob), 700, "BBB"),
     ] {
-        let tx = brief(&l, action);
+        let tx = prepare(&l, &alice, action);
         let (block, r) = l.seal(&v, vec![tx]).unwrap();
         let stored = l.block(block.header.height).unwrap().unwrap();
         assert_eq!(
@@ -585,12 +580,8 @@ fn retained_history_keeps_certified_headers_and_merkle_paths() {
     let tx = prepare(&l, &alice, send(wallet(&bob), 1, "AAA"));
     let (block, r) = l.seal(&v, vec![tx]).unwrap();
     assert!(l.receipt(last.hash).unwrap().is_none());
-    observer.accept(&block).unwrap();
-    // This one has not expired. Its receipt outlives its block.
-    let tx = brief(&l, send(wallet(&bob), 2, "AAA"));
-    l.seal(&v, vec![tx]).unwrap();
-    assert!(l.block(block.header.height).unwrap().is_none());
     assert_eq!(l.receipt(r[0].hash).unwrap().as_ref(), r.first());
+    observer.accept(&block).unwrap();
 }
 
 #[test]

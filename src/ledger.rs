@@ -36,7 +36,8 @@ CREATE TABLE IF NOT EXISTS certificates (
     height INTEGER PRIMARY KEY, bytes BLOB NOT NULL, handoff INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS certificates_handoff ON certificates(handoff, height);
-CREATE TABLE IF NOT EXISTS receipts (id BLOB PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS receipts (seq INTEGER PRIMARY KEY, bytes BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS receipts_id ON receipts(substr(bytes,1,12));
 CREATE TABLE IF NOT EXISTS votes (
     height INTEGER NOT NULL, round INTEGER NOT NULL, phase INTEGER NOT NULL, hash BLOB NOT NULL,
     PRIMARY KEY(height,round,phase)
@@ -1866,12 +1867,18 @@ fn load_row<T: DeserializeOwned>(
     let bytes: Option<Vec<u8>> = db.query_row(sql, [id], |r| r.get(0)).optional()?;
     bytes.map(|v| decode(&v)).transpose()
 }
+/// Stored receipts begin with their transaction's identifier. The index covers
+/// only its first bytes to stay small, so compare the rest here.
 fn read_receipt(db: &Connection, id: Id) -> Result<Option<Receipt>> {
-    let mut find = db.prepare_cached("SELECT bytes FROM receipts WHERE id=?")?;
-    let mut rows = find.query([id])?;
-    rows.next()?
-        .map(|row| -> Result<Receipt> { decode(row.get_ref(0)?.as_blob()?) })
-        .transpose()
+    let mut find = db.prepare_cached("SELECT bytes FROM receipts WHERE substr(bytes,1,12)=?")?;
+    let mut rows = find.query([&id.0[..12]])?;
+    while let Some(row) = rows.next()? {
+        let receipt: Receipt = decode(row.get_ref(0)?.as_blob()?)?;
+        if receipt.hash == id {
+            return Ok(Some(receipt));
+        }
+    }
+    Ok(None)
 }
 
 fn store_block(db: &Connection, block: &Block) -> Result<()> {
@@ -1904,7 +1911,7 @@ fn finalize(
 }
 fn commit_block(db: &Connection, block: &Block, receipts: &[Receipt]) -> Result<()> {
     store_block(db, block)?;
-    store_receipts(db, receipts)?;
+    store_receipts(db, block.header.height, receipts)?;
     store_certificate(db, &CertifiedHeader::try_from(block)?)?;
     if let Some(next) = &block.next_committee {
         set_metadata(db, "committee", next)?;
@@ -1941,23 +1948,27 @@ fn store_certificate(db: &Connection, certified: &CertifiedHeader) -> Result<()>
     )?;
     Ok(())
 }
-fn store_receipts(db: &Connection, receipts: &[Receipt]) -> Result<()> {
-    let mut put = db.prepare_cached("INSERT INTO receipts(id,bytes) VALUES(?,?)")?;
-    for r in receipts {
-        put.execute(params![r.hash, encode(r)?])?;
+/// The number of a block's first receipt. Receipts are numbered by block, so
+/// they are added at the end of their table and dropped from its start.
+fn first_receipt(height: u64) -> Result<i64> {
+    let seq = height.checked_mul(MAX_BLOCK_TXS as u64);
+    Ok(seq.context("block height is out of range")?.try_into()?)
+}
+fn store_receipts(db: &Connection, height: u64, receipts: &[Receipt]) -> Result<()> {
+    let mut put = db.prepare_cached("INSERT INTO receipts(seq,bytes) VALUES(?,?)")?;
+    for (seq, r) in (first_receipt(height)?..).zip(receipts) {
+        put.execute(params![seq, encode(r)?])?;
     }
     Ok(())
 }
-/// Drop the blocks that a node's window no longer covers. Genesis stays. A
-/// receipt goes once the window has passed its transaction's expiry height, so
-/// whoever waits for a transaction until it expires finds the receipt.
+/// Drop the blocks that a node's window no longer covers. Genesis stays.
 fn expire(db: &Connection, height: u64, window: u64) -> Result<()> {
     let Some(old) = height.checked_sub(window) else {
         return Ok(());
     };
     db.execute(
-        "DELETE FROM receipts WHERE id<?",
-        [expiry_prefix(old.saturating_add(1))],
+        "DELETE FROM receipts WHERE seq<?",
+        [first_receipt(old + 1)?],
     )?;
     let row = i64::try_from(old)?;
     db.execute("DELETE FROM blocks WHERE height BETWEEN 1 AND ?", [row])?;
@@ -2974,31 +2985,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn receipts_stay_until_their_transaction_has_expired() {
+    fn identifiers_are_digests_that_start_with_the_expiry_height() {
+        let mut intent = Intent {
+            chain: Id::default(),
+            sender: Id::default(),
+            nonce: 0,
+            expires: 0x0102_0304,
+            gas_limit: 0,
+            fee_cap: Amount(0),
+            tip: Amount(0),
+            action: Action::Withdraw {
+                validator: Id::default(),
+            },
+        };
+        let (id, digest) = (intent.id().unwrap(), intent.digest().unwrap());
+        assert_eq!(id.0[..4], [1, 2, 3, 4]);
+        assert_eq!(id.0[4..], digest.0[4..]);
+        assert_ne!(id, digest);
+        intent.expires = u64::MAX;
+        assert_eq!(intent.id().unwrap().0[..4], [255; 4]);
+    }
+    #[test]
+    fn receipts_are_found_until_their_block_is_dropped() {
         const WINDOW: u64 = 5;
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(merkle::SCHEMA).unwrap();
         db.execute_batch(SCHEMA).unwrap();
-        let mut stored = Vec::new();
-        for height in 1..=300 {
+        let mut stored: Vec<Receipt> = Vec::new();
+        for height in 1..=40 {
             let mut receipts = Vec::new();
             for n in 0..height % 4 {
-                let intent = Intent {
-                    chain: Id::default(),
-                    sender: Id::default(),
-                    nonce: 4 * height + n,
-                    expires: height + 9 * n,
-                    gas_limit: 0,
-                    fee_cap: Amount(0),
-                    tip: Amount(0),
-                    action: Action::Withdraw {
-                        validator: Id::default(),
-                    },
-                };
-                let receipt = Receipt {
-                    hash: intent.id().unwrap(),
+                let mut receipt = Receipt {
+                    hash: hash("Shera test receipt", &[&[height as u8, n as u8]]),
                     height,
-                    sender: intent.sender,
+                    sender: Id::default(),
                     status: Status::Success,
                     gas_used: 0,
                     fee: Amount(0),
@@ -3007,17 +3027,19 @@ mod tests {
                     events: Vec::new(),
                     payouts: Vec::new(),
                 };
-                assert_ne!(receipt.hash, intent.digest().unwrap());
-                stored.push((intent.expires, receipt.clone()));
+                receipts.push(receipt.clone());
+                // Another identifier can start with the same bytes.
+                receipt.hash.0[31] ^= 1;
                 receipts.push(receipt);
             }
-            store_receipts(&db, &receipts).unwrap();
+            store_receipts(&db, height, &receipts).unwrap();
+            stored.extend(receipts);
             // A node can also start to forget late.
-            if height > 40 {
+            if height > 15 {
                 expire(&db, height, WINDOW).unwrap();
             }
-            for (expires, r) in &stored {
-                let kept = height <= 40 || expires + WINDOW > height;
+            for r in &stored {
+                let kept = height <= 15 || r.height > height - WINDOW;
                 let found = read_receipt(&db, r.hash).unwrap();
                 assert_eq!(found.as_ref(), kept.then_some(r), "at height {height}");
             }

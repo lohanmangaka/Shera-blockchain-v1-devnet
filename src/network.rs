@@ -2378,7 +2378,7 @@ mod tests {
             protocol: VERSION,
             chain_id: "join".into(),
             timestamp: 1_700_000_000,
-            block_millis: 0,
+            block_millis: 1,
             staking: Some(StakeRules {
                 epoch_blocks: 2,
                 minimum_bond: Amount(UNIT),

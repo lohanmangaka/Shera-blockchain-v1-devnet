@@ -68,6 +68,7 @@ jobs:
           key: edge-storage-${{ matrix.variant }}-${{ github.sha }}
           path: tree/target/release
   measure:
+    if: "!contains(github.event.head_commit.message, '[lookup only]')"
     needs: build
     strategy:
       fail-fast: false
@@ -108,7 +109,40 @@ jobs:
         with:
           name: results-${{ matrix.trial }}-${{ strategy.job-index }}
           path: '*.txt'
+  lookup:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [1, 2, 3]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: scale-*
+          merge-multiple: true
+      - name: Look up receipts among a million
+        shell: bash
+        run: |
+          chmod +x scale-*
+          cpu=$(python3 -c 'import os;print(min(os.sched_getaffinity(0)))')
+          run() { "${@:3}" "./scale-$1" --exact "ledger::scale::$2" --ignored --nocapture --test-threads=1; }
+          for variant in main grouped; do
+            export SHERA_VARIANT=$variant SHERA_ACCOUNTS=1000 SHERA_SCALE_DIR=$PWD/state
+            mkdir state
+            run "$variant" prepare
+            run "$variant" lookup taskset -c "$cpu"
+            rm -r state
+          done | tee lookup.txt
+          test "$(grep -c 'LOOKUP {' lookup.txt)" = 60
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lookup-${{ matrix.trial }}
+          path: lookup.txt
   join:
+    if: "!contains(github.event.head_commit.message, '[lookup only]')"
     needs: build
     strategy:
       fail-fast: false

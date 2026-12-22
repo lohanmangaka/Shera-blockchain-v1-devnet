@@ -458,3 +458,51 @@ fn measure() -> Result<()> {
     println!("peak memory of this process: {peak:?}");
     Ok(())
 }
+
+/// Asks for a full block's worth of receipts, as `POST /v1/receipts` allows:
+/// the latest ones, the oldest ones and ones that do not exist.
+#[test]
+#[ignore = "looks up receipts in the database that `prepare` left in SHERA_SCALE_DIR"]
+fn lookup() -> Result<()> {
+    let variant = setting("SHERA_VARIANT")?;
+    let dir = PathBuf::from(setting("SHERA_SCALE_DIR")?);
+    let path = dir.join("sequencer.db");
+    let blocks: Vec<(Block, Touched)> = decode(&fs::read(dir.join("blocks.bin"))?)?;
+    let (latest, _) = blocks.last().context("no blocks")?;
+    let latest = latest
+        .transactions
+        .iter()
+        .map(|tx| tx.intent.id())
+        .collect::<Result<Vec<_>>>()?;
+    let made = |domain: &str| -> Vec<Id> {
+        (0..SWAPS as u64)
+            .map(|i| hash(domain, &[&i.to_le_bytes()]))
+            .collect()
+    };
+    let cases = [
+        ("latest", latest, true),
+        ("oldest", made("Shera scale receipt"), true),
+        ("unknown", made("Shera scale unknown"), false),
+    ];
+    for cold in [false, true] {
+        for (which, ids, exist) in &cases {
+            for _ in 0..5 {
+                arrange(&path, cold)?;
+                let ledger = Ledger::open(&path)?;
+                let before = io()?;
+                let start = Instant::now();
+                let receipts = ledger.receipts(ids)?;
+                let ns = start.elapsed().as_nanos() as u64;
+                ensure!(receipts.iter().all(|r| r.is_some() == *exist), "{which}");
+                println!(
+                    "LOOKUP {}",
+                    serde_json::json!({
+                        "variant": variant, "which": which, "cold": cold, "receipts": ids.len(),
+                        "ns": ns, "disk_read_bytes": io()?[1] - before[1],
+                    })
+                );
+            }
+        }
+    }
+    Ok(())
+}

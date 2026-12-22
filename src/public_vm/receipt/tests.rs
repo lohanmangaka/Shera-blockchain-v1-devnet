@@ -289,7 +289,23 @@ fn full_product_is_exact() {
 fn profile() -> Result<()> {
     use std::time::Instant;
     let users = std::env::var("SHERA_USERS")?.parse::<usize>()?;
-    let (r, pre) = pool(1, users)?;
+    // Everyone trades, unless SHERA_ACCOUNTS adds idle accounts. Then the
+    // traders are scattered among them, in no particular order.
+    let accounts = std::env::var("SHERA_ACCOUNTS").map_or(Ok(users), |n| n.parse::<usize>())?;
+    let mut traders = (0..users as u32).collect::<Vec<_>>();
+    if accounts > users {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut pick = 86420u64;
+        traders.clear();
+        while traders.len() < users {
+            pick = pick.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let account = ((pick >> 32) % accounts as u64) as u32;
+            if seen.insert(account) {
+                traders.push(account);
+            }
+        }
+    }
+    let (r, pre) = pool(1, accounts)?;
     let mut random = 97531u64;
     let calls = (0..936)
         .map(|i| {
@@ -299,7 +315,7 @@ fn profile() -> Result<()> {
                 vec![1, 2, 1 + (i % 7) as u128],
                 vec![(1, 10 + u128::from(random % 181))],
             );
-            c.sender += (i % users) as u32;
+            c.sender += traders[i % users];
             c
         })
         .collect::<Vec<_>>();
@@ -363,7 +379,7 @@ fn profile() -> Result<()> {
     assert_eq!(ENTERED.with(|v| v.get()), 0);
     let rss = std::fs::read_to_string("/proc/self/status")?;
     println!(
-        "PROFILE users={users} n=936 ns_median_max native={native:?} buffered={buffered:?} signed_replay={signed_replay:?} prove={prove:?} verify={verify:?} auth={auth:?} accept={accept:?} state_keys={} calls={} batch={} delta={} signatures={} peak={:?}",
+        "PROFILE accounts={accounts} users={users} n=936 ns_median_max native={native:?} buffered={buffered:?} signed_replay={signed_replay:?} prove={prove:?} verify={verify:?} auth={auth:?} accept={accept:?} state_keys={} calls={} batch={} delta={} signatures={} peak={:?}",
         batch.delta.entries.len(),
         crate::types::encode(&calls)?.len(),
         crate::types::encode(&batch)?.len(),

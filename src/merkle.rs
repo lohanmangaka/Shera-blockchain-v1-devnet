@@ -138,6 +138,12 @@ impl<'a> Trie<'a> {
             state: RefCell::default(),
         }
     }
+    /// Nodes this view has read from SQLite.
+    #[cfg(test)]
+    pub fn loaded(&self) -> usize {
+        let cache = self.cache.borrow();
+        cache.nodes.values().filter(|n| n.persisted).count()
+    }
     pub fn stage_state(&self, root: &mut Id) {
         let view = crate::types::hash("Shera local pending state", &[&root.0]);
         self.state.replace(Some(PendingState {
@@ -366,6 +372,11 @@ impl<'a> Trie<'a> {
     }
 }
 impl Changes {
+    /// New nodes this transition writes.
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        self.nodes.len()
+    }
     pub fn apply(&self, db: &Connection) -> Result<()> {
         let mut leaf =
             db.prepare_cached("INSERT OR IGNORE INTO trie(id,representative,value) VALUES(?,?,?)")?;

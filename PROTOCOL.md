@@ -62,7 +62,7 @@ SignedTx { intent, approvals, action_proof, policy_proof }
 
 `chain` is the genesis digest. `expires` is the last height that may include the transaction. A node admits a transaction when the chain matches, its nonce is within 2,048 of the account nonce, `expires` is at least the next height and at most 1,024 heights ahead, the fee cap covers the next base fee and the signatures verify. Admitted transactions stay pending across blocks. A node drops a pending transaction once it is included, its nonce is used or it expires. A pending pool holds up to 8,192 transactions and 32 MiB. When it is full it still admits a sender's next transaction, or one that fills a gap below the sender's queued transactions, up to a quarter more, so queued transactions can always run and the pool drains.
 
-A transaction's identifier is the digest of its intent with the first four bytes replaced by `expires` in big-endian order. Identifiers therefore sort by age, and a database that indexes receipts by them adds new entries near the end. Approvals and proofs commit to the whole digest.
+A transaction's identifier is the digest of its intent with the first four bytes replaced by `expires` in big-endian order, or by 2^32 − 1 if `expires` is larger. Identifiers therefore sort by age, and a database that indexes receipts by them adds new entries near the end. Approvals and proofs commit to the whole digest.
 
 A transaction does not name a parent block or state root. A wallet can sign offline and submit to any node until expiry. The nonce prevents replay, and the chain identifier prevents replay on another network.
 

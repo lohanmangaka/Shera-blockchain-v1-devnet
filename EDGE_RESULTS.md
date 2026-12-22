@@ -20,7 +20,7 @@ The runs in the next section stored few receipts, which hid a cost. The database
 
 [Three ARM64 runners](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/actions/runs/51016818230) measured the two smaller sizes and three more measured a million accounts. Each ran every version on one core. Times are medians, with the range over all machines and blocks in brackets. Disk writes are those of the cached runs. The disks of these machines differ in speed, but on each machine protocol 5 replayed the blocks with 100,000 or a million accounts 2.4 to 5.2 times as fast as main.
 
-At a million accounts, the disk reads of an uncached block fell from 58 MB to 12 MB. A node computes the hashes of both trees when it starts. That now takes 2.3 s (2.1–2.5) uncached and 0.74 s cached, against 2.5 s (2.5–3.0) and 1.6 s. Buckets of 32 entries instead of 16 used 17 MB for the hashes instead of 32 MB, but replay was no faster, at 0.11 s and 0.74 s.
+At a million accounts, the disk reads of an uncached block fell from 58 MB to 12 MB. A node computes the hashes of both trees when it starts. That now takes 2.3 s (2.1–2.5) uncached and 0.74 s cached, against 2.5 s (2.5–3.0) and 1.6 s. Buckets of 32 entries instead of 16 used 17 MB for the hashes instead of 32 MB, but on the same machine they replayed a block about 6% slower, averaged over this run and two earlier ones.
 
 Any receipt takes one search of the index to find. With an empty page cache, the receipts of the latest block took 5 µs each instead of 379 µs. Old ones took 370 µs instead of 373 µs, and unknown ones 208 µs instead of 308 µs.
 

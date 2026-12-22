@@ -184,6 +184,7 @@ pub fn synchronize(ledger: &mut Ledger, client: &Agent, peer: &str) -> Result<He
 /// This waits out dropped connections. If it still fails, another call with
 /// the same database continues where it stopped, with this peer or another.
 pub fn snapshot(path: &Path, mut light: LightClient, client: &Agent, peer: &str) -> Result<Header> {
+    light.handoffs = Some(Vec::new());
     patiently(|| light.update_bounded(client, peer, MAX_HANDOFFS))?;
     ensure!(
         light.last.is_some(),
@@ -222,7 +223,8 @@ pub fn snapshot(path: &Path, mut light: LightClient, client: &Agent, peer: &str)
         );
     }
     let last = light.last.as_ref().context("missing certificate")?;
-    import.adopt(last, &light.committee)?;
+    let handoffs = light.handoffs.as_deref().unwrap_or_default();
+    import.adopt(last, &light.committee, handoffs)?;
     Ok(light.header)
 }
 /// Fetch a reply that comes with the peer's head, and follow the peer to
@@ -2336,7 +2338,8 @@ mod tests {
             chain::{Action, Kind, Receipt, VERSION, Validator},
             ledger::BatchOptions,
             merkle::Space,
-            types::{Amount, NATIVE, SUPPLY, address},
+            staking::{StakeRules, possession_message},
+            types::{Amount, NATIVE, SUPPLY, UNIT, address},
         };
         use std::sync::atomic::{AtomicBool, Ordering};
         const CELLS: u64 = 640;
@@ -2376,7 +2379,11 @@ mod tests {
             chain_id: "join".into(),
             timestamp: 1_700_000_000,
             block_millis: 0,
-            staking: None,
+            staking: Some(StakeRules {
+                epoch_blocks: 2,
+                minimum_bond: Amount(UNIT),
+                withdrawal_delay_ms: u64::MAX,
+            }),
             validators: vec![Validator::new(key.verifying_key().clone(), 1)],
             allocations: BTreeMap::from([(address(public(&key)), Amount(SUPPLY))]),
             maintenance: Id::default(),
@@ -2395,6 +2402,16 @@ mod tests {
             cells.map(|cell| write(contract, cell, 1)).collect(),
         );
         let checkpoint = source.light_checkpoint().unwrap();
+        let start = checkpoint.header.height;
+        // Raises the validator's power, which the next epoch hands off.
+        let owner = address(public(&key));
+        let possession = possession_message(source.id(), owner, public(&key), None);
+        let bond = || Action::Bond {
+            validator_key: key.verifying_key().clone(),
+            amount: Amount(UNIT),
+            possession: key.sign(possession),
+            peer: None,
+        };
 
         // The source finalizes a block before it returns a page. It starts out
         // lying about what those blocks changed. Later it cuts three replies
@@ -2449,7 +2466,8 @@ mod tests {
                         let code = format!("SSTORE 0 {blocks}\nHALT\n");
                         let cell = blocks * 224 % CELLS;
                         let update = write(contract, cell, blocks + 1);
-                        seal(&mut source, vec![send, token, deploy(&name, code), update]);
+                        let actions = vec![send, token, deploy(&name, code), update, bond()];
+                        seal(&mut source, actions);
                     }
                     let mut reply = route(&mut source, &cx, &incoming);
                     if let Some(page) = page.filter(|_| !lying) {
@@ -2475,12 +2493,12 @@ mod tests {
                 (pages, changes)
             });
             // What the lying peer returned is of no use.
-            let start = LightClient::new(genesis.clone()).unwrap();
-            let lied = snapshot(&path, start.clone(), &client, &peer);
+            let light = LightClient::new(genesis.clone()).unwrap();
+            let lied = snapshot(&path, light.clone(), &client, &peer);
             let kept = path.exists();
             lying.store(false, Ordering::Relaxed);
             // A refusal ends the attempt. The database is not a ledger yet.
-            let refused = snapshot(&path, start, &client, &peer);
+            let refused = snapshot(&path, light, &client, &peer);
             let opened = [
                 Ledger::open(&path).err(),
                 Ledger::initialize(&path, genesis).err(),
@@ -2511,6 +2529,13 @@ mod tests {
         assert_eq!(joined.head().unwrap(), head);
         assert_eq!(joined.tokens().unwrap(), source.tokens().unwrap());
         assert_eq!(joined.templates().unwrap(), source.templates().unwrap());
+        // It can serve light clients from the checkpoint it started at.
+        let handoffs = |ledger: &Ledger| ledger.handoffs(start, 16).unwrap();
+        assert!(handoffs(&source).len() > 3);
+        assert_eq!(
+            encode(&handoffs(&joined)).unwrap(),
+            encode(&handoffs(&source)).unwrap()
+        );
         for cell in 0..CELLS {
             let value = joined.contract_value(contract, None, cell.into()).unwrap();
             assert_eq!(

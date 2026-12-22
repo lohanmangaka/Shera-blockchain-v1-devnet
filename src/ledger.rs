@@ -669,6 +669,7 @@ impl Ledger {
             header: metadata(&snapshot, "head")?,
             committee: metadata(&snapshot, "committee")?,
             last: None,
+            handoffs: None,
         };
         checkpoint.check_checkpoint()?;
         Ok(checkpoint)
@@ -1698,11 +1699,13 @@ impl Import {
         Ok(())
     }
     /// Start from a certified header whose state this now holds. The caller
-    /// verified the header, for example with a light client from genesis.
+    /// verified it and the committee handoffs that led to it, for example with
+    /// a light client from genesis. Other light clients need those handoffs.
     pub fn adopt(
         mut self,
         certified: &CertifiedHeader,
         committee: &ValidatorSet,
+        handoffs: &[CertifiedHeader],
     ) -> Result<Ledger> {
         let target = &certified.header;
         ensure!(
@@ -1740,6 +1743,11 @@ impl Import {
             Ok(())
         })?;
         tree.finish(&self.nodes)?.apply(&db, None)?;
+        // The last handoff can be the header itself.
+        let earlier = |c: &&CertifiedHeader| c.header.height < target.height;
+        for handoff in handoffs.iter().filter(earlier) {
+            store_certificate(&db, handoff)?;
+        }
         store_certificate(&db, certified)?;
         set_metadata(&db, "head", target)?;
         set_metadata(&db, "committee", committee)?;

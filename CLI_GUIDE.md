@@ -220,7 +220,7 @@ On a staked chain older than its withdrawal delay, a node cannot start from gene
 shera -d phone.db node snapshot --checkpoint recent.json --peer 127.0.0.1:30304
 ```
 
-After it joins, the node keeps every new block. `shera -d phone.db node retain 128` limits that to a window, so the database grows with the state and not with every block.
+After it joins, the node serves light clients that start from the same genesis or checkpoint, or a later one. It keeps every new block. `shera -d phone.db node retain 128` limits that to a window, so the database grows with the state and not with every block.
 
 ### Validators behind carrier NAT
 

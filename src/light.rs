@@ -76,6 +76,9 @@ pub struct LightClient {
     /// The certificate of the header, once this client has applied one.
     #[serde(skip)]
     pub last: Option<CertifiedHeader>,
+    /// The committee handoffs it applied, if a joining node wants to keep them.
+    #[serde(skip)]
+    pub handoffs: Option<Vec<CertifiedHeader>>,
 }
 impl LightClient {
     #[cfg(feature = "node")]
@@ -195,6 +198,11 @@ impl LightClient {
     fn apply(&mut self, next: CertifiedHeader) -> Result<()> {
         self.committee = next.verify_skip(&self.header, &self.genesis, &self.committee)?;
         self.header = next.header.clone();
+        if let Some(handoffs) = &mut self.handoffs
+            && next.next_committee.is_some()
+        {
+            handoffs.push(next.clone());
+        }
         self.last = Some(next);
         Ok(())
     }

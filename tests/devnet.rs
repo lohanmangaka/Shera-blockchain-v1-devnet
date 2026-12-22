@@ -877,7 +877,11 @@ fn stored_blocks_round_trip_reject_corruption_and_refuse_old_schemas() {
     )
     .unwrap();
     assert!(node.block(1).is_err());
-    db.execute("UPDATE receipts SET bytes=x'00'", []).unwrap();
+    db.execute(
+        "UPDATE receipts SET bytes=substr(bytes,1,length(bytes)-1)",
+        [],
+    )
+    .unwrap();
     assert!(node.receipt(receipts[0].hash).is_err());
 
     let old = tmp.path().join("old.db");
@@ -971,7 +975,7 @@ fn snapshot_import_joins_at_a_certified_head_and_follows_new_blocks() {
     // Those pages lead to no certified header, so this is no ledger yet.
     let (head, certified) = latest(&a);
     assert!(!import.matches(&head));
-    assert!(import.adopt(&certified, &committee).is_err());
+    assert!(import.adopt(&certified, &committee, &[]).is_err());
     assert!(Ledger::open(&path).is_err());
     assert!(Ledger::initialize(&path, g.clone()).is_err());
 
@@ -985,7 +989,7 @@ fn snapshot_import_joins_at_a_certified_head_and_follows_new_blocks() {
     assert_eq!(import.through(), 4);
     assert!(import.changes(&head, changes.clone()).is_err());
     assert!(second.changes(&head, changes).is_err());
-    let mut b = import.adopt(&certified, &committee).unwrap();
+    let mut b = import.adopt(&certified, &committee, &[]).unwrap();
     assert_eq!(b.head().unwrap(), head);
     assert_eq!(b.balance(wallet(&alice), "GOLD").unwrap(), 750);
     assert_eq!(

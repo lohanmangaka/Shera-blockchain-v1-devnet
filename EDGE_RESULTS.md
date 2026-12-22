@@ -2,6 +2,31 @@
 
 The sections from December 13, 2026 and earlier predate protocol 4. Rows labeled wallet settlement used the protocol 3 native pool, which protocol 4 removes. Contract pools replace it. The public template rows measured a field template that updated four shared cells without moving tokens.
 
+## December 22, 2026 · state storage with up to a million accounts
+
+Every earlier result on this page used a handful of wallets. These runs first fill the state with idle accounts, each with a native balance, a nonce record and a registered key. They then time full blocks of 936 swaps signed by 936 different wallets. **Before** gave every trie node a row of its own, as in commit `f5e6707`. **After** keeps entries in buckets and the hashes in memory, as in commit `4f9e909`. [PROTOCOL.md](PROTOCOL.md#local-storage) describes the layout.
+
+ARM64 runners in GitHub Actions each measured every size on one core: three machines [before](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/actions/runs/50968288940) and six after, in [two](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/actions/runs/50984971653) [runs](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/actions/runs/50986940644). Times are medians, with the range over all machines and blocks in brackets. These are server cores and a cloud disk, not a phone.
+
+| Accounts | Storage | Replay, cached | Replay, uncached | Disk writes per block | Database |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1,000 | Before | 0.25 s (0.18–0.37) | 0.85 s (0.56–1.19) | 23 MB | 7 MB |
+| 1,000 | After | 0.07 s (0.04–0.07) | 0.25 s (0.16–0.53) | 3 MB | 5 MB |
+| 100,000 | Before | 1.76 s (1.48–2.81) | 9.76 s (8.26–11.73) | 262 MB | 182 MB |
+| 100,000 | After | 0.20 s (0.18–0.71) | 1.02 s (0.83–1.71) | 33 MB | 124 MB |
+| 1,000,000 | Before | 5.00 s (4.50–5.45) | 31.9 s (30.3–36.8) | 607 MB | 1,769 MB |
+| 1,000,000 | After | 0.28 s (0.20–0.44) | 1.55 s (1.25–2.99) | 37 MB | 1,199 MB |
+
+**Cached** runs hold the whole database in the system's page cache. **Uncached** runs empty that cache before each block. Disk writes are those of the cached runs, including SQLite's log.
+
+A block reads 4,689 state entries and changes 3,749 at every size. At a million accounts, the disk reads of an uncached block fell from 1,073 MB to 44 MB. The 936 signatures take 24 ms, so storage is still most of the time. The values a block replaced take 148 KB.
+
+A node now reads every entry when it starts. With a million accounts this took 2.5 s (1.7–3.0) uncached and 1.6 s cached, and added 20 to 30 MB to the process. The whole benchmark process peaked at 67 MB, against 80 to 87 MB before.
+
+The new storage keeps every state root. A [four-validator network](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/blob/f74bf30/scripts/mixed_versions.py) ran two validators on each storage format, so every certificate needed both. In two runs all four agreed on every header, 54 and 46 blocks with 1,813 transactions each, while three validators were killed and restarted. Fresh nodes of each format then replayed the chain from a peer of the other one.
+
+The data for every block is in [`benchmarks/state-storage.csv`](benchmarks/state-storage.csv), and the benchmark is [`src/ledger/scale.rs`](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/blob/f74bf30/src/ledger/scale.rs) on the `bench/state-storage` branch.
+
 ## December 16, 2026 · four validators on simulated phone links
 
 Every earlier result on this page used one validator. These runs put four validators on one GitHub Actions ARM64 runner, each in its own Linux network namespace, behind a link that `tc netem` shapes ([`scripts/net_bench.py`](scripts/net_bench.py)):

@@ -53,7 +53,7 @@ pub const DEFAULT_IDLE_MILLIS: u64 = 60_000;
 const CLOCK_SKEW: u64 = 3_000;
 const HEAD_BYTES: usize = 4096;
 /// Changes a node undoes to prove the state of an older block for a peer,
-/// about four full blocks. The last two heights always work.
+/// about seven full blocks of swaps. The last two heights always work.
 const PROOF_BYTES: usize = 1024 * 1024;
 /// Committee changes a joining node follows between two replies.
 const MAX_HANDOFFS: u64 = 4096;

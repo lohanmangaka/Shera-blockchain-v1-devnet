@@ -2,6 +2,34 @@
 
 The sections from December 13, 2026 and earlier predate protocol 4. Rows labeled wallet settlement used the protocol 3 native pool, which protocol 4 removes. Contract pools replace it. The public template rows measured a field template that updated four shared cells without moving tokens.
 
+## December 22, 2026 · a million receipts, grouped accounts and joining
+
+The runs in the next section stored few receipts, which hid a cost. The database kept receipts in the order of their hashes, so on a long chain each new receipt changed a different part of it. These runs repeat the benchmark with a million old receipts in place, as many as 1,070 full blocks leave. They compare three versions:
+
+- **Main** (`b63bcfc`) is the storage of the next section.
+- **Receipts** (`b81453a`) stores receipts in block order, with an index that is split by age.
+- **Grouped** (`db032bd`, protocol 5) also stores each account's nonce, balances and registered key together, and hashes a branch of the trees in one block instead of three.
+
+| Accounts | Version | Replay, cached | Replay, uncached | Disk writes per block | Database |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1,000 | Main | 0.15 s (0.13–0.25) | 0.78 s (0.67–1.08) | 51 MB | 225 MB |
+| 1,000 | Receipts | 0.07 s (0.06–0.12) | 0.14 s (0.10–0.19) | 2 MB | 200 MB |
+| 1,000 | Grouped | 0.07 s (0.06–0.09) | 0.14 s (0.10–0.45) | 2 MB | 200 MB |
+| 100,000 | Main | 0.51 s (0.26–1.19) | 1.43 s (1.28–2.37) | 78 MB | 343 MB |
+| 100,000 | Receipts | 0.20 s (0.16–0.41) | 1.17 s (0.76–1.56) | 30 MB | 319 MB |
+| 100,000 | Grouped | 0.11 s (0.09–0.47) | 0.45 s (0.33–0.67) | 11 MB | 319 MB |
+| 1,000,000 | Main | 0.37 s (0.29–0.78) | 2.16 s (1.88–3.57) | 79 MB | 1,419 MB |
+| 1,000,000 | Receipts | 0.29 s (0.23–0.48) | 1.62 s (1.31–3.11) | 33 MB | 1,394 MB |
+| 1,000,000 | Grouped | 0.11 s (0.11–0.12) | 0.50 s (0.39–0.71) | 10 MB | 1,394 MB |
+
+[Three ARM64 runners](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/actions/runs/51002411451) measured the two smaller sizes and three more measured a million accounts. Each ran every version on one core. Times are medians, with the range over all machines and blocks in brackets. Disk writes are those of the cached runs.
+
+At a million accounts, the disk reads of an uncached block fell from 59 MB to 12 MB. A node computes the hashes of both trees when it starts. That now takes 1.7 s (1.2–2.4) uncached and 0.76 s cached, against 2.5 s (2.0–2.8) and 1.6 s. Buckets of 32 entries instead of 16 used 17 MB for the hashes instead of 32 MB, but replay was no faster, at 0.12 s and 0.52 s.
+
+The same run joined a chain with a million accounts by snapshot, from a peer on the same machine. The state takes 1.2 GB on disk. The join took 70 s with the grouped version, which stores its progress after every step, and 77 s with main, in one run each. A download that was killed after 35 s took another 31 s to finish. One that lost its connection for 10 s retried four times and took 98 s in total. The joining process used at most 33 MB of memory. At 17 MB per second, it was faster than most phone connections.
+
+The data for every block is in [`benchmarks/edge-storage.csv`](benchmarks/edge-storage.csv), and the benchmark is in [`bench`](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/blob/a51f35c/bench) on the `bench/edge-storage` branch.
+
 ## December 22, 2026 · state storage with up to a million accounts
 
 Every earlier result on this page used a handful of wallets. These runs first fill the state with idle accounts, each with a native balance, a nonce record and a registered key. They then time full blocks of 936 swaps signed by 936 different wallets. **Before** gave every trie node a row of its own, as in commit `f5e6707`. **After** keeps entries in buckets and the hashes in memory, as in commit `4f9e909`. [PROTOCOL.md](PROTOCOL.md#local-storage) describes the layout.

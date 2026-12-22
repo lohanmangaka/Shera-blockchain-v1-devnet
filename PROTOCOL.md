@@ -1,8 +1,8 @@
-# Shera protocol 4
+# Shera protocol 5
 
-The [February 2025 whitepaper](WHITEPAPER.md) records the original design. This document is the protocol 4 specification for this tree. Protocol 3 is available at commit `fb79c18`.
+The [February 2025 whitepaper](WHITEPAPER.md) records the original design. This document is the protocol 5 specification for this tree. Protocol 4 is available at commit `b81453a` and protocol 3 at commit `fb79c18`.
 
-Protocol 4 targets phones and single-board computers as full validators. Validators execute public contracts directly. STARK proofs are used only where an input stays private. The ledger keeps every balance as a checked `u128`. Contracts decide amounts, and the ledger moves the tokens.
+Shera targets phones and single-board computers as full validators. Validators execute public contracts directly. STARK proofs are used only where an input stays private. The ledger keeps every balance as a checked `u128`. Contracts decide amounts, and the ledger moves the tokens.
 
 | Area | Status |
 | --- | --- |
@@ -12,7 +12,8 @@ Protocol 4 targets phones and single-board computers as full validators. Validat
 | Failed calls included and charged | Implemented |
 | Calls between contracts | Implemented |
 | Header skipping for light clients, adaptive rounds, canonical wire | Implemented |
-| State in buckets, bounded history, snapshot sync, relays for validators behind NAT | Implemented |
+| State in buckets, bounded history, snapshot sync that resumes, relays for validators behind NAT | Implemented |
+| Each account's entries stored together | Implemented |
 | Gas measured on an ARM64 phone | 30 million target, 22,000 extra per ML-DSA-44 signature, see EDGE_RESULTS.md |
 | Smaller private-call proofs | Implemented |
 | Contracts read private template cells | Implemented |
@@ -43,6 +44,14 @@ A proposal needs prevotes from more than two thirds of voting power, and a preco
 A proposer with no pending transaction and no lock waits for an idle interval, 60 seconds by default, before it finalizes an empty heartbeat block. Staking epochs therefore advance on an idle chain without a header every slot.
 
 A node sends the transactions that enter its pending pool from clients or a local wallet into relay trees. Each batch has its own tree: the origin comes first, the other committee members follow in the order of a hash of the batch and their key, and member i passes the batch to members 4i+1 to 4i+4. No validator sends a batch more than four times, wherever clients submit, and a batch reaches a 16-member committee in two hops. A member that cannot be reached is skipped, and its children receive the batch directly. The origin retries a member that missed its batch after a delay that doubles up to 30 seconds, and offers again, after a second, what a member's full pool refused. `node serve --relay-fanout` sets a node's fan-out. A proposer takes pending transactions in order of their depth in each sender's queue, so a sender's nonces run in order even when gossip delivered them out of order. It first sends anything still queued, then sends its proposal with the block's transactions replaced by their intent identifiers. Each validator rebuilds the block from its own pending pool. A validator that lacks a transaction, or holds a different copy of one, answers with the missing positions and receives just those. Votes name the cached proposal, so each validator receives each transaction about once.
+
+## State trees
+
+A header commits two trees, the state and the registry of templates and contracts. Each is a path-compressed binary Merkle trie over 32-byte keys, read from the highest bit of the first byte. An empty tree has the zero root. An entry hashes as `BLAKE3-derive-key("Shera v5 trie leaf")` over its key and its value. A branch at bit *d* hashes as `BLAKE3-derive-key("Shera v5 trie branch d")` over its two children, with *d* in decimal. The children fill one 64-byte block. A branch exists only where the keys below it differ, so the root of a tree with one entry is that entry's hash.
+
+The key of a state entry is a hash of what identifies it. The entries that hold an account's nonce and policy, its balances and its registered public key share the first three bytes of their keys. A node that keeps neighbouring keys together then finds most of an account in one place. Those bytes come from a hash of the address, and a balance is identified by the number the chain gave its asset, not by the symbol its issuer chose. Contract storage and template cells do not join an account's group, because callers choose their keys.
+
+Nobody can choose a grouped key directly. Whoever wants to crowd one place has to search for addresses whose entries land there. Each such entry takes about 2^62 hashes, divided by the number of assets, because one account can hold them all. Crowding makes a node slower at that place and has no other effect. The other 29 bytes of a grouped key are a hash as well, so a collision between two keys takes at least 2^116 attempts.
 
 ## Transactions
 
@@ -221,15 +230,15 @@ Nodes exchange canonical bodies with the media type `application/x-shera`, about
 
 A validator behind carrier NAT cannot accept connections. It announces a relay hub's address, logs in by signing a fresh timestamp with its consensus key and keeps an outbound long poll open to the hub. Committee members and bonded candidates can log in. Requests for a committee member carry its key in an `x-shera-validator` header. The hub passes them through the matching poll and returns the answer. Consensus messages carry their own signatures, so a hub can delay them but cannot forge them.
 
-A new node can join at a peer's latest certified header instead of replaying every block. It verifies the header with a light client from genesis and downloads the state and registry entries in pages of about 256 KiB. Each page comes with the hashes beside its key range and must match a certified header's root before the node stores it. The chain keeps moving during the download, so the node also asks what the newer blocks changed. It starts only once both trees have the roots of the latest header it verified, and a failed download stores nothing. It builds the token and template listings from the verified entries. Elections read validator bonds from a sorted index in state, so the snapshot carries everything consensus needs.
+A new node can join at a peer's latest certified header instead of replaying every block. It verifies the header with a light client, from genesis or from a checkpoint that its operator trusts, and downloads the state and registry entries in pages of about 256 KiB. Each page comes with the hashes beside its key range and must match a certified header's root before the node stores it. The chain keeps moving during the download, so the node also asks what the newer blocks changed. When the connection fails, it repeats the request for about four minutes. It stores its position with every step, so a download that stops continues there. The node starts only once both trees have the roots of the latest header it verified. If they do not, it deletes the download. It builds the token and template listings from the verified entries. Elections read validator bonds from a sorted index in state, so the snapshot carries everything consensus needs. The node has no certificates from before it joined, so a light client that starts from an older header needs another peer.
 
 ## Local storage
 
-SQLite in WAL mode stores the state, certified headers, block bodies, receipts, pending transactions, votes, proposals and locks. Bodies and receipts use the canonical encoding. Votes, proposals and locks are deleted at finality.
+SQLite in WAL mode stores the state, certified headers, block bodies, receipts, pending transactions, votes, proposals and locks. Bodies and receipts use the canonical encoding. Votes, proposals and locks are deleted at finality. Receipts are stored in block order. The index that finds one by its transaction is split into parts of 32,768 receipts, so a block adds to the newest part and leaves older ones alone.
 
 The state and registry entries at the head sit in buckets. One row holds up to 16 entries that share a key prefix, and a value over 64 bytes has a row of its own. The hashes above the buckets stay in memory. A node computes them from every entry when it starts, checks them against its head's roots and then updates only the paths a block changes. Each block also stores the values it replaced. Undoing them gives the trees of an older height for Merkle paths, and they list what changed for a joining node. This layout is local. It does not change a header, a root or a proof.
 
-A node can keep only a window of recent bodies and receipts, set at genesis. Such a node also deletes older certificates that do not hand off the committee, and the replaced values of blocks that are older than both the window and 1,024 heights. Paths and receipts from before then need an archive peer.
+A node can keep only a window of recent bodies and receipts. Its operator can set the window at any height. Such a node also deletes older certificates that do not hand off the committee, and the replaced values of blocks that are older than both the window and 1,024 heights. Paths and receipts from before then need an archive peer.
 
 ## Age presentations
 

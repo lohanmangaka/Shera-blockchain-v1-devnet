@@ -37,8 +37,8 @@ pub(crate) fn branch(depth: u8, left: Id, right: Id) -> Id {
 /// Leading bytes that the keys of one account share. Buckets hold neighbouring
 /// keys, so a node reads and writes an account's entries together.
 const GROUP: usize = 3;
-/// Move a key next to an account. The shared bytes are a hash too. Whoever
-/// picks addresses therefore cannot fill one bucket with their entries.
+/// Move a key next to an account. The shared bytes are a hash too, so nobody
+/// can crowd one bucket without a long search for addresses.
 fn beside(a: Id, mut key: Id) -> Id {
     key.0[..GROUP].copy_from_slice(&account_key(a).0[..GROUP]);
     key

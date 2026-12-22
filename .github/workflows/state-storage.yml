@@ -1,0 +1,118 @@
+name: Shera state storage
+# The bucket storage against the storage on main: one committee that mixes
+# both builds, then block replay with 1,000, 100,000 and 1 million accounts.
+on:
+  push:
+    branches: [bench/state-storage]
+    paths: ['src/**', 'scripts/**', '.github/workflows/state-storage.yml', 'Cargo.*']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache/restore@v4
+        with:
+          key: state-storage-1-${{ github.sha }}
+          restore-keys: state-storage-1-
+          path: target/release
+      - name: Build one test binary for every measurement
+        shell: bash
+        run: |
+          cargo test --release --locked --lib --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .executable != null) | .executable' > built
+          test "$(wc -l < built)" = 1
+          cp "$(cat built)" large-state
+      - uses: actions/upload-artifact@v4
+        with:
+          name: large-state
+          path: large-state
+          if-no-files-found: error
+      - name: Build the node
+        run: cargo build --release --locked --bin shera && cp target/release/shera shera-new
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shera-new
+          path: shera-new
+          if-no-files-found: error
+      - uses: actions/cache/save@v4
+        with:
+          key: state-storage-1-${{ github.sha }}
+          path: target/release
+  build-old:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f5e6707
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          key: state-storage-old-f5e6707
+          path: target/release
+      - run: cargo build --release --locked --bin shera && cp target/release/shera shera-old
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shera-old
+          path: shera-old
+          if-no-files-found: error
+  lint:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --lib --tests -- -D warnings
+  mixed:
+    needs: [build, build-old]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shera-*
+          merge-multiple: true
+      - run: chmod +x shera-new shera-old && python3 scripts/mixed_versions.py shera-new shera-old
+  measure:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [1, 2, 3]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: large-state
+      - name: Measure every size on this machine
+        shell: bash
+        run: |
+          chmod +x large-state
+          cpu=$(python3 -c 'import os;print(min(os.sched_getaffinity(0)))')
+          run() { "${@:2}" ./large-state --exact "$1" --ignored --nocapture --test-threads=1; }
+          { lscpu | grep -E 'Model name|^CPU\(s\)'; df -h .; free -m; } | tee machine.txt
+          for accounts in 1000 100000 1000000; do
+            export SHERA_ACCOUNTS=$accounts SHERA_SCALE_DIR=$PWD/state
+            mkdir state
+            run ledger::scale::prepare
+            run ledger::scale::measure taskset -c "$cpu"
+            rm -r state
+          done | tee results.txt
+          # A misspelled test name would otherwise pass without measuring anything.
+          test "$(grep -c 'SCALE {' results.txt)" = 45
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.trial }}
+          path: '*.txt'

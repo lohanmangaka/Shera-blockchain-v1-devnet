@@ -29,6 +29,9 @@ use crate::{
     types::{Amount, GWEI, Id, NATIVE, UNIT, address, decode, encode, hash, public},
 };
 
+#[cfg(test)]
+mod scale;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS blocks (height INTEGER PRIMARY KEY, bytes BLOB NOT NULL);

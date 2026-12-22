@@ -41,9 +41,9 @@ use ureq::Agent;
 use crate::{
     auth::{PublicKey, Signature, SigningKey},
     chain::{
-        Approval, Block, CertifiedHeader, Genesis, Header, LockedBlock, MAX_BLOCK_BYTES,
-        MAX_BLOCK_TXS, MAX_CERT_BYTES, MAX_TX_BYTES, Phase, PrecommitRequest, PrevoteCertificate,
-        RoundProposal, SignedTx, ValidatorSet, encoded_len, vote_message,
+        Approval, Block, Genesis, Header, LockedBlock, MAX_BLOCK_BYTES, MAX_BLOCK_TXS,
+        MAX_CERT_BYTES, MAX_TX_BYTES, Phase, PrecommitRequest, PrevoteCertificate, RoundProposal,
+        SignedTx, ValidatorSet, encoded_len, vote_message,
     },
     ledger::{Import, Ledger},
     merkle::{HISTORY, StateChanges, StatePage},

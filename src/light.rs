@@ -85,14 +85,21 @@ impl LightClient {
     }
     /// Advance to the peer's head, applying at most `max_handoffs` committee changes.
     pub fn update_bounded(&mut self, client: &Agent, peer: &str, max_handoffs: u64) -> Result<()> {
-        self.sync(client, peer, max_handoffs, false)
+        self.sync(client, peer, max_handoffs, false).map(drop)
     }
     /// Try one bounded request within an epoch. Older peers and epoch
     /// crossings use the standard committee handoff path.
     pub fn update_compact(&mut self, client: &Agent, peer: &str, max_handoffs: u64) -> Result<()> {
-        self.sync(client, peer, max_handoffs, true)
+        self.sync(client, peer, max_handoffs, true).map(drop)
     }
-    fn sync(&mut self, client: &Agent, peer: &str, max_handoffs: u64, compact: bool) -> Result<()> {
+    /// Follow a peer to its head. Returns the last certificate applied.
+    pub(crate) fn sync(
+        &mut self,
+        client: &Agent,
+        peer: &str,
+        max_handoffs: u64,
+        compact: bool,
+    ) -> Result<Option<CertifiedHeader>> {
         self.check_checkpoint()?;
         if let Some(rules) = &self.genesis.staking {
             let now = std::time::SystemTime::now()
@@ -134,10 +141,21 @@ impl LightClient {
         } else {
             fetch(client, peer, "head", 4096)?
         };
+        self.reach(client, peer, &remote, max_handoffs)
+    }
+    /// Follow a peer to a header it returned. Returns the last certificate applied.
+    pub(crate) fn reach(
+        &mut self,
+        client: &Agent,
+        peer: &str,
+        remote: &Header,
+        max_handoffs: u64,
+    ) -> Result<Option<CertifiedHeader>> {
         ensure!(
             remote.genesis == self.genesis.id()?,
             "peer has a different genesis"
         );
+        let mut last = None;
         let mut applied = 0;
         while self.header.height < remote.height {
             let page: Vec<CertifiedHeader> = fetch(
@@ -158,7 +176,7 @@ impl LightClient {
                     applied < max_handoffs,
                     "more than {max_handoffs} committee handoffs to apply"
                 );
-                self.apply(next)?;
+                last = self.apply(next)?;
                 applied += 1;
             }
         }
@@ -169,18 +187,18 @@ impl LightClient {
                 &format!("header/{}", remote.height),
                 MAX_HEADER_BYTES,
             )?;
-            ensure!(latest.header == remote, "peer reported a conflicting tip");
-            self.apply(latest)?;
+            ensure!(latest.header == *remote, "peer reported a conflicting tip");
+            last = self.apply(latest)?;
         }
         if self.header.height == remote.height {
-            ensure!(self.header == remote, "peer reported a conflicting tip");
+            ensure!(self.header == *remote, "peer reported a conflicting tip");
         }
-        Ok(())
+        Ok(last)
     }
-    fn apply(&mut self, next: CertifiedHeader) -> Result<()> {
+    fn apply(&mut self, next: CertifiedHeader) -> Result<Option<CertifiedHeader>> {
         self.committee = next.verify_skip(&self.header, &self.genesis, &self.committee)?;
-        self.header = next.header;
-        Ok(())
+        self.header = next.header.clone();
+        Ok(Some(next))
     }
     pub fn check_checkpoint(&self) -> Result<()> {
         self.genesis.validate()?;

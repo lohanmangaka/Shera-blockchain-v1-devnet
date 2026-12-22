@@ -42,10 +42,10 @@ use crate::{
     chain::{
         Approval, Block, CertifiedHeader, Genesis, Header, LockedBlock, MAX_BLOCK_BYTES,
         MAX_BLOCK_TXS, MAX_CERT_BYTES, MAX_TX_BYTES, Phase, PrecommitRequest, PrevoteCertificate,
-        RoundProposal, SignedTx, Template, Token, ValidatorSet, encoded_len, vote_message,
+        RoundProposal, SignedTx, ValidatorSet, encoded_len, vote_message,
     },
     ledger::Ledger,
-    merkle::{IMPORT_BATCH, NodeRecord},
+    merkle::{HISTORY, StateChanges, StatePage},
     types::{Id, decode, encode, hash, public},
 };
 
@@ -54,6 +54,11 @@ const MAX_PEERS: usize = 32;
 pub const DEFAULT_IDLE_MILLIS: u64 = 60_000;
 const CLOCK_SKEW: u64 = 3_000;
 const HEAD_BYTES: usize = 4096;
+/// Changes a node undoes to prove the state of an older block for a peer,
+/// about four full blocks. The last two heights always work.
+const PROOF_BYTES: usize = 1024 * 1024;
+/// Committee changes a joining node follows between two replies.
+const MAX_HANDOFFS: u64 = 4096;
 /// Names the committee member a request is for, so one hub can serve several.
 const VALIDATOR_HEADER: &str = "x-shera-validator";
 const MAX_RELAY_SESSIONS: usize = 16;
@@ -166,30 +171,52 @@ pub fn synchronize(ledger: &mut Ledger, client: &Agent, peer: &str) -> Result<He
     synchronize_to(ledger, client, &peer, target)
 }
 /// Join a chain at a peer's latest certified header instead of replaying
-/// every block. A light client verifies the header from genesis through the
-/// committee handoffs. Every downloaded trie node is checked against the
-/// header's roots. The new node then follows later blocks as usual.
+/// every block. A light client verifies the headers from genesis through the
+/// committee handoffs. The peer finalizes more blocks during the download, so
+/// the new node also asks what those changed, until its state is the one a
+/// certified header commits. It then follows later blocks as usual.
 pub fn snapshot(path: &Path, genesis: Genesis, client: &Agent, peer: &str) -> Result<Header> {
     let mut light = LightClient::new(genesis.clone())?;
-    light.update(client, peer)?;
-    let target = light.header.clone();
-    ensure!(target.height > 0, "the peer has no blocks to start from");
-    let certified: CertifiedHeader = fetch(
-        client,
-        peer,
-        &format!("header/{}", target.height),
-        MAX_HEADER_BYTES,
-    )?;
-    ensure!(
-        certified.header == target,
-        "peer changed its certified head"
-    );
+    let mut last = light
+        .sync(client, peer, MAX_HANDOFFS, false)?
+        .context("the peer has no blocks to start from")?;
     let mut ledger = Ledger::initialize(path, genesis)?;
-    ledger.import_state(&target, |ids| send(client, peer, "nodes", &ids))?;
-    let tokens: Vec<Token> = fetch(client, peer, "tokens", MAX_ROUND_BYTES)?;
-    let templates: Vec<Template> = fetch(client, peer, "templates", MAX_ROUND_BYTES)?;
-    ledger.adopt(&certified, &light.committee, &tokens, &templates)?;
-    Ok(target)
+    let mut import = ledger.import(light.header.height)?;
+    loop {
+        let behind = light.header.height - import.through();
+        match import.wanted() {
+            // Catch up well before the peer forgets the oldest changes.
+            Some((space, start)) if behind < HISTORY / 4 => {
+                let path = format!("pages/{space}/{start}");
+                let page: StatePage = certified(client, peer, &path, &mut light, &mut last)?;
+                import.page(&light.header, page)?;
+            }
+            None if behind == 0 => break,
+            _ => {
+                let path = format!("changes/{}", import.through());
+                let changes: StateChanges = certified(client, peer, &path, &mut light, &mut last)?;
+                import.changes(&light.header, changes)?;
+            }
+        }
+    }
+    import.adopt(&last, &light.committee)?;
+    Ok(light.header)
+}
+/// Fetch a reply that comes with the peer's head, and follow the peer to
+/// that head. `last` is the certificate of the light client's header.
+fn certified<T: DeserializeOwned>(
+    client: &Agent,
+    peer: &str,
+    path: &str,
+    light: &mut LightClient,
+    last: &mut CertifiedHeader,
+) -> Result<T> {
+    let (head, reply): (Header, T) = fetch(client, peer, path, MAX_ROUND_BYTES)?;
+    if let Some(next) = light.reach(client, peer, &head, MAX_HANDOFFS)? {
+        *last = next;
+    }
+    ensure!(light.header == head, "peer went back to an earlier block");
+    Ok(reply)
 }
 fn synchronize_to(
     ledger: &mut Ledger,
@@ -1219,7 +1246,6 @@ fn body_limit(url: &str) -> usize {
         "vote" => MAX_CERT_BYTES,
         "precommit-ref" | "commit-ref" => MAX_CERT_BYTES,
         "receipts" => 40 * MAX_BLOCK_TXS,
-        "nodes" => 40 * IMPORT_BATCH,
         _ => 0,
     }
 }
@@ -1290,11 +1316,10 @@ fn route(ledger: &mut Ledger, cx: &Serving<'_>, r: &Incoming) -> Result<Vec<u8>>
         (false, ["", "v1", "handoffs", after, count]) => {
             out.body(ledger.handoffs(after.parse()?, count.parse()?)?)
         }
-        (true, ["", "v1", "nodes"]) => {
-            let ids: Vec<Id> = r.parse()?;
-            let records: Vec<Option<NodeRecord>> = ledger.trie_records(&ids)?;
-            out.body(records)
+        (false, ["", "v1", "pages", space, start]) => {
+            out.body(ledger.page(space.parse()?, start.parse()?)?)
         }
+        (false, ["", "v1", "changes", after]) => out.body(ledger.changes(after.parse()?)?),
         (false, ["", "v1", "tokens"]) => out.body(ledger.tokens()?),
         (false, ["", "v1", "templates"]) => out.body(ledger.templates()?),
         (true, ["", "v1", "receipts"]) => {
@@ -1303,7 +1328,8 @@ fn route(ledger: &mut Ledger, cx: &Serving<'_>, r: &Incoming) -> Result<Vec<u8>>
         }
         (false, ["", "v1", "receipt", hash]) => out.body(ledger.receipt(hash.parse()?)?),
         (false, ["", "v1", kind @ ("state" | "registry"), h, key]) => {
-            out.body(ledger.path(h.parse()?, key.parse()?, *kind == "registry")?)
+            let registry = *kind == "registry";
+            out.body(ledger.path_within(h.parse()?, key.parse()?, registry, PROOF_BYTES)?)
         }
         (false, ["", "v1", "pending"]) => out.body(ledger.pending()?),
         (true, ["", "v1", "submit"]) => {
@@ -1791,6 +1817,8 @@ pub fn serve(
         ensure!(key.is_some(), "only a validator receives relayed traffic");
     }
     let mut ledger = Ledger::open(db)?;
+    // Peers wait five seconds for a reply, and reading a large state can take longer.
+    ledger.load_index()?;
     // Each relayed request and each held poll occupies a worker.
     let threads = if relay.hub { 24 } else { 4 };
     let workers = (0..threads)
@@ -1849,9 +1877,6 @@ pub fn serve(
             }
         } else {
             last_error = None;
-        }
-        if let Err(e) = ledger.maintain() {
-            eprintln!("state pruning: {e:#}");
         }
         let poll = Duration::from_millis((ledger.genesis().block_millis / 4).clamp(25, 250));
         if isolated {
@@ -2276,5 +2301,144 @@ mod tests {
         assert_eq!(reply.body, vec![1, 2, 3]);
         assert!(hub.forward(Id([7; 32]), request).is_err());
         assert!(hub.poll(Id([8; 32])).is_err());
+    }
+
+    #[test]
+    fn a_node_joins_while_the_chain_moves_on() {
+        use crate::{
+            chain::{Action, Kind, Receipt, VERSION, Validator},
+            ledger::BatchOptions,
+            types::{Amount, NATIVE, SUPPLY, address},
+        };
+        const CELLS: u64 = 640;
+        // Writes its second argument to 32 cells, starting at the first.
+        let fill = format!(
+            "LOAD r0 arg0\n{}HALT\n",
+            "SSTORE r0 arg1\nADD r0 r0 1\n".repeat(32)
+        );
+        let deploy = |name: &str, source: String| Action::Deploy {
+            name: name.into(),
+            version: 1,
+            kind: Kind::Contract,
+            source,
+        };
+        let write = |contract: Id, cell: u64, value: u64| Action::Invoke {
+            contract,
+            args: vec![Amount(cell.into()), Amount(value.into())],
+            accounts: Vec::new(),
+            deposits: Vec::new(),
+        };
+        let key = SigningKey::from_seed(&[1; 32]);
+        let seal = |ledger: &mut Ledger, actions: Vec<Action>| {
+            let actions = actions.into_iter().map(|a| (0, a, 2_000_000)).collect();
+            let options = BatchOptions {
+                lifetime: 8,
+                limit: MAX_BLOCK_TXS,
+                fee_cap: None,
+            };
+            let signers = std::slice::from_ref(&key);
+            let transactions = ledger.sign_actions(signers, actions, options).unwrap();
+            let (block, receipts) = ledger.seal(&key, transactions).unwrap();
+            assert!(receipts.iter().all(Receipt::succeeded));
+            (block, receipts)
+        };
+        let genesis = Genesis {
+            protocol: VERSION,
+            chain_id: "join".into(),
+            timestamp: 1_700_000_000,
+            block_millis: 0,
+            staking: None,
+            validators: vec![Validator::new(key.verifying_key().clone(), 1)],
+            allocations: BTreeMap::from([(address(public(&key)), Amount(SUPPLY))]),
+            maintenance: Id::default(),
+            faucet: None,
+            faucet_limit: Amount(0),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let mut source =
+            Ledger::initialize(&tmp.path().join("source.db"), genesis.clone()).unwrap();
+        source.retain_blocks(2).unwrap();
+        let (_, receipts) = seal(&mut source, vec![deploy("fill", fill)]);
+        let contract = receipts[0].output.unwrap();
+        let cells = (0..CELLS).step_by(32);
+        seal(
+            &mut source,
+            cells.map(|cell| write(contract, cell, 1)).collect(),
+        );
+
+        // The source finalizes a block before it returns each page.
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let peer = server.server_addr().to_string();
+        let path = tmp.path().join("joined.db");
+        let (head, asked) = thread::scope(|scope| {
+            let serving = scope.spawn(|| {
+                let shared = Shared {
+                    cache: ProposalCache::default(),
+                    gossip: Gossip::new(DEFAULT_RELAY_FANOUT),
+                    votes: VoteBook::default(),
+                };
+                let cx = Serving {
+                    key: None,
+                    cache: &shared.cache,
+                    wake: None,
+                    hub: None,
+                    gossip: &shared.gossip,
+                    votes: &shared.votes,
+                };
+                let (mut pages, mut changes) = (0u64, 0u64);
+                for mut request in server.incoming_requests() {
+                    let incoming = Incoming::read(&mut request).unwrap();
+                    changes += u64::from(incoming.url.starts_with("/v1/changes/"));
+                    if incoming.url.starts_with("/v1/pages/") {
+                        pages += 1;
+                        let send = Action::Send {
+                            to: hash("Shera test recipient", &[&pages.to_le_bytes()]),
+                            symbol: NATIVE.into(),
+                            amount: Amount(pages.into()),
+                        };
+                        let token = Action::CreateToken {
+                            name: "Token".into(),
+                            symbol: format!("T{pages}"),
+                            decimals: 0,
+                            supply: Amount(1),
+                        };
+                        let name = format!("one{pages}");
+                        let code = format!("SSTORE 0 {pages}\nHALT\n");
+                        let cell = pages * 224 % CELLS;
+                        let update = write(contract, cell, pages + 1);
+                        seal(&mut source, vec![send, token, deploy(&name, code), update]);
+                    }
+                    match route(&mut source, &cx, &incoming) {
+                        Ok(body) => respond(request, 200, incoming.accept, body),
+                        Err(e) => respond(request, 400, false, error_body(&e)),
+                    }
+                }
+                (pages, changes)
+            });
+            let head = snapshot(&path, genesis, &agent(), &peer);
+            server.unblock();
+            (head.unwrap(), serving.join().unwrap())
+        });
+        assert!(asked.0 > 8 && asked.1 > 3, "{asked:?} pages and changes");
+        assert_eq!(head, source.head().unwrap());
+
+        let mut joined = Ledger::open(&path).unwrap();
+        assert_eq!(joined.head().unwrap(), head);
+        assert_eq!(joined.tokens().unwrap(), source.tokens().unwrap());
+        assert_eq!(joined.templates().unwrap(), source.templates().unwrap());
+        for cell in 0..CELLS {
+            let value = joined.contract_value(contract, None, cell.into()).unwrap();
+            assert_eq!(
+                value,
+                source.contract_value(contract, None, cell.into()).unwrap()
+            );
+        }
+        let (block, _) = seal(&mut source, vec![write(contract, 0, 7)]);
+        joined.accept(&block).unwrap();
+        assert_eq!(joined.contract_value(contract, None, 0).unwrap(), 7);
+
+        // A node with a body window forgets changes that no reader needs.
+        assert!(source.changes(block.header.height - HISTORY).is_ok());
+        assert!(source.changes(block.header.height - HISTORY - 1).is_err());
     }
 }

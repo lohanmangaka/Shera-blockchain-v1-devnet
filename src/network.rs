@@ -17,8 +17,11 @@
 //! them through that poll. Consensus messages carry their own signatures,
 //! so a hub can delay them but cannot forge them.
 pub use crate::light::LightClient;
-use crate::transport::{CANONICAL, MAX_ROUND_BYTES, fetch, json_limit, read_canonical, url};
-pub use crate::transport::{agent, get, post, send};
+use crate::transport::{
+    CANONICAL, MAX_ROUND_BYTES, accepted, agent_within, fetch, json_limit, patiently,
+    read_canonical, url,
+};
+pub use crate::transport::{agent, download_agent, get, post, send};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     io::Read,
@@ -38,11 +41,11 @@ use ureq::Agent;
 use crate::{
     auth::{PublicKey, Signature, SigningKey},
     chain::{
-        Approval, Block, CertifiedHeader, Genesis, Header, LockedBlock, MAX_BLOCK_BYTES,
-        MAX_BLOCK_TXS, MAX_CERT_BYTES, MAX_TX_BYTES, Phase, PrecommitRequest, PrevoteCertificate,
-        RoundProposal, SignedTx, ValidatorSet, encoded_len, vote_message,
+        Approval, Block, Genesis, Header, LockedBlock, MAX_BLOCK_BYTES, MAX_BLOCK_TXS,
+        MAX_CERT_BYTES, MAX_TX_BYTES, Phase, PrecommitRequest, PrevoteCertificate, RoundProposal,
+        SignedTx, ValidatorSet, encoded_len, vote_message,
     },
-    ledger::Ledger,
+    ledger::{Import, Ledger},
     merkle::{HISTORY, StateChanges, StatePage},
     types::{Id, decode, encode, hash, public},
 };
@@ -144,7 +147,7 @@ impl Peer {
         if let Some(v) = self.validator {
             request = request.header(VALIDATOR_HEADER, v.to_string());
         }
-        read_canonical(request.call()?.into_body().into_reader(), max)
+        read_canonical(accepted(request.call()?)?, max)
     }
     fn send<T: DeserializeOwned>(&self, client: &Agent, path: &str, data: &[u8]) -> Result<T> {
         let mut request = client
@@ -159,68 +162,101 @@ impl Peer {
             "commit" | "commit-ref" => 128,
             _ => MAX_ROUND_BYTES,
         };
-        read_canonical(request.send(data)?.into_body().into_reader(), limit)
+        read_canonical(accepted(request.send(data)?)?, limit)
     }
 }
 
+/// Follow a peer to its head block by block, through dropped connections.
 pub fn synchronize(ledger: &mut Ledger, client: &Agent, peer: &str) -> Result<Header> {
     let peer = Peer::plain(peer);
-    let target: Header = peer.fetch(client, "head", HEAD_BYTES)?;
-    synchronize_to(ledger, client, &peer, target)
+    let target: Header = patiently(|| peer.fetch(client, "head", HEAD_BYTES))?;
+    replay(ledger, target, |path| {
+        patiently(|| peer.fetch(client, path, MAX_ROUND_BYTES))
+    })
 }
 /// Join a chain at a peer's latest certified header instead of replaying
-/// every block. A light client verifies the headers from genesis through the
-/// committee handoffs. The peer finalizes more blocks during the download, so
-/// the new node also asks what those changed, until its state is the one a
-/// certified header commits. It then follows later blocks as usual.
-pub fn snapshot(path: &Path, genesis: Genesis, client: &Agent, peer: &str) -> Result<Header> {
-    let mut light = LightClient::new(genesis.clone())?;
-    let mut last = light
-        .sync(client, peer, MAX_HANDOFFS, false)?
-        .context("the peer has no blocks to start from")?;
-    let mut ledger = Ledger::initialize(path, genesis)?;
-    let mut import = ledger.import(light.header.height)?;
+/// every block. A light client verifies the headers from genesis, or from a
+/// checkpoint, through the committee handoffs. The peer finalizes more blocks
+/// during the download, so the new node also asks what those changed, until
+/// its state is the one a certified header commits. It then follows later
+/// blocks as usual.
+///
+/// This waits out dropped connections. If it still fails, another call with
+/// the same database continues where it stopped, with this peer or another.
+pub fn snapshot(path: &Path, mut light: LightClient, client: &Agent, peer: &str) -> Result<Header> {
+    light.handoffs = Some(Vec::new());
+    patiently(|| light.update_bounded(client, peer, MAX_HANDOFFS))?;
+    ensure!(
+        light.last.is_some(),
+        "the peer has no block after the one this starts from"
+    );
+    let mut import = Import::open(path, light.genesis.clone(), light.header.height)?;
+    let mut told = Instant::now();
     loop {
         let behind = light.header.height - import.through();
         match import.wanted() {
             // Catch up well before the peer forgets the oldest changes.
             Some((space, start)) if behind < HISTORY / 4 => {
                 let path = format!("pages/{space}/{start}");
-                let page: StatePage = certified(client, peer, &path, &mut light, &mut last)?;
+                let page: StatePage = certified(client, peer, &path, &mut light)?;
                 import.page(&light.header, page)?;
             }
             None if behind == 0 => break,
             _ => {
                 let path = format!("changes/{}", import.through());
-                let changes: StateChanges = certified(client, peer, &path, &mut light, &mut last)?;
+                let changes: StateChanges = certified(client, peer, &path, &mut light)?;
                 import.changes(&light.header, changes)?;
             }
         }
+        if told.elapsed() > Duration::from_secs(5) {
+            eprintln!("{}% of the state downloaded", import.percent());
+            told = Instant::now();
+        }
     }
-    import.adopt(&last, &light.committee)?;
+    if !import.matches(&light.header) {
+        // Every page was checked, but nothing tells which change was wrong.
+        drop(import);
+        std::fs::remove_file(path)?;
+        bail!(
+            "the peer's changes do not lead to the certified state, so the download was deleted. \
+             Start again with another peer"
+        );
+    }
+    let last = light.last.as_ref().context("missing certificate")?;
+    let handoffs = light.handoffs.as_deref().unwrap_or_default();
+    import.adopt(last, &light.committee, handoffs)?;
     Ok(light.header)
 }
 /// Fetch a reply that comes with the peer's head, and follow the peer to
-/// that head. `last` is the certificate of the light client's header.
+/// that head.
 fn certified<T: DeserializeOwned>(
     client: &Agent,
     peer: &str,
     path: &str,
     light: &mut LightClient,
-    last: &mut CertifiedHeader,
 ) -> Result<T> {
-    let (head, reply): (Header, T) = fetch(client, peer, path, MAX_ROUND_BYTES)?;
-    if let Some(next) = light.reach(client, peer, &head, MAX_HANDOFFS)? {
-        *last = next;
-    }
-    ensure!(light.header == head, "peer went back to an earlier block");
-    Ok(reply)
+    patiently(|| {
+        let (head, reply): (Header, T) = fetch(client, peer, path, MAX_ROUND_BYTES)?;
+        light.reach(client, peer, &head, MAX_HANDOFFS)?;
+        ensure!(light.header == head, "peer went back to an earlier block");
+        Ok(reply)
+    })
 }
 fn synchronize_to(
     ledger: &mut Ledger,
     client: &Agent,
     peer: &Peer,
     target: Header,
+) -> Result<Header> {
+    replay(ledger, target, |path| {
+        peer.fetch(client, path, MAX_ROUND_BYTES)
+    })
+}
+/// Fetch and apply every block up to a peer's head.
+fn replay(
+    ledger: &mut Ledger,
+    target: Header,
+    fetch: impl Fn(&str) -> Result<Block>,
 ) -> Result<Header> {
     ensure!(
         target.genesis == ledger.id(),
@@ -229,7 +265,7 @@ fn synchronize_to(
     let mut local = ledger.head()?;
     while local.height < target.height {
         let next = local.next_height()?;
-        let block: Block = peer.fetch(client, &format!("block/{next}"), MAX_ROUND_BYTES)?;
+        let block = fetch(&format!("block/{next}"))?;
         ensure!(
             block.header.height == next,
             "peer returned a different block height"
@@ -1735,12 +1771,7 @@ fn worker(
 }
 /// Keep a long poll open to a hub and answer the requests it passes on.
 fn relay_client(hub: String, mut ledger: Ledger, key: Arc<SigningKey>, shared: Arc<Shared>) {
-    let client: Agent = Agent::config_builder()
-        .timeout_global(Some(RELAY_POLL + Duration::from_secs(10)))
-        .max_redirects(0)
-        .proxy(None)
-        .build()
-        .into();
+    let client = agent_within(RELAY_POLL + Duration::from_secs(10));
     let me = public(&key);
     loop {
         let login = now().map(|time| RelayLogin {
@@ -2100,13 +2131,13 @@ mod tests {
     fn rounds_double_from_a_short_base_and_then_stay_level() {
         let zero = format!("0x{}", "00".repeat(32));
         let mut g: Genesis = serde_json::from_value(serde_json::json!({
-            "protocol": 4, "chain_id": "rounds", "timestamp": 0, "block_millis": 250,
+            "protocol": crate::chain::VERSION, "chain_id": "rounds", "timestamp": 0, "block_millis": 250,
             "validators": [], "allocations": {}, "maintenance": zero,
             "faucet": null, "faucet_limit": "0"
         }))
         .unwrap();
         let parent: Header = serde_json::from_value(serde_json::json!({
-            "protocol": 4, "genesis": zero, "height": 1, "round": 0, "parent": zero,
+            "protocol": crate::chain::VERSION, "genesis": zero, "height": 1, "round": 0, "parent": zero,
             "time": 1_000, "producer": zero, "validators": zero, "next_validators": zero,
             "state_root": zero, "registry_root": zero, "tx_root": zero, "receipt_root": zero,
             "tx_count": 0, "gas_used": 0, "base_fee": "1"
@@ -2302,12 +2333,15 @@ mod tests {
     }
 
     #[test]
-    fn a_node_joins_while_the_chain_moves_on() {
+    fn a_node_joins_a_moving_chain_over_a_bad_connection() {
         use crate::{
             chain::{Action, Kind, Receipt, VERSION, Validator},
             ledger::BatchOptions,
-            types::{Amount, NATIVE, SUPPLY, address},
+            merkle::Space,
+            staking::{StakeRules, possession_message},
+            types::{Amount, NATIVE, SUPPLY, UNIT, address},
         };
+        use std::sync::atomic::{AtomicBool, Ordering};
         const CELLS: u64 = 640;
         // Writes its second argument to 32 cells, starting at the first.
         let fill = format!(
@@ -2344,8 +2378,12 @@ mod tests {
             protocol: VERSION,
             chain_id: "join".into(),
             timestamp: 1_700_000_000,
-            block_millis: 0,
-            staking: None,
+            block_millis: 1,
+            staking: Some(StakeRules {
+                epoch_blocks: 2,
+                minimum_bond: Amount(UNIT),
+                withdrawal_delay_ms: u64::MAX,
+            }),
             validators: vec![Validator::new(key.verifying_key().clone(), 1)],
             allocations: BTreeMap::from([(address(public(&key)), Amount(SUPPLY))]),
             maintenance: Id::default(),
@@ -2363,12 +2401,28 @@ mod tests {
             &mut source,
             cells.map(|cell| write(contract, cell, 1)).collect(),
         );
+        let checkpoint = source.light_checkpoint().unwrap();
+        let start = checkpoint.header.height;
+        // Raises the validator's power, which the next epoch hands off.
+        let owner = address(public(&key));
+        let possession = possession_message(source.id(), owner, public(&key), None);
+        let bond = || Action::Bond {
+            validator_key: key.verifying_key().clone(),
+            amount: Amount(UNIT),
+            possession: key.sign(possession),
+            peer: None,
+        };
 
-        // The source finalizes a block before it returns each page.
+        // The source finalizes a block before it returns a page. It starts out
+        // lying about what those blocks changed. Later it cuts three replies
+        // short and refuses a page.
+        const REFUSED: usize = 5;
+        let lying = AtomicBool::new(true);
         let server = Server::http("127.0.0.1:0").unwrap();
         let peer = server.server_addr().to_string();
         let path = tmp.path().join("joined.db");
-        let (head, asked) = thread::scope(|scope| {
+        let client = agent_within(Duration::from_secs(1));
+        let (head, pages, changes) = thread::scope(|scope| {
             let serving = scope.spawn(|| {
                 let shared = Shared {
                     cache: ProposalCache::default(),
@@ -2383,47 +2437,105 @@ mod tests {
                     gossip: &shared.gossip,
                     votes: &shared.votes,
                 };
-                let (mut pages, mut changes) = (0u64, 0u64);
+                let (mut pages, mut changes) = (Vec::new(), 0u64);
+                let (mut blocks, mut honest) = (0u64, 0u64);
                 for mut request in server.incoming_requests() {
                     let incoming = Incoming::read(&mut request).unwrap();
-                    changes += u64::from(incoming.url.starts_with("/v1/changes/"));
-                    if incoming.url.starts_with("/v1/pages/") {
-                        pages += 1;
+                    let lying = lying.load(Ordering::Relaxed);
+                    honest += u64::from(!lying);
+                    if [4, 9, 14].contains(&honest) {
+                        let cut = Response::new(200.into(), vec![], &b"cut"[..], Some(100), None);
+                        let _ = request.respond(cut);
+                        continue;
+                    }
+                    let page = incoming.url.strip_prefix("/v1/pages/");
+                    if page.is_some() && (blocks == 0 || !lying) {
+                        blocks += 1;
                         let send = Action::Send {
-                            to: hash("Shera test recipient", &[&pages.to_le_bytes()]),
+                            to: hash("Shera test recipient", &[&blocks.to_le_bytes()]),
                             symbol: NATIVE.into(),
-                            amount: Amount(pages.into()),
+                            amount: Amount(blocks.into()),
                         };
                         let token = Action::CreateToken {
                             name: "Token".into(),
-                            symbol: format!("T{pages}"),
+                            symbol: format!("T{blocks}"),
                             decimals: 0,
                             supply: Amount(1),
                         };
-                        let name = format!("one{pages}");
-                        let code = format!("SSTORE 0 {pages}\nHALT\n");
-                        let cell = pages * 224 % CELLS;
-                        let update = write(contract, cell, pages + 1);
-                        seal(&mut source, vec![send, token, deploy(&name, code), update]);
+                        let name = format!("one{blocks}");
+                        let code = format!("SSTORE 0 {blocks}\nHALT\n");
+                        let cell = blocks * 224 % CELLS;
+                        let update = write(contract, cell, blocks + 1);
+                        let actions = vec![send, token, deploy(&name, code), update, bond()];
+                        seal(&mut source, actions);
                     }
-                    match route(&mut source, &cx, &incoming) {
+                    let mut reply = route(&mut source, &cx, &incoming);
+                    if let Some(page) = page.filter(|_| !lying) {
+                        if pages.len() == REFUSED {
+                            reply = Err(anyhow!("down for repairs"));
+                        }
+                        pages.push(page.to_owned());
+                    }
+                    if incoming.url.starts_with("/v1/changes/") {
+                        changes += u64::from(!lying);
+                        if lying {
+                            let mut lie: (Header, StateChanges) = decode(&reply.unwrap()).unwrap();
+                            let key = hash("Shera test lie", &[]);
+                            lie.1.entries.push((Space::State, key, vec![1]));
+                            reply = encode(&lie);
+                        }
+                    }
+                    match reply {
                         Ok(body) => respond(request, 200, incoming.accept, body),
                         Err(e) => respond(request, 400, false, error_body(&e)),
                     }
                 }
                 (pages, changes)
             });
-            let head = snapshot(&path, genesis, &agent(), &peer);
+            // What the lying peer returned is of no use.
+            let light = LightClient::new(genesis.clone()).unwrap();
+            let lied = snapshot(&path, light.clone(), &client, &peer);
+            let kept = path.exists();
+            lying.store(false, Ordering::Relaxed);
+            // A refusal ends the attempt. The database is not a ledger yet.
+            let refused = snapshot(&path, light, &client, &peer);
+            let opened = [
+                Ledger::open(&path).err(),
+                Ledger::initialize(&path, genesis).err(),
+            ];
+            // Another attempt continues it, here from a trusted checkpoint.
+            let head = snapshot(&path, checkpoint, &client, &peer);
             server.unblock();
-            (head.unwrap(), serving.join().unwrap())
+            let (pages, changes) = serving.join().unwrap();
+            let lied = format!("{:#}", lied.unwrap_err());
+            assert!(lied.contains("certified state") && !kept, "{lied}");
+            let refused = format!("{:#}", refused.unwrap_err());
+            assert_eq!(refused, "the peer refused: down for repairs");
+            for error in opened {
+                let error = format!("{:#}", error.unwrap());
+                assert!(error.contains("node snapshot"), "{error}");
+            }
+            (head.unwrap(), pages, changes)
         });
-        assert!(asked.0 > 8 && asked.1 > 3, "{asked:?} pages and changes");
+        assert!(
+            pages.len() > 8 && changes > 3,
+            "{pages:?}, {changes} changes"
+        );
+        assert_eq!(pages[REFUSED], pages[REFUSED + 1]);
+        assert_ne!(pages[REFUSED], "state/0");
         assert_eq!(head, source.head().unwrap());
 
         let mut joined = Ledger::open(&path).unwrap();
         assert_eq!(joined.head().unwrap(), head);
         assert_eq!(joined.tokens().unwrap(), source.tokens().unwrap());
         assert_eq!(joined.templates().unwrap(), source.templates().unwrap());
+        // It can serve light clients from the checkpoint it started at.
+        let handoffs = |ledger: &Ledger| ledger.handoffs(start, 16).unwrap();
+        assert!(handoffs(&source).len() > 3);
+        assert_eq!(
+            encode(&handoffs(&joined)).unwrap(),
+            encode(&handoffs(&source)).unwrap()
+        );
         for cell in 0..CELLS {
             let value = joined.contract_value(contract, None, cell.into()).unwrap();
             assert_eq!(

@@ -19,9 +19,11 @@ A recipient can be a local wallet name or a 32-byte hex address. The wallet dire
 
 For a smaller local history, pass `--retain-blocks 128` to `shera init` or `shera devnet` at genesis. The node still verifies every block. It retains the latest 128 bodies and receipts along with genesis, the certificates of committee changes and what the last 1,024 blocks changed in the state. Older ones expire automatically. Keep at least one archival peer for full synchronization from earlier heights. Omitting the flag creates an archive.
 
-Databases use schema 7. This release does not open a database of an earlier one, so initialize a fresh database with the same genesis and sync it. `node sync` also works with a peer that still runs the previous release. `node snapshot` needs a peer on this one.
+`shera node retain 128` sets the same window on an existing database, including one that joined by snapshot, and deletes what is older. Stop the node first, because deleting a long history can lock the database for longer than a running node waits. New blocks reuse the freed space, but the file does not shrink.
 
-To upgrade a validator, stop it and move `shera.db`, `shera.db-wal` and `shera.db-shm` aside. Keep the `shera.db.keys` directory, which holds its key. Then sync a fresh database at the same path. The new database does not know the old votes and locks, so its head must be past the old database's head before the validator serves again. Upgrade one validator at a time, so that the others keep finalizing blocks.
+This release uses protocol 5 and database schema 8. It does not open a database or join a network of an earlier release, so create a new genesis and a fresh database for every node. Wallets and validator keys stay valid.
+
+To give a validator a fresh database on the same network, stop it and move `shera.db`, `shera.db-wal` and `shera.db-shm` aside. Keep the `shera.db.keys` directory, which holds its key. Then sync a fresh database at the same path. The new database does not know the old votes and locks, so its head must be past the old database's head before the validator serves again. Do this for one validator at a time, so that the others keep finalizing blocks.
 
 For batch settlement, send a JSON array of up to 2,048 transaction IDs to `POST /v1/receipts`. The response is an array in request order from one SQLite snapshot. A missing or expired receipt gives `null` at its position. A receipt query is a convenience for a trusted node. Use certified state proofs to check balances independently.
 
@@ -206,7 +208,19 @@ shera -d phone.db node snapshot --genesis localnet/genesis.json --peer 127.0.0.1
 shera -d phone.db node serve --observer --peer 127.0.0.1:30304
 ```
 
-The node verifies the peer's head from genesis like a light client, downloads the state in pages and checks each page against a certified header. It also fetches what newer blocks changed in the meantime, and then follows new blocks. A failed download stores nothing. Delete the database it leaves and start again. A database created with `init --retain-blocks N` also drops old certificates and state changes, so it grows with the state and not with every block.
+The node verifies the peer's head from genesis like a light client, downloads the state in pages and checks each page against a certified header. It also fetches what newer blocks changed in the meantime, and then follows new blocks.
+
+When the connection fails, the node tries again for about four minutes. If the download stops anyway, run the same command again. It continues where it was, from this peer or another one. No other command opens the database before the download is complete.
+
+A peer without a history window keeps what every block changed. A peer with one keeps the changes of its last 1,024 blocks, or of its window if that is longer. If a download pauses for longer, the peer answers that `the changes at height N are no longer stored`. Continue from a peer that keeps more, or delete the database and start again.
+
+On a staked chain older than its withdrawal delay, a node cannot start from genesis. Export a checkpoint from a full node you trust with `shera light checkpoint --checkpoint recent.json`, verify its hash as described in the next section, and start from it:
+
+```bash
+shera -d phone.db node snapshot --checkpoint recent.json --peer 127.0.0.1:30304
+```
+
+After it joins, the node serves light clients that start from the same genesis or checkpoint, or a later one. It keeps every new block. `shera -d phone.db node retain 128` limits that to a window, so the database grows with the state and not with every block.
 
 ### Validators behind carrier NAT
 

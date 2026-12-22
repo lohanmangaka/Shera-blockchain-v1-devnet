@@ -3,12 +3,17 @@
 //! People and scripts can still use JSON. Limits are set in canonical
 //! bytes. JSON spends at most three bytes per canonical byte.
 use crate::chain::{MAX_BLOCK_BYTES, MAX_CERT_BYTES};
-use anyhow::{Result, ensure};
-use serde::{Serialize, de::DeserializeOwned};
-use std::{io::Read, net::SocketAddr, time::Duration};
-use ureq::Agent;
+use anyhow::{Result, bail, ensure};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{io::Read, net::SocketAddr, thread, time::Duration};
+use ureq::{Agent, Body, http::Response};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// Time for one large reply over a slow link.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+/// Pauses between attempts while a connection fails, four minutes in all.
+const PAUSES: [u32; 12] = [1, 2, 4, 8, 15, 30, 30, 30, 30, 30, 30, 30];
+const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 1000 });
 /// Media type of canonical postcard bodies.
 pub const CANONICAL: &str = "application/x-shera";
 pub(crate) const fn json_limit(canonical: usize) -> usize {
@@ -20,12 +25,57 @@ pub(crate) const HEADERS_PER_PAGE: u64 = 4;
 pub(crate) const HANDOFFS_PER_PAGE: u64 = 16;
 
 pub fn agent() -> Agent {
+    agent_within(TIMEOUT)
+}
+/// An agent for large replies over slow links.
+pub fn download_agent() -> Agent {
+    agent_within(DOWNLOAD_TIMEOUT)
+}
+pub(crate) fn agent_within(timeout: Duration) -> Agent {
     Agent::config_builder()
-        .timeout_global(Some(TIMEOUT))
+        .timeout_connect(Some(TIMEOUT))
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
         .max_redirects(0)
         .proxy(None)
         .build()
         .into()
+}
+/// Make a request again while the connection fails. A refusal or a reply that
+/// does not check out is final.
+pub fn patiently<T>(mut request: impl FnMut() -> Result<T>) -> Result<T> {
+    for pause in PAUSES {
+        match request() {
+            Err(e) if dropped(&e) => {
+                eprintln!("{e:#}. Trying again in {pause} s.");
+                thread::sleep(PAUSE * pause);
+            }
+            result => return result,
+        }
+    }
+    request()
+}
+fn dropped(e: &anyhow::Error) -> bool {
+    e.chain()
+        .any(|cause| cause.is::<ureq::Error>() || cause.is::<std::io::Error>())
+}
+/// The body of a successful reply. A refusal is an error with the peer's reason.
+pub(crate) fn accepted(response: Response<Body>) -> Result<impl Read> {
+    #[derive(Deserialize)]
+    struct Refusal {
+        error: String,
+    }
+    let status = response.status();
+    let body = response.into_body().into_reader();
+    if status.is_success() {
+        return Ok(body);
+    }
+    let reason = match read_body::<Refusal>(body, 4096) {
+        Ok(refusal) => refusal.error,
+        Err(_) => status.to_string(),
+    };
+    let reason: String = reason.chars().filter(|c| !c.is_control()).collect();
+    bail!("the peer refused: {reason}")
 }
 pub(crate) fn url(peer: &str, path: &str) -> Result<String> {
     let authority = peer
@@ -72,7 +122,7 @@ pub fn get_bounded<T: DeserializeOwned>(
     max: usize,
 ) -> Result<T> {
     let response = client.get(url(peer, path)?).call()?;
-    read_body(response.into_body().into_reader(), max)
+    read_body(accepted(response)?, max)
 }
 /// GET a canonical reply of at most `max` bytes.
 pub fn fetch<T: DeserializeOwned>(client: &Agent, peer: &str, path: &str, max: usize) -> Result<T> {
@@ -80,7 +130,7 @@ pub fn fetch<T: DeserializeOwned>(client: &Agent, peer: &str, path: &str, max: u
         .get(url(peer, path)?)
         .header("accept", CANONICAL)
         .call()?;
-    read_canonical(response.into_body().into_reader(), max)
+    read_canonical(accepted(response)?, max)
 }
 /// POST JSON and read a JSON reply.
 pub fn post<T: DeserializeOwned>(
@@ -93,10 +143,7 @@ pub fn post<T: DeserializeOwned>(
         .post(url(peer, path)?)
         .header("content-type", "application/json")
         .send(&serde_json::to_vec(value)?[..])?;
-    read_body(
-        response.into_body().into_reader(),
-        json_limit(reply_limit(path)),
-    )
+    read_body(accepted(response)?, json_limit(reply_limit(path)))
 }
 /// POST a canonical value and read a canonical reply.
 pub fn send<T: DeserializeOwned>(
@@ -119,5 +166,5 @@ pub fn send_bytes<T: DeserializeOwned>(
         .header("content-type", CANONICAL)
         .header("accept", CANONICAL)
         .send(data)?;
-    read_canonical(response.into_body().into_reader(), reply_limit(path))
+    read_canonical(accepted(response)?, reply_limit(path))
 }

@@ -62,7 +62,7 @@ enum Command {
 #[derive(Deserialize)]
 struct TokenMetadata {
     _id: Id,
-    _number: u64,
+    number: u64,
     symbol: String,
     _name: String,
     decimals: u8,
@@ -142,7 +142,7 @@ fn main() -> Result<()> {
                 asset.symbol == token && asset.decimals <= 18,
                 "invalid token metadata"
             );
-            let bytes = light.value(&client, &peer, balance_key(address, &token), false)?;
+            let bytes = light.value(&client, &peer, balance_key(address, asset.number), false)?;
             let amount = bytes
                 .map(|v| decode::<Amount>(&v))
                 .transpose()?

@@ -261,6 +261,16 @@ def stake_smoke(binary, directory, light_binary=None, validators=4):
         assert head["height"] >= 3
         light_state = json.loads(checkpoint.read_text())
         assert any(v["key"] == candidate for v in light_state["committee"]["members"])
+        wait_for(lambda: read(newcomer, f"block/{head['height'] + 1}"))
+        joined = directory / "stake-snapshot.db"
+        snapped = json.loads(cli("--db-path", joined, "node", "snapshot", "--checkpoint", checkpoint,
+                                 "--peer", newcomer))
+        assert snapped["height"] > head["height"]
+        wait_for(lambda: read(newcomer, f"block/{snapped['height'] + 2}"))
+        followed = json.loads(cli("--db-path", joined, "node", "sync", "--peer", newcomer))
+        assert followed["height"] >= snapped["height"] + 2
+        retained = json.loads(cli("--db-path", joined, "node", "retain", 1))
+        assert retained == {"height": followed["height"], "retained_blocks": 1}
         if light_binary is not None:
             fresh = directory / "fresh-checkpoint.json"
             saved = json.loads(client("light", "checkpoint", "--checkpoint", fresh))

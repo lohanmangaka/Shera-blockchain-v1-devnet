@@ -14,7 +14,7 @@ use crate::{
     circuit::{MAX_PUBLIC, MAX_SOURCE, STATE_CELLS},
     contract::{DEPOSIT_GAS, INVOKE_GAS, MAX_ACCOUNTS, MAX_ARGS, MAX_DEPOSITS},
     proof::{MAX_PROOF, VerificationKey},
-    types::{NATIVE, address},
+    types::{NATIVE, NATIVE_ASSET, address},
 };
 use crate::{
     auth::{PublicKey, Scheme, Signature, SigningKey},
@@ -22,7 +22,7 @@ use crate::{
     types::{Amount, GWEI, Id, SUPPLY, UNIT, digest, hash, public, valid_name},
 };
 
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 /// A full-target block of swaps takes about half a second of validator
 /// processing on a Kirin 710 phone with either signature scheme, because
 /// ML-DSA-44 signatures pay for their extra cost. See EDGE_RESULTS.md.
@@ -727,7 +727,7 @@ mod node {
         pub fn native() -> Self {
             Self {
                 id: Id::default(),
-                number: 0,
+                number: NATIVE_ASSET,
                 symbol: NATIVE.to_owned(),
                 name: "Shera".to_owned(),
                 decimals: 18,
@@ -1011,14 +1011,30 @@ mod node {
         pub action: Action,
     }
     impl Intent {
-        pub fn id(&self) -> Result<Id> {
+        /// What approvals and proofs commit to.
+        pub fn digest(&self) -> Result<Id> {
             digest("Shera v4 transaction intent", self)
         }
+        /// The transaction's identifier. The expiry height replaces the first
+        /// bytes of the digest, so identifiers sort by age and an index over
+        /// them grows near its end.
+        pub fn id(&self) -> Result<Id> {
+            let mut id = self.digest()?;
+            let expires = u32::try_from(self.expires).unwrap_or(u32::MAX);
+            id.0[..4].copy_from_slice(&expires.to_be_bytes());
+            Ok(id)
+        }
         pub fn action_context(&self) -> Result<Id> {
-            Ok(hash("Shera v4 action STARK statement", &[&self.id()?.0]))
+            Ok(hash(
+                "Shera v4 action STARK statement",
+                &[&self.digest()?.0],
+            ))
         }
         pub fn policy_context(&self) -> Result<Id> {
-            Ok(hash("Shera v4 wallet STARK statement", &[&self.id()?.0]))
+            Ok(hash(
+                "Shera v4 wallet STARK statement",
+                &[&self.digest()?.0],
+            ))
         }
     }
 
@@ -1103,7 +1119,7 @@ mod node {
                 .map(|p| hash("Shera v4 signed policy proof", &[&p.0]));
             digest(
                 "Shera v4 transaction authorization",
-                &(self.intent.id()?, action, policy),
+                &(self.intent.digest()?, action, policy),
             )
         }
         pub fn verify_approvals(

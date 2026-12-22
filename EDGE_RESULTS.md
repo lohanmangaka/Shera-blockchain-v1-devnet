@@ -2,6 +2,32 @@
 
 The sections from December 13, 2026 and earlier predate protocol 4. Rows labeled wallet settlement used the protocol 3 native pool, which protocol 4 removes. Contract pools replace it. The public template rows measured a field template that updated four shared cells without moving tokens.
 
+## December 22, 2026 · a million receipts, grouped accounts and joining
+
+The runs in the next section stored few receipts, which hid a cost. The database kept receipts in the order of their hashes, so on a long chain each new receipt changed a different part of it. These runs repeat the benchmark with a million old receipts in place, as many as 1,070 full blocks leave. The swaps expire at eight different heights. They compare two versions:
+
+- **Main** (`b63bcfc`) is the storage of the next section.
+- **Protocol 5** (`6dcc7d2`) stores receipts in block order, with a small index over identifiers that sort by age. It stores each account's nonce, balances and registered key together, and hashes a branch of the trees in one block instead of three.
+
+| Accounts | Version | Replay, cached | Replay, uncached | Disk writes per block | Database |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1,000 | Main | 0.15 s (0.13–0.27) | 1.15 s (0.66–1.24) | 52 MB | 225 MB |
+| 1,000 | Protocol 5 | 0.07 s (0.06–0.16) | 0.16 s (0.11–0.22) | 2 MB | 207 MB |
+| 100,000 | Main | 0.28 s (0.25–0.77) | 2.51 s (1.33–3.18) | 81 MB | 343 MB |
+| 100,000 | Protocol 5 | 0.11 s (0.09–0.18) | 0.64 s (0.35–0.74) | 10 MB | 326 MB |
+| 1,000,000 | Main | 0.47 s (0.29–0.76) | 2.09 s (1.89–2.45) | 83 MB | 1,419 MB |
+| 1,000,000 | Protocol 5 | 0.11 s (0.10–0.38) | 0.76 s (0.39–1.19) | 10 MB | 1,401 MB |
+
+[Three ARM64 runners](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/actions/runs/51016818230) measured the two smaller sizes and three more measured a million accounts. Each ran every version on one core. Times are medians, with the range over all machines and blocks in brackets. Disk writes are those of the cached runs. The disks of these machines differ in speed, but on each machine protocol 5 replayed the blocks with 100,000 or a million accounts 2.4 to 5.2 times as fast as main.
+
+At a million accounts, the disk reads of an uncached block fell from 58 MB to 12 MB. A node computes the hashes of both trees when it starts. That now takes 2.3 s (2.1–2.5) uncached and 0.74 s cached, against 2.5 s (2.5–3.0) and 1.6 s. Buckets of 32 entries instead of 16 used 17 MB for the hashes instead of 32 MB, but on the same machine they replayed a block about 6% slower, averaged over this run and two earlier ones.
+
+Any receipt takes one search of the index to find. With an empty page cache, the receipts of the latest block took 5 µs each instead of 379 µs. Old ones took 370 µs instead of 373 µs, and unknown ones 208 µs instead of 308 µs.
+
+The same run joined a chain with a million accounts by snapshot, from a peer on the same machine. The state takes 1.2 GB on disk. The join took 85 s with protocol 5, which stores its progress after every step, and 71 s with main. In [three](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/actions/runs/51002411451) [earlier](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/actions/runs/51009244240) [runs](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/actions/runs/51013938407) it took 66 to 74 s and 66 to 99 s, so the two versions take about as long. A download that was killed halfway took another 45 s to finish. One that lost its connection for 10 s retried four times and took 97 s in total. The joining process used at most 33 MB of memory. At 14 to 18 MB per second, it was faster than most phone connections.
+
+The data for every block is in [`benchmarks/edge-storage.csv`](benchmarks/edge-storage.csv), and the benchmark is in [`bench`](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/tree/023c0ad/bench) on the `bench/edge-storage` branch.
+
 ## December 22, 2026 · state storage with up to a million accounts
 
 Every earlier result on this page used a handful of wallets. These runs first fill the state with idle accounts, each with a native balance, a nonce record and a registered key. They then time full blocks of 936 swaps signed by 936 different wallets. **Before** gave every trie node a row of its own, as in commit `f5e6707`. **After** keeps entries in buckets and the hashes in memory, as in commit `4f9e909`. [PROTOCOL.md](PROTOCOL.md#local-storage) describes the layout.

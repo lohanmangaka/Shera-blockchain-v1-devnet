@@ -9,7 +9,7 @@ use crt_zkvm::{
     },
     circuit,
     contract::id_words,
-    ledger::{self, Ledger},
+    ledger::{self, Import, Ledger},
     network::LightClient,
     proof, state_proof,
     types::{Amount, GWEI, Id, NATIVE, SUPPLY, UNIT, address, decode, encode, public},
@@ -559,8 +559,6 @@ fn retained_history_keeps_certified_headers_and_merkle_paths() {
         .path(head.height, ledger::token_key("AAA"), false)
         .unwrap();
     assert!(path.verify(head.state_root).unwrap().is_some());
-    // Sweeping unreachable trie nodes keeps every path the window can serve.
-    assert!(observer.prune_state(2).unwrap() > 0);
     for height in [head.height - 1, head.height] {
         let root = l.block(height).unwrap().unwrap().header.state_root;
         let path = observer
@@ -568,7 +566,6 @@ fn retained_history_keeps_certified_headers_and_merkle_paths() {
             .unwrap();
         assert!(path.verify(root).unwrap().is_some());
     }
-    assert_eq!(observer.prune_state(2).unwrap(), 0);
     assert_eq!(observer.light_checkpoint().unwrap().header, head);
     assert_eq!(observer.head().unwrap(), head);
 }
@@ -869,7 +866,7 @@ fn stored_blocks_round_trip_reject_corruption_and_refuse_old_schemas() {
     drop(Ledger::initialize(&old, genesis.clone()).unwrap());
     rusqlite::Connection::open(&old)
         .unwrap()
-        .execute_batch("PRAGMA user_version=5;")
+        .execute_batch("PRAGMA user_version=6;")
         .unwrap();
     assert!(Ledger::open(&old).is_err());
     assert!(Ledger::initialize(&old, genesis).is_err());
@@ -919,25 +916,48 @@ fn snapshot_import_joins_at_a_certified_head_and_follows_new_blocks() {
     );
     let (_, r) = a.seal(&v, vec![deposit]).unwrap();
     assert!(r[0].succeeded());
-    let head = a.head().unwrap();
-    let certified = CertifiedHeader::try_from(&a.block(head.height).unwrap().unwrap()).unwrap();
+    let latest = |l: &Ledger| {
+        let head = l.head().unwrap();
+        let block = l.block(head.height).unwrap().unwrap();
+        (head, CertifiedHeader::try_from(&block).unwrap())
+    };
+    let next_page = |l: &Ledger, import: &Import<'_>| {
+        let (space, start) = import.wanted().unwrap();
+        l.page(space, start).unwrap()
+    };
+    let committee = a.committee().unwrap();
 
     let mut b = Ledger::initialize(&tmp.path().join("b.db"), g).unwrap();
-    assert!(b.import_state(&head, |ids| a.trie_records(ids)).unwrap() > 0);
-    let committee = a.committee().unwrap();
-    let mut forged = a.tokens().unwrap();
-    forged[0].supply = Amount(1);
-    assert!(
-        b.adopt(&certified, &committee, &forged, &a.templates().unwrap())
-            .is_err()
-    );
-    b.adopt(
-        &certified,
-        &committee,
-        &a.tokens().unwrap(),
-        &a.templates().unwrap(),
-    )
-    .unwrap();
+    let mut import = b.import(3).unwrap();
+    let (head, page) = next_page(&a, &import);
+    let mut forged = page.clone();
+    forged.entries.pop();
+    assert!(import.page(&head, forged).is_err());
+    import.page(&head, page).unwrap();
+    // The source finalizes a block between the pages of the two trees.
+    let tx = prepare(&a, &alice, send(wallet(&bob), UNIT, NATIVE));
+    a.seal(&v, vec![tx]).unwrap();
+    while import.wanted().is_some() {
+        let (head, page) = next_page(&a, &import);
+        import.page(&head, page).unwrap();
+    }
+    // Those pages lead to no certified header, and nothing of them stays.
+    assert!(import.adopt(&latest(&a).1, &committee).is_err());
+    assert_eq!(b.head().unwrap().height, 0);
+    assert_eq!(b.tokens().unwrap().len(), 1);
+    assert_eq!(b.balance(wallet(&bob), NATIVE).unwrap(), 0);
+
+    let mut import = b.import(3).unwrap();
+    while import.wanted().is_some() {
+        let (head, page) = next_page(&a, &import);
+        import.page(&head, page).unwrap();
+    }
+    let (head, changes) = a.changes(import.through()).unwrap();
+    assert!(import.changes(&head, changes.clone()).is_ok());
+    assert_eq!(import.through(), 4);
+    assert!(import.changes(&head, changes).is_err());
+    let (head, certified) = latest(&a);
+    import.adopt(&certified, &committee).unwrap();
     assert_eq!(b.head().unwrap(), head);
     assert_eq!(b.balance(wallet(&alice), "GOLD").unwrap(), 750);
     assert_eq!(
@@ -945,12 +965,54 @@ fn snapshot_import_joins_at_a_certified_head_and_follows_new_blocks() {
         250
     );
     assert_eq!(b.tokens().unwrap(), a.tokens().unwrap());
-    assert!(b.import_state(&head, |ids| a.trie_records(ids)).is_err());
+    assert_eq!(b.templates().unwrap(), a.templates().unwrap());
+    assert!(b.import(4).is_err());
+    let gold = ledger::token_key("GOLD");
+    let path = b.path(head.height, gold, false).unwrap();
+    assert!(path.verify(head.state_root).unwrap().is_some());
+    assert!(b.path(0, gold, false).is_err());
 
     // The snapshot node replays the next block like any full node.
     let tx = prepare(&a, &alice, send(wallet(&bob), 5, NATIVE));
     let (block, _) = a.seal(&v, vec![tx]).unwrap();
     b.accept(&block).unwrap();
     assert_eq!(b.head().unwrap(), a.head().unwrap());
-    assert_eq!(b.balance(wallet(&bob), NATIVE).unwrap(), 5);
+    assert_eq!(b.balance(wallet(&bob), NATIVE).unwrap(), UNIT + 5);
+}
+
+#[test]
+fn a_damaged_database_stops_the_block_and_charges_nobody() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("node.db");
+    let (v, alice) = (key(1), key(2));
+    let mut l = Ledger::initialize(&path, genesis(std::slice::from_ref(&v), &alice)).unwrap();
+    let deploy = prepare(
+        &l,
+        &alice,
+        Action::Deploy {
+            name: "escrow".into(),
+            version: 1,
+            kind: Kind::Contract,
+            source: ESCROW.into(),
+        },
+    );
+    let (block, r) = l.seal(&v, vec![deploy]).unwrap();
+    let call = Action::Invoke {
+        contract: r[0].output.unwrap(),
+        args: vec![Amount(1), Amount(0), Amount(0)],
+        accounts: vec![],
+        deposits: vec![],
+    };
+    let tx = prepare(&l, &alice, call);
+    let removed = rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "DELETE FROM long_values WHERE instr(bytes, CAST('withdraw:' AS BLOB)) > 0",
+            [],
+        )
+        .unwrap();
+    assert_eq!(removed, 1);
+    let error = l.seal(&v, vec![tx]).unwrap_err();
+    assert!(format!("{error:#}").contains("damaged state database"));
+    assert_eq!(l.head().unwrap(), block.header);
 }

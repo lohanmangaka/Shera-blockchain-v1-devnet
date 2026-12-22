@@ -1,4 +1,4 @@
-//! SQLite-backed state transitions. The write transaction includes the trie, blocks and receipts.
+//! SQLite-backed state transitions. The write transaction includes the state, blocks and receipts.
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
@@ -9,7 +9,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
@@ -17,7 +19,9 @@ use crate::{
     chain::*,
     circuit::{self, Environment, Program, STATE_CELLS},
     contract::{self, Contract},
-    merkle::{self, Changes, NodeRecord, Path as MerklePath, Trie},
+    merkle::{
+        self, Changes, Index, Nodes, Path as MerklePath, Space, StateChanges, StatePage, Trie,
+    },
     proof::{self, Call, PreparedCircuit},
     staking::{self, Bond, Exit, StakeRules},
     state_proof::{contract_account, contract_key, token_count_key, token_number_key},
@@ -49,14 +53,12 @@ CREATE TABLE IF NOT EXISTS pending (
 CREATE INDEX IF NOT EXISTS pending_sender ON pending(sender, nonce);
 CREATE INDEX IF NOT EXISTS pending_expiry ON pending(expires);";
 
-/// Protocol 4 databases. Earlier schemas belong to earlier protocols.
-const DB_VERSION: i64 = 6;
+/// The layout of the tables. A node syncs a fresh database when it changes.
+const DB_VERSION: i64 = 7;
 
 const KEY_CACHE: usize = 64;
 /// Threads that check a batch's signatures before ordered execution.
 const MAX_VERIFY_THREADS: usize = 8;
-/// Nodes with a body window sweep unreachable trie nodes this often.
-const PRUNE_INTERVAL: u64 = 1024;
 /// About four full blocks. A full pool still takes transactions that let
 /// queued ones run, up to a quarter more.
 const PENDING_LIMIT: i64 = 8192;
@@ -105,29 +107,10 @@ fn setup(db: &Connection) -> Result<()> {
     db.pragma_update(None, "synchronous", "FULL")?;
     Ok(())
 }
-#[derive(Clone, Copy)]
-struct Roots {
-    state: Id,
-    registry: Id,
+/// The state and registry roots that a header commits.
+fn roots(h: &Header) -> [Id; 2] {
+    [h.state_root, h.registry_root]
 }
-impl From<&Header> for Roots {
-    fn from(h: &Header) -> Self {
-        Self {
-            state: h.state_root,
-            registry: h.registry_root,
-        }
-    }
-}
-impl Roots {
-    fn empty() -> Self {
-        Self {
-            state: crate::state_proof::EMPTY,
-            registry: crate::state_proof::EMPTY,
-        }
-    }
-}
-/// A database failure stops the node. Every other action error is a
-/// deterministic failure that the block records and charges.
 /// The pending pool had no room. A peer can offer the transaction again later.
 #[derive(Debug)]
 struct PoolFull;
@@ -137,14 +120,18 @@ impl std::fmt::Display for PoolFull {
     }
 }
 impl std::error::Error for PoolFull {}
+/// A database failure stops the node. Every other action error is a
+/// deterministic failure that the block records and charges.
 fn is_fatal(e: &anyhow::Error) -> bool {
-    e.chain().any(|cause| cause.is::<rusqlite::Error>())
+    e.chain()
+        .any(|cause| cause.is::<rusqlite::Error>() || cause.is::<merkle::Damaged>())
 }
-fn get_value<T: DeserializeOwned>(tree: &Trie<'_>, root: Id, key: Id) -> Result<Option<T>> {
-    tree.lookup(root, key)?.map(|b| decode(&b)).transpose()
+fn get_value<T: DeserializeOwned>(tree: &Trie<'_>, key: Id) -> Result<Option<T>> {
+    tree.get(Space::State, key)?.map(|b| decode(&b)).transpose()
 }
-fn set_value<T: Serialize>(tree: &Trie<'_>, root: &mut Id, key: Id, value: &T) -> Result<()> {
-    tree.insert(root, key, &encode(value)?)
+fn set_value<T: Serialize>(tree: &Trie<'_>, key: Id, value: &T) -> Result<()> {
+    tree.set(Space::State, key, encode(value)?);
+    Ok(())
 }
 
 pub use crate::state_proof::{balance_key, signer_key, token_key};
@@ -152,8 +139,8 @@ pub use crate::state_proof::{balance_key, signer_key, token_key};
 pub fn account_key(a: Id) -> Id {
     hash("Shera v1 account key", &[&a.0])
 }
-fn registered_key(tree: &Trie<'_>, root: Id, id: Id) -> Result<Option<PublicKey>> {
-    get_value(tree, root, signer_key(id))
+fn registered_key(tree: &Trie<'_>, id: Id) -> Result<Option<PublicKey>> {
+    get_value(tree, signer_key(id))
 }
 pub fn slot_key(template: Id, owner: Id, slot: u64) -> Id {
     hash(
@@ -161,42 +148,47 @@ pub fn slot_key(template: Id, owner: Id, slot: u64) -> Id {
         &[&template.0, &owner.0, &slot.to_le_bytes()],
     )
 }
-fn balance(tree: &Trie<'_>, root: Id, a: Id, symbol: &str) -> Result<u128> {
-    Ok(get_value::<Amount>(tree, root, balance_key(a, symbol))?
+fn balance(tree: &Trie<'_>, a: Id, symbol: &str) -> Result<u128> {
+    Ok(get_value::<Amount>(tree, balance_key(a, symbol))?
         .unwrap_or_default()
         .0)
 }
-fn set_balance(tree: &Trie<'_>, root: &mut Id, a: Id, symbol: &str, n: u128) -> Result<()> {
-    set_value(tree, root, balance_key(a, symbol), &Amount(n))
+fn set_balance(tree: &Trie<'_>, a: Id, symbol: &str, n: u128) -> Result<()> {
+    set_value(tree, balance_key(a, symbol), &Amount(n))
 }
-fn add_balance(tree: &Trie<'_>, root: &mut Id, a: Id, symbol: &str, n: u128) -> Result<()> {
-    let value = balance(tree, *root, a, symbol)?
+fn add_balance(tree: &Trie<'_>, a: Id, symbol: &str, n: u128) -> Result<()> {
+    let value = balance(tree, a, symbol)?
         .checked_add(n)
         .context("balance overflow")?;
-    set_balance(tree, root, a, symbol, value)
+    set_balance(tree, a, symbol, value)
 }
-fn sub_balance(tree: &Trie<'_>, root: &mut Id, a: Id, symbol: &str, n: u128) -> Result<()> {
-    let value = balance(tree, *root, a, symbol)?
+fn sub_balance(tree: &Trie<'_>, a: Id, symbol: &str, n: u128) -> Result<()> {
+    let value = balance(tree, a, symbol)?
         .checked_sub(n)
         .with_context(|| format!("insufficient {symbol} balance"))?;
-    set_balance(tree, root, a, symbol, value)
+    set_balance(tree, a, symbol, value)
 }
-fn account(tree: &Trie<'_>, root: Id, a: Id) -> Result<Account> {
-    Ok(get_value(tree, root, account_key(a))?.unwrap_or_default())
+fn account(tree: &Trie<'_>, a: Id) -> Result<Account> {
+    Ok(get_value(tree, account_key(a))?.unwrap_or_default())
 }
-fn token(tree: &Trie<'_>, root: Id, symbol: &str) -> Result<Token> {
-    get_value(tree, root, token_key(symbol))?.with_context(|| format!("unknown token {symbol}"))
+fn token(tree: &Trie<'_>, symbol: &str) -> Result<Token> {
+    get_value(tree, token_key(symbol))?.with_context(|| format!("unknown token {symbol}"))
 }
-fn write_token(tree: &Trie<'_>, root: &mut Id, t: &Token) -> Result<()> {
-    set_value(tree, root, token_key(&t.symbol), t)?;
-    set_value(tree, root, token_number_key(t.number), &t.symbol)?;
+fn write_token(tree: &Trie<'_>, t: &Token) -> Result<()> {
+    set_value(tree, token_key(&t.symbol), t)?;
+    set_value(tree, token_number_key(t.number), &t.symbol)?;
     tree.record("token", t.symbol.clone(), t)
 }
-fn template(tree: &Trie<'_>, root: Id, id: Id) -> Result<Template> {
-    get_value(tree, root, id)?.with_context(|| format!("unknown template {id}"))
+/// A template in the parent block's registry. No transaction can use one
+/// that its own block deploys.
+fn template(tree: &Trie<'_>, id: Id) -> Result<Template> {
+    let bytes = tree
+        .parent(Space::Registry, id)?
+        .with_context(|| format!("unknown template {id}"))?;
+    decode(&bytes)
 }
-fn slot(tree: &Trie<'_>, root: Id, t: &Template, caller: Id, slot: u64) -> Result<u64> {
-    Ok(get_value(tree, root, slot_key(t.id, t.owner(caller), slot))?.unwrap_or_default())
+fn slot(tree: &Trie<'_>, t: &Template, caller: Id, slot: u64) -> Result<u64> {
+    Ok(get_value(tree, slot_key(t.id, t.owner(caller), slot))?.unwrap_or_default())
 }
 fn slot_span(base: u64, count: u8) -> Result<std::ops::RangeInclusive<u64>> {
     ensure!(
@@ -208,25 +200,18 @@ fn slot_span(base: u64, count: u8) -> Result<std::ops::RangeInclusive<u64>> {
         .context("template slot span overflows")?;
     Ok(base..=last)
 }
-fn read_cells(
-    tree: &Trie<'_>,
-    root: Id,
-    t: &Template,
-    caller: Id,
-    base: u64,
-) -> Result<[u64; STATE_CELLS]> {
+fn read_cells(tree: &Trie<'_>, t: &Template, caller: Id, base: u64) -> Result<[u64; STATE_CELLS]> {
     let mut cells = [0; STATE_CELLS];
     for (dst, slot_id) in cells.iter_mut().zip(slot_span(base, t.cells)?) {
-        *dst = slot(tree, root, t, caller, slot_id)?;
+        *dst = slot(tree, t, caller, slot_id)?;
     }
     Ok(cells)
 }
-fn resolve_program(tree: &Trie<'_>, root: Id, source: &str) -> Result<Program> {
+fn resolve_program(tree: &Trie<'_>, source: &str) -> Result<Program> {
     // A registered callee only points to templates that already existed on deployment.
     // Bound both recursion and total expansion when rebuilding reusable prover data.
     fn resolve(
         tree: &Trie<'_>,
-        root: Id,
         src: &str,
         depth: usize,
         budget: &std::cell::Cell<usize>,
@@ -238,24 +223,23 @@ fn resolve_program(tree: &Trie<'_>, root: Id, source: &str) -> Result<Program> {
             .context("expanded template source exceeds compiler budget")?;
         budget.set(left);
         circuit::compile(src, &|id| {
-            let callee = template(tree, root, id)?;
+            let callee = template(tree, id)?;
             ensure!(
                 callee.kind != Kind::Contract,
                 "TEMPLATE_CALL needs a private template"
             );
-            resolve(tree, root, &callee.source, depth + 1, budget)
+            resolve(tree, &callee.source, depth + 1, budget)
         })
     }
     resolve(
         tree,
-        root,
         source,
         0,
         &std::cell::Cell::new(circuit::MAX_SOURCE * 16),
     )
 }
-fn save_template(tree: &Trie<'_>, root: &mut Id, t: &Template) -> Result<()> {
-    set_value(tree, root, t.id, t)?;
+fn save_template(tree: &Trie<'_>, t: &Template) -> Result<()> {
+    tree.set(Space::Registry, t.id, encode(t)?);
     tree.record("template", t.id.to_string(), t)
 }
 pub fn bond_key(validator: Id) -> Id {
@@ -266,21 +250,21 @@ pub fn bond_key(validator: Id) -> Id {
 pub fn bond_index_key() -> Id {
     hash("Shera v4 bond index", &[])
 }
-fn bond(tree: &Trie<'_>, root: Id, validator: Id) -> Result<Option<Bond>> {
-    get_value(tree, root, bond_key(validator))
+fn bond(tree: &Trie<'_>, validator: Id) -> Result<Option<Bond>> {
+    get_value(tree, bond_key(validator))
 }
-fn bond_index(tree: &Trie<'_>, root: Id) -> Result<Vec<Id>> {
-    Ok(get_value(tree, root, bond_index_key())?.unwrap_or_default())
+fn bond_index(tree: &Trie<'_>) -> Result<Vec<Id>> {
+    Ok(get_value(tree, bond_index_key())?.unwrap_or_default())
 }
-fn bonds_in_state(tree: &Trie<'_>, root: Id) -> Result<Vec<Bond>> {
-    bond_index(tree, root)?
+fn bonds_in_state(tree: &Trie<'_>) -> Result<Vec<Bond>> {
+    bond_index(tree)?
         .into_iter()
-        .map(|id| bond(tree, root, id)?.context("bond index names a missing bond"))
+        .map(|id| bond(tree, id)?.context("bond index names a missing bond"))
         .collect()
 }
-fn save_bond(tree: &Trie<'_>, root: &mut Id, key: Id, record: &Bond) -> Result<()> {
-    set_value(tree, root, bond_key(key), record)?;
-    let mut index = bond_index(tree, *root)?;
+fn save_bond(tree: &Trie<'_>, key: Id, record: &Bond) -> Result<()> {
+    set_value(tree, bond_key(key), record)?;
+    let mut index = bond_index(tree)?;
     match (record.amount.0 > 0, index.binary_search(&key)) {
         (true, Err(at)) => index.insert(at, key),
         (false, Ok(at)) => {
@@ -288,11 +272,10 @@ fn save_bond(tree: &Trie<'_>, root: &mut Id, key: Id, record: &Bond) -> Result<(
         }
         _ => return Ok(()),
     }
-    set_value(tree, root, bond_index_key(), &index)
+    set_value(tree, bond_index_key(), &index)
 }
 fn settle_epoch(
     tree: &Trie<'_>,
-    state: &mut Id,
     rules: Option<&StakeRules>,
     height: u64,
     time: u64,
@@ -302,7 +285,7 @@ fn settle_epoch(
         return Ok(None);
     };
     let target = height.checked_add(1).context("stake height exhausted")?;
-    let mut entries = bonds_in_state(tree, *state)?;
+    let mut entries = bonds_in_state(tree)?;
     for entry in &mut entries {
         if let Some(exit) = &mut entry.exit
             && exit.inactive_from == target
@@ -312,7 +295,7 @@ fn settle_epoch(
                 time.checked_add(rules.withdrawal_delay_ms)
                     .context("withdrawal timestamp overflows")?,
             );
-            save_bond(tree, state, entry.validator_key.id(), entry)?;
+            save_bond(tree, entry.validator_key.id(), entry)?;
         }
     }
     let mut candidates = entries
@@ -416,8 +399,7 @@ pub struct Ledger {
     id: Id,
     prepared: RefCell<VecDeque<(Id, Arc<PreparedCircuit>)>>,
     transitions: Arc<TransitionCache>,
-    /// The last pruning interval this process completed.
-    pruned: u64,
+    index: Arc<Index>,
 }
 
 // One validated block per node, shared by its independent SQLite connections.
@@ -436,6 +418,7 @@ impl TransitionCache {
     fn check(
         &self,
         db: &Connection,
+        index: &Index,
         genesis: &Genesis,
         parent: &Header,
         current: &ValidatorSet,
@@ -448,7 +431,7 @@ impl TransitionCache {
             return Ok(prior.clone());
         }
         let transition = Arc::new(validate_transition(
-            db, genesis, parent, current, block, header,
+            db, index, genesis, parent, current, block, header,
         )?);
         self.remember(transition.clone());
         Ok(transition)
@@ -481,7 +464,7 @@ impl Ledger {
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(
             matches!(version, 0 | DB_VERSION),
-            "this database belongs to an earlier protocol. Protocol 4 needs a fresh database"
+            "this database has another storage format. Sync a fresh one from a peer"
         );
         db.pragma_update(None, "journal_mode", "WAL")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -500,19 +483,13 @@ impl Ledger {
             );
         } else {
             let tree = Trie::new(&tx);
-            let mut roots = Roots::empty();
             for validator in &genesis.validators {
-                set_value(
-                    &tree,
-                    &mut roots.state,
-                    signer_key(validator.key),
-                    &validator.public_key,
-                )?;
+                set_value(&tree, signer_key(validator.key), &validator.public_key)?;
             }
-            write_token(&tree, &mut roots.state, &Token::native())?;
-            set_value(&tree, &mut roots.state, token_count_key(), &1u64)?;
+            write_token(&tree, &Token::native())?;
+            set_value(&tree, token_count_key(), &1u64)?;
             for (a, n) in &genesis.allocations {
-                set_balance(&tree, &mut roots.state, *a, NATIVE, n.0)?;
+                set_balance(&tree, *a, NATIVE, n.0)?;
             }
             let committee = genesis.committee();
             let set_id = committee.id()?;
@@ -520,7 +497,7 @@ impl Ledger {
                 for v in &committee.members {
                     let owner = address(v.key);
                     let locked = u128::from(v.power) * UNIT;
-                    sub_balance(&tree, &mut roots.state, owner, NATIVE, locked)?;
+                    sub_balance(&tree, owner, NATIVE, locked)?;
                     let b = Bond {
                         owner,
                         validator_key: v.public_key.clone(),
@@ -529,12 +506,12 @@ impl Ledger {
                         activates: 0,
                         exit: None,
                     };
-                    save_bond(&tree, &mut roots.state, v.key, &b)?;
+                    save_bond(&tree, v.key, &b)?;
                 }
             }
             set_metadata(&tx, "committee", &committee)?;
             for &(name, code) in BOOTSTRAP {
-                let program = resolve_program(&tree, roots.registry, code)?;
+                let program = resolve_program(&tree, code)?;
                 let t = Registration {
                     source: code,
                     kind: Kind::Account,
@@ -544,9 +521,11 @@ impl Ledger {
                     height: 0,
                 }
                 .private(&program)?;
-                save_template(&tree, &mut roots.registry, &t)?;
+                save_template(&tree, &t)?;
             }
-            tree.flush([roots.state, roots.registry])?;
+            let changes = tree.finish(&Nodes::default())?;
+            changes.apply(&tx, None)?;
+            let [state_root, registry_root] = changes.roots;
             let header = Header {
                 protocol: genesis.protocol,
                 genesis: id,
@@ -557,8 +536,8 @@ impl Ledger {
                 producer: Id::default(),
                 validators: set_id,
                 next_validators: set_id,
-                state_root: roots.state,
-                registry_root: roots.registry,
+                state_root,
+                registry_root,
                 tx_root: tx_root(&[])?,
                 receipt_root: receipt_root(&[])?,
                 tx_count: 0,
@@ -586,23 +565,27 @@ impl Ledger {
             id,
             prepared: RefCell::default(),
             transitions: Arc::default(),
-            pruned: 0,
+            index: Arc::default(),
         })
     }
     pub fn open(path: &Path) -> Result<Self> {
-        Self::open_with_cache(path, Arc::default())
+        Self::open_shared(path, Arc::default(), Arc::default())
     }
     pub(crate) fn open_worker(&self, path: &Path) -> Result<Self> {
-        Self::open_with_cache(path, self.transitions.clone())
+        Self::open_shared(path, self.transitions.clone(), self.index.clone())
     }
-    fn open_with_cache(path: &Path, transitions: Arc<TransitionCache>) -> Result<Self> {
+    fn open_shared(
+        path: &Path,
+        transitions: Arc<TransitionCache>,
+        index: Arc<Index>,
+    ) -> Result<Self> {
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .with_context(|| format!("opening {} (run shera init first)", path.display()))?;
         setup(&db)?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(
             version == DB_VERSION,
-            "database is uninitialized or belongs to another protocol version"
+            "database is uninitialized or has another storage format"
         );
         let genesis: Genesis = metadata(&db, "genesis")?;
         genesis.validate()?;
@@ -613,7 +596,7 @@ impl Ledger {
             id,
             prepared: RefCell::default(),
             transitions,
-            pruned: 0,
+            index,
         })
     }
     pub fn genesis(&self) -> &Genesis {
@@ -625,6 +608,24 @@ impl Ledger {
     }
     pub fn head(&self) -> Result<Header> {
         metadata(&self.db, "head")
+    }
+    /// Read the head's entries in one transaction.
+    fn read<T>(&self, query: impl FnOnce(&Trie<'_>) -> Result<T>) -> Result<T> {
+        let db = self.db.unchecked_transaction()?;
+        query(&Trie::new(&db))
+    }
+    /// The head with the nodes of its trees, in one transaction.
+    fn trees(&self) -> Result<(Transaction<'_>, Header, Arc<Nodes>)> {
+        let mut index = self.index.hold()?;
+        let db = self.db.unchecked_transaction()?;
+        let head: Header = metadata(&db, "head")?;
+        let nodes = index.at(&db, head.height, roots(&head))?;
+        Ok((db, head, nodes))
+    }
+    /// Read the nodes of both trees into memory. The first block or proof
+    /// otherwise does so, which takes a while once the state is large.
+    pub fn load_index(&self) -> Result<()> {
+        self.trees().map(drop)
     }
     /// Opt in at genesis. Body retention is local and never changes block validity.
     pub fn retain_blocks(&mut self, count: u64) -> Result<()> {
@@ -657,10 +658,10 @@ impl Ledger {
         metadata(&self.db, "committee")
     }
     pub fn bond(&self, id: Id) -> Result<Option<Bond>> {
-        bond(&Trie::new(&self.db), self.head()?.state_root, id)
+        self.read(|tree| bond(tree, id))
     }
     pub fn bonds(&self) -> Result<Vec<Bond>> {
-        bonds_in_state(&Trie::new(&self.db), self.head()?.state_root)
+        self.read(bonds_in_state)
     }
     pub fn block(&self, height: u64) -> Result<Option<Block>> {
         if height == 0 {
@@ -707,54 +708,6 @@ impl Ledger {
         }
         Ok(headers)
     }
-    /// Local upkeep for a node with a body window. Every 1,024 heights it
-    /// deletes trie nodes that no retained header can reach.
-    pub fn maintain(&mut self) -> Result<Option<usize>> {
-        let Some(window) = body_window(&self.db)? else {
-            return Ok(None);
-        };
-        let interval = self.head()?.height / PRUNE_INTERVAL;
-        if interval <= self.pruned {
-            return Ok(None);
-        }
-        let removed = self.prune_state(window)?;
-        self.pruned = interval;
-        Ok(Some(removed))
-    }
-    /// Keep the trie nodes reachable from genesis and the retained window of
-    /// headers, and delete the rest. Historical paths outside the window stop.
-    pub fn prune_state(&mut self, window: u64) -> Result<usize> {
-        ensure!(window > 0, "keep at least one state root");
-        let db = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let head: Header = metadata(&db, "head")?;
-        let first = head.height.saturating_sub(window - 1).max(1);
-        let mut roots = Vec::new();
-        for height in std::iter::once(0).chain(first..=head.height) {
-            if let Some(h) = stored_header(&db, height)? {
-                roots.extend([h.state_root, h.registry_root]);
-            }
-        }
-        let keep = merkle::reachable(&db, &roots)?;
-        db.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS keep_nodes(id BLOB PRIMARY KEY) WITHOUT ROWID;
-             DELETE FROM keep_nodes;",
-        )?;
-        {
-            let mut insert = db.prepare_cached("INSERT INTO keep_nodes(id) VALUES(?)")?;
-            for id in &keep {
-                insert.execute([id])?;
-            }
-        }
-        let removed = db.execute(
-            "DELETE FROM trie WHERE id NOT IN (SELECT id FROM keep_nodes)",
-            [],
-        )?;
-        db.execute("DELETE FROM keep_nodes", [])?;
-        db.commit()?;
-        Ok(removed)
-    }
     pub fn receipt(&self, id: Id) -> Result<Option<Receipt>> {
         read_receipt(&self.db, id)
     }
@@ -764,7 +717,7 @@ impl Ledger {
         ids.iter().map(|&id| read_receipt(&db, id)).collect()
     }
     pub fn account(&self, a: Id) -> Result<Account> {
-        account(&Trie::new(&self.db), self.head()?.state_root, a)
+        self.read(|tree| account(tree, a))
     }
     /// The next nonce for a sender, after its finalized and locally pending transactions.
     pub fn next_nonce(&self, sender: Id) -> Result<u64> {
@@ -780,10 +733,10 @@ impl Ledger {
         })
     }
     pub fn balance(&self, a: Id, symbol: &str) -> Result<u128> {
-        balance(&Trie::new(&self.db), self.head()?.state_root, a, symbol)
+        self.read(|tree| balance(tree, a, symbol))
     }
     pub fn token(&self, symbol: &str) -> Result<Token> {
-        token(&Trie::new(&self.db), self.head()?.state_root, symbol)
+        self.read(|tree| token(tree, symbol))
     }
     pub fn tokens(&self) -> Result<Vec<Token>> {
         merkle::list(&self.db, "token")
@@ -792,129 +745,79 @@ impl Ledger {
         merkle::list(&self.db, "template")
     }
     pub fn template(&self, id: Id) -> Result<Template> {
-        template(&Trie::new(&self.db), self.head()?.registry_root, id)
+        self.read(|tree| template(tree, id))
     }
     /// Compile private template source against the current registry.
     pub fn compile(&self, source: &str) -> Result<Program> {
-        resolve_program(&Trie::new(&self.db), self.head()?.registry_root, source)
+        self.read(|tree| resolve_program(tree, source))
     }
     pub fn slot(&self, id: Id, caller: Id, key: u64) -> Result<u64> {
-        let head = self.head()?;
-        let tree = Trie::new(&self.db);
-        slot(
-            &tree,
-            head.state_root,
-            &template(&tree, head.registry_root, id)?,
-            caller,
-            key,
-        )
+        self.read(|tree| slot(tree, &template(tree, id)?, caller, key))
     }
-    /// Trie nodes by identifier, for peers importing a snapshot.
-    pub fn trie_records(&self, ids: &[Id]) -> Result<Vec<Option<NodeRecord>>> {
+    /// A contract storage value, global when `owner` is None.
+    pub fn contract_value(&self, contract: Id, owner: Option<Id>, key: u128) -> Result<u128> {
+        let key = contract_key(contract, owner, key);
+        let value: Option<Amount> = self.read(|tree| get_value(tree, key))?;
+        Ok(value.unwrap_or_default().0)
+    }
+    /// A Merkle path at a height, if every later change is still stored.
+    pub fn path(&self, height: u64, key: Id, registry: bool) -> Result<MerklePath> {
+        self.path_within(height, key, registry, usize::MAX)
+    }
+    /// The same for a peer. Rebuilding an older height stops after about
+    /// `budget` bytes of changes.
+    pub(crate) fn path_within(
+        &self,
+        height: u64,
+        key: Id,
+        registry: bool,
+        budget: usize,
+    ) -> Result<MerklePath> {
+        let (db, _, nodes) = self.trees()?;
+        let header = stored_header(&db, height)?.context("header not found")?;
+        let past = nodes.rebuild(&db, height, budget)?;
         ensure!(
-            ids.len() <= merkle::IMPORT_BATCH,
-            "too many trie nodes requested"
+            past.roots == roots(&header),
+            "the stored changes do not lead back to height {height}"
         );
-        merkle::records(&self.db, ids)
+        let space = if registry {
+            Space::Registry
+        } else {
+            Space::State
+        };
+        nodes.prove(&db, &past, space, key)
     }
-    /// Copy the state and registry tries under a certified header from a
-    /// peer into this fresh database. Call `adopt` with the header next.
-    pub fn import_state(
-        &mut self,
-        header: &Header,
-        fetch: impl FnMut(&[Id]) -> Result<Vec<Option<NodeRecord>>>,
-    ) -> Result<usize> {
-        ensure!(
-            self.head()?.height == 0,
-            "snapshot import needs a fresh database"
-        );
-        let db = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let written = merkle::import(&db, &[header.state_root, header.registry_root], fetch)?;
-        db.commit()?;
-        Ok(written)
+    /// Part of a tree at the head, for a joining node.
+    pub fn page(&self, space: Space, start: u64) -> Result<(Header, StatePage)> {
+        let (db, head, nodes) = self.trees()?;
+        let page = nodes.page(&db, space, start)?;
+        Ok((head, page))
     }
-    /// Start from a certified header whose state this database now holds.
-    /// The caller verified the header, for example with a light client from
-    /// genesis. Token and template listings are checked against the tries.
-    pub fn adopt(
-        &mut self,
-        certified: &CertifiedHeader,
-        committee: &ValidatorSet,
-        tokens: &[Token],
-        templates: &[Template],
-    ) -> Result<()> {
+    /// What blocks after a height changed, for a joining node.
+    pub fn changes(&self, after: u64) -> Result<(Header, StateChanges)> {
+        let db = self.db.unchecked_transaction()?;
+        let head: Header = metadata(&db, "head")?;
+        let changes = merkle::changes_after(&db, after, head.height)?;
+        Ok((head, changes))
+    }
+    /// Copy a peer's state into this fresh database. The peer has finalized
+    /// height `from`, so what it returns is at least that recent.
+    pub fn import(&mut self, from: u64) -> Result<Import<'_>> {
         let db = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let head: Header = metadata(&db, "head")?;
-        let target = &certified.header;
-        ensure!(
-            head.height == 0 && target.height > 0 && target.genesis == self.id,
-            "a snapshot extends a fresh database of the same chain"
-        );
-        ensure!(
-            committee.id()? == target.next_validators,
-            "committee does not follow the snapshot header"
-        );
-        let tree = Trie::new(&db);
-        // Reading any key walks from each root and fails on a missing node.
-        tree.lookup(target.state_root, Id::default())?;
-        tree.lookup(target.registry_root, Id::default())?;
-        for t in tokens {
-            ensure!(
-                get_value::<Token>(&tree, target.state_root, token_key(&t.symbol))?.as_ref()
-                    == Some(t),
-                "token listing differs from the snapshot state"
-            );
-            tree.record("token", t.symbol.clone(), t)?;
-        }
-        for t in templates {
-            ensure!(
-                get_value::<Template>(&tree, target.registry_root, t.id)?.as_ref() == Some(t),
-                "template listing differs from the snapshot registry"
-            );
-            tree.record("template", t.id.to_string(), t)?;
-        }
-        tree.flush([target.state_root, target.registry_root])?;
-        db.execute(
-            "INSERT INTO certificates(height,bytes,receipt_ids,handoff) VALUES(?,?,NULL,?)",
-            params![
-                i64::try_from(target.height)?,
-                encode(certified)?,
-                certified.next_committee.is_some()
-            ],
-        )?;
-        set_metadata(&db, "head", target)?;
-        set_metadata(&db, "committee", committee)?;
-        set_metadata(&db, "snapshot", &target.height)?;
-        db.commit()?;
-        Ok(())
+        ensure!(head.height == 0, "snapshot import needs a fresh database");
+        Ok(Import {
+            nodes: Nodes::scan(&db, 0)?,
+            db,
+            index: &self.index,
+            chain: self.id,
+            next: Some((Space::State, 0)),
+            through: from,
+        })
     }
-    /// A contract storage value, global when `owner` is None.
-    pub fn contract_value(&self, contract: Id, owner: Option<Id>, key: u128) -> Result<u128> {
-        let tree = Trie::new(&self.db);
-        let value: Option<Amount> = get_value(
-            &tree,
-            self.head()?.state_root,
-            contract_key(contract, owner, key),
-        )?;
-        Ok(value.unwrap_or_default().0)
-    }
-    pub fn path(&self, height: u64, key: Id, registry: bool) -> Result<MerklePath> {
-        let header = stored_header(&self.db, height)?.context("header not found")?;
-        merkle::prove(
-            &self.db,
-            if registry {
-                header.registry_root
-            } else {
-                header.state_root
-            },
-            key,
-        )
-    }
-    fn prepared(&self, tree: &Trie<'_>, root: Id, t: &Template) -> Result<Arc<PreparedCircuit>> {
+    fn prepared(&self, tree: &Trie<'_>, t: &Template) -> Result<Arc<PreparedCircuit>> {
         let mut cache = self.prepared.borrow_mut();
         if let Some(i) = cache.iter().position(|(id, _)| *id == t.id) {
             let entry = cache.remove(i).expect("cached position exists");
@@ -923,7 +826,7 @@ impl Ledger {
             return Ok(result);
         }
         ensure!(t.kind != Kind::Contract, "contracts have no circuit");
-        let program = resolve_program(tree, root, &t.source)?;
+        let program = resolve_program(tree, &t.source)?;
         let height = program.height();
         // The expanded preprocessing matrices grow linearly with the trace height.
         while cache
@@ -954,7 +857,6 @@ impl Ledger {
     ) -> Result<SignedTx> {
         let db = self.db.unchecked_transaction()?;
         let tree = Trie::new(&db);
-        let head: Header = metadata(&db, "head")?;
         ensure!(intent.chain == self.id, "transaction names another chain");
         intent.action.validate_shape()?;
         // The output is part of the signed intent, so evaluate it before deriving the transcript.
@@ -967,9 +869,9 @@ impl Ledger {
             outputs,
         } = &mut intent.action
         {
-            let t = template(&tree, head.registry_root, *id)?;
-            let p = self.prepared(&tree, head.registry_root, &t)?;
-            let old = read_cells(&tree, head.state_root, &t, caller, *s)?;
+            let t = template(&tree, *id)?;
+            let p = self.prepared(&tree, &t)?;
+            let old = read_cells(&tree, &t, caller, *s)?;
             let env = Environment {
                 caller,
                 slot: *s,
@@ -1012,10 +914,10 @@ impl Ledger {
             }
             _ => ActionProof::None,
         };
-        let a = account(&tree, head.state_root, intent.sender)?;
+        let a = account(&tree, intent.sender)?;
         let policy_proof = if let Some(template_id) = a.policy.as_ref().and_then(|p| p.template) {
-            let t = template(&tree, head.registry_root, template_id)?;
-            let p = self.prepared(&tree, head.registry_root, &t)?;
+            let t = template(&tree, template_id)?;
+            let p = self.prepared(&tree, &t)?;
             let inputs = intent.action.policy_inputs(intent.id()?);
             let public = inputs
                 .get(..usize::from(t.public))
@@ -1052,7 +954,7 @@ impl Ledger {
         let message = tx.authorization()?;
         for key in keys {
             let approval = Approval::new(key, message);
-            let approval = if registered_key(&tree, head.state_root, approval.key)?.is_some() {
+            let approval = if registered_key(&tree, approval.key)?.is_some() {
                 approval
             } else {
                 approval.with_public_key(key)
@@ -1060,7 +962,7 @@ impl Ledger {
             tx.approvals.push(approval);
         }
         tx.approvals.sort_by_key(|a| a.key);
-        tx.verify_approvals(&a, |id| registered_key(&tree, head.state_root, id))?;
+        tx.verify_approvals(&a, |id| registered_key(&tree, id))?;
         Ok(tx)
     }
     /// Execute an unsigned intent against the current head and discard the
@@ -1073,11 +975,9 @@ impl Ledger {
         let db = self.db.unchecked_transaction()?;
         let tree = Trie::new(&db);
         let head: Header = metadata(&db, "head")?;
-        let mut roots = Roots::from(&head);
-        tree.stage_state(&mut roots.state);
         let time = next_time(&self.genesis, &head)?;
         let ex = Execution::new(&tree, &self.genesis, self.id, &head, Id::default(), time)?;
-        let sender = account(&tree, roots.state, intent.sender)?;
+        let sender = account(&tree, intent.sender)?;
         let tx = SignedTx {
             intent,
             approvals: Vec::new(),
@@ -1085,7 +985,7 @@ impl Ledger {
             policy_proof: None,
         };
         tx.intent.action.validate_shape()?;
-        ex.execute(&mut roots, &tx, sender)
+        ex.execute(&tx, sender)
     }
     /// Sign a batch of contract calls. Validators compute every result, so
     /// the wallet only assigns consecutive nonces per signer.
@@ -1128,8 +1028,9 @@ impl Ledger {
             fee_cap,
         } = options;
         ensure!((1..=limit).contains(&actions.len()), "invalid batch size");
-        let head = self.head()?;
-        let tree = Trie::new(&self.db);
+        let db = self.db.unchecked_transaction()?;
+        let head: Header = metadata(&db, "head")?;
+        let tree = Trie::new(&db);
         let fee_cap = match fee_cap {
             Some(cap) => cap,
             None => Amount(
@@ -1163,7 +1064,7 @@ impl Ledger {
             let signer = match signers.entry(sender) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let state = account(&tree, head.state_root, sender)?;
+                    let state = account(&tree, sender)?;
                     if let Some(policy) = &state.policy {
                         ensure!(
                             policy.threshold == 1
@@ -1172,7 +1073,7 @@ impl Ledger {
                             "batch signer cannot satisfy wallet policy"
                         );
                     }
-                    let pending: Option<i64> = self.db.query_row(
+                    let pending: Option<i64> = db.query_row(
                         "SELECT MAX(nonce) FROM pending WHERE sender=?",
                         [sender],
                         |r| r.get(0),
@@ -1181,7 +1082,7 @@ impl Ledger {
                         Some(n) => state.nonce.max(u64::try_from(n)? + 1),
                         None => state.nonce,
                     };
-                    let include_key = registered_key(&tree, head.state_root, key_id)?.is_none();
+                    let include_key = registered_key(&tree, key_id)?.is_none();
                     entry.insert(Signer { nonce, include_key })
                 }
             };
@@ -1205,6 +1106,7 @@ impl Ledger {
             signing.push((key, signer.include_key));
         }
         drop(tree);
+        drop(db);
         let budget = if limit > MAX_BLOCK_TXS {
             usize::MAX
         } else {
@@ -1277,6 +1179,7 @@ impl Ledger {
         };
         let (mut block, transition) = assemble(
             &db,
+            &self.index,
             &self.genesis,
             self.id,
             &parent,
@@ -1301,9 +1204,7 @@ impl Ledger {
         )];
         block.final_round = Some(round);
         block.verify_certified(&parent, &self.genesis, &current)?;
-        transition.changes.apply(&db)?;
-        commit_block(&db, &block, &transition.receipts)?;
-        db.commit()?;
+        finalize(db, &self.index, &block, &transition)?;
         self.transitions.finalized(block.header.height);
         Ok(Some((block, transition.receipts)))
     }
@@ -1353,6 +1254,7 @@ impl Ledger {
             let txs = pending(&db)?;
             let (block, transition) = assemble(
                 &db,
+                &self.index,
                 &self.genesis,
                 self.id,
                 &parent,
@@ -1415,7 +1317,7 @@ impl Ledger {
                 );
             }
             self.transitions
-                .check(&db, &self.genesis, &parent, &current, block)?;
+                .check(&db, &self.index, &self.genesis, &parent, &current, block)?;
             remember_vote(&db, height, round, Phase::Prevote, hash)?;
         }
         db.commit()?;
@@ -1453,8 +1355,14 @@ impl Ledger {
         if !has_vote(&db, height, round, Phase::Precommit, hash)? {
             let prevote = vote_at(&db, height, round, Phase::Prevote)?;
             if prevote != Some(hash) {
-                self.transitions
-                    .check(&db, &self.genesis, &parent, &current, block)?;
+                self.transitions.check(
+                    &db,
+                    &self.index,
+                    &self.genesis,
+                    &parent,
+                    &current,
+                    block,
+                )?;
             }
             let locked = LockedBlock {
                 block: block.clone(),
@@ -1487,12 +1395,10 @@ impl Ledger {
         }
         let current: ValidatorSet = metadata(&db, "committee")?;
         block.verify_certified(&parent, &self.genesis, &current)?;
-        let transition = self
-            .transitions
-            .check(&db, &self.genesis, &parent, &current, block)?;
-        transition.changes.apply(&db)?;
-        commit_block(&db, block, &transition.receipts)?;
-        db.commit()?;
+        let transition =
+            self.transitions
+                .check(&db, &self.index, &self.genesis, &parent, &current, block)?;
+        finalize(db, &self.index, block, &transition)?;
         self.transitions.finalized(block.header.height);
         Ok(())
     }
@@ -1597,7 +1503,7 @@ impl Ledger {
                         return Ok((id, None));
                     }
                     i.action.validate_shape()?;
-                    let acct = account(&tree, head.state_root, i.sender)?;
+                    let acct = account(&tree, i.sender)?;
                     tx.verify_approvals(&acct, |key| ex.parent_key(key))?;
                     ensure!(
                         i.nonce >= acct.nonce && i.nonce - acct.nonce <= MAX_BLOCK_TXS as u64,
@@ -1657,6 +1563,124 @@ impl Ledger {
         }
         db.commit()?;
         Ok((ids, refused))
+    }
+}
+/// A peer's state on its way into a fresh database. Nothing is stored before
+/// `adopt`, and dropping this discards it.
+pub struct Import<'a> {
+    db: Transaction<'a>,
+    index: &'a Index,
+    chain: Id,
+    nodes: Nodes,
+    next: Option<(Space, u64)>,
+    through: u64,
+}
+impl Import<'_> {
+    /// The next page to ask for, or `None` once both trees are complete.
+    pub fn wanted(&self) -> Option<(Space, u64)> {
+        self.next
+    }
+    /// Every entry stored so far holds its value at this height or a later one.
+    pub fn through(&self) -> u64 {
+        self.through
+    }
+    /// Store the wanted page after checking it against a certified header.
+    pub fn page(&mut self, header: &Header, page: StatePage) -> Result<()> {
+        let (space, start) = self.next.context("both trees are complete")?;
+        ensure!(
+            header.height >= self.through,
+            "peer returned the state of an earlier block"
+        );
+        let next = page.verify(start, roots(header)[space as usize])?;
+        self.store(
+            page.entries
+                .into_iter()
+                .map(|(key, value)| (space, key, value)),
+        )?;
+        self.next = match (next, space) {
+            (Some(start), _) => Some((space, start)),
+            (None, Space::State) => Some((Space::Registry, 0)),
+            (None, Space::Registry) => None,
+        };
+        Ok(())
+    }
+    /// Store what blocks after `through` changed, up to a certified header.
+    /// Only `adopt` can tell whether the peer returned all of it.
+    pub fn changes(&mut self, header: &Header, changes: StateChanges) -> Result<()> {
+        ensure!(
+            changes.through > self.through && changes.through <= header.height,
+            "peer returned the changes of other blocks"
+        );
+        self.store(changes.entries)?;
+        self.through = changes.through;
+        Ok(())
+    }
+    fn store(&mut self, entries: impl IntoIterator<Item = (Space, Id, Vec<u8>)>) -> Result<()> {
+        let tree = Trie::new(&self.db);
+        for (space, key, value) in entries {
+            tree.set(space, key, value);
+        }
+        let changes = tree.finish(&self.nodes)?;
+        changes.apply(&self.db, None)?;
+        self.nodes.patch(&changes);
+        Ok(())
+    }
+    /// Start from a certified header whose state this now holds. The caller
+    /// verified the header, for example with a light client from genesis.
+    pub fn adopt(self, certified: &CertifiedHeader, committee: &ValidatorSet) -> Result<()> {
+        let Self {
+            db,
+            index,
+            chain,
+            nodes,
+            ..
+        } = self;
+        let target = &certified.header;
+        ensure!(
+            target.height > 0 && target.genesis == chain,
+            "a snapshot extends a fresh database of the same chain"
+        );
+        ensure!(
+            committee.id()? == target.next_validators,
+            "committee does not follow the snapshot header"
+        );
+        ensure!(
+            nodes.roots() == roots(target),
+            "imported state differs from the snapshot header"
+        );
+        // The token and template lists follow from the state.
+        let tree = Trie::new(&db);
+        let count: u64 = get_value(&tree, token_count_key())?.context("missing asset counter")?;
+        for number in 0..count {
+            let symbol: String = get_value(&tree, token_number_key(number))?
+                .with_context(|| format!("unknown asset number {number}"))?;
+            tree.record("token", symbol.clone(), &token(&tree, &symbol)?)?;
+        }
+        merkle::each_entry(&db, Space::Registry, |key, value| {
+            // The registry also maps each name and version to a template.
+            if let Ok(t) = decode::<Template>(&value)
+                && t.id == key
+            {
+                tree.record("template", t.id.to_string(), &t)?;
+            }
+            Ok(())
+        })?;
+        tree.finish(&nodes)?.apply(&db, None)?;
+        db.execute(
+            "INSERT INTO certificates(height,bytes,receipt_ids,handoff) VALUES(?,?,NULL,?)",
+            params![
+                i64::try_from(target.height)?,
+                encode(certified)?,
+                certified.next_committee.is_some()
+            ],
+        )?;
+        set_metadata(&db, "head", target)?;
+        set_metadata(&db, "committee", committee)?;
+        set_metadata(&db, "snapshot", &target.height)?;
+        let mut index = index.hold()?;
+        db.commit()?;
+        index.replace(target.height, nodes);
+        Ok(())
     }
 }
 // Keep the caller as a worker and use at most one additional core. Each
@@ -1800,6 +1824,21 @@ fn store_block(db: &Connection, block: &Block) -> Result<()> {
     )?;
     set_metadata(db, "head", &block.header)
 }
+/// Store a validated block and its state.
+fn finalize(
+    db: Transaction<'_>,
+    index: &Index,
+    block: &Block,
+    transition: &Transition,
+) -> Result<()> {
+    let height = block.header.height;
+    transition.changes.apply(&db, Some(height))?;
+    commit_block(&db, block, &transition.receipts)?;
+    let mut index = index.hold()?;
+    db.commit()?;
+    index.advance(height, &transition.changes);
+    Ok(())
+}
 fn commit_block(db: &Connection, block: &Block, receipts: &[Receipt]) -> Result<()> {
     store_block(db, block)?;
     retain_history(db, block, receipts, body_window(db)?)?;
@@ -1882,6 +1921,9 @@ fn retain_history(
             db.execute("DELETE FROM blocks WHERE height=?", [expired])? == 1,
             "missing historical block"
         );
+        if let Some(old) = height.checked_sub(window.max(merkle::HISTORY)) {
+            merkle::forget(db, old)?;
+        }
     }
     Ok(())
 }
@@ -1911,11 +1953,10 @@ struct Effects {
 /// A callee's code and the deposits credited to it, as asset number and amount.
 type PreparedCall = (Rc<Contract>, Vec<(u64, u128)>);
 
-/// Contract storage and token access backed by the staged state trie.
+/// Contract storage and token access in a block's view of the state.
 struct LedgerHost<'a> {
     ex: &'a Execution<'a>,
     tree: &'a Trie<'a>,
-    state: &'a mut Id,
     contract: Id,
     holder: Id,
     accounts: &'a [Id],
@@ -1944,17 +1985,11 @@ impl LedgerHost<'_> {
         let mut credited = Vec::new();
         if let Some((asset, amount)) = deposit {
             let number = u64::try_from(asset).context("unknown asset number")?;
-            let symbol: String = get_value(self.tree, *self.state, token_number_key(number))?
+            let symbol: String = get_value(self.tree, token_number_key(number))?
                 .with_context(|| format!("unknown asset number {number}"))?;
-            sub_balance(self.tree, self.state, self.holder, &symbol, amount)
+            sub_balance(self.tree, self.holder, &symbol, amount)
                 .context("contract balance is too low for the call deposit")?;
-            add_balance(
-                self.tree,
-                self.state,
-                contract_account(callee),
-                &symbol,
-                amount,
-            )?;
+            add_balance(self.tree, contract_account(callee), &symbol, amount)?;
             credited.push((number, amount));
         }
         Ok((code, credited))
@@ -1963,30 +1998,25 @@ impl LedgerHost<'_> {
 impl contract::Host for LedgerHost<'_> {
     fn load(&mut self, account: Option<usize>, key: u128) -> Result<u128> {
         let owner = account.map(|i| self.accounts[i]);
-        let value: Option<Amount> = get_value(
-            self.tree,
-            *self.state,
-            contract_key(self.contract, owner, key),
-        )?;
+        let value: Option<Amount> = get_value(self.tree, contract_key(self.contract, owner, key))?;
         Ok(value.unwrap_or_default().0)
     }
     fn store(&mut self, account: Option<usize>, key: u128, value: u128) -> Result<()> {
         let owner = account.map(|i| self.accounts[i]);
         set_value(
             self.tree,
-            self.state,
             contract_key(self.contract, owner, key),
             &Amount(value),
         )
     }
     fn pay(&mut self, asset: u128, amount: u128, account: usize) -> Result<()> {
         let number = u64::try_from(asset).context("unknown asset number")?;
-        let symbol: String = get_value(self.tree, *self.state, token_number_key(number))?
+        let symbol: String = get_value(self.tree, token_number_key(number))?
             .with_context(|| format!("unknown asset number {number}"))?;
         let to = self.accounts[account];
-        sub_balance(self.tree, self.state, self.holder, &symbol, amount)
+        sub_balance(self.tree, self.holder, &symbol, amount)
             .context("contract balance is too low for the payout")?;
-        add_balance(self.tree, self.state, to, &symbol, amount)?;
+        add_balance(self.tree, to, &symbol, amount)?;
         self.payouts.push(Payout {
             symbol,
             amount: Amount(amount),
@@ -2004,7 +2034,7 @@ impl contract::Host for LedgerHost<'_> {
             Some(i) => self.accounts[i],
             None => Id::default(),
         };
-        Ok(get_value(self.tree, *self.state, slot_key(template, owner, slot))?.unwrap_or_default())
+        Ok(get_value(self.tree, slot_key(template, owner, slot))?.unwrap_or_default())
     }
     fn call(
         &mut self,
@@ -2044,7 +2074,6 @@ impl contract::Host for LedgerHost<'_> {
         let mut nested = LedgerHost {
             ex: self.ex,
             tree: self.tree,
-            state: &mut *self.state,
             contract: callee,
             holder: contract_account(callee),
             accounts: &accounts,
@@ -2109,7 +2138,7 @@ impl Execution<'_> {
             return Ok(Rc::clone(entry));
         }
         let entry = Rc::new(CachedTemplate {
-            template: template(self.tree, self.parent.registry_root, id)?,
+            template: template(self.tree, id)?,
         });
         self.last_template.replace(Some(Rc::clone(&entry)));
         Ok(entry)
@@ -2133,7 +2162,7 @@ impl Execution<'_> {
             return Ok(circuit.clone());
         }
         ensure!(t.kind != Kind::Contract, "contracts have no circuit");
-        let program = resolve_program(self.tree, self.parent.registry_root, &t.source)?;
+        let program = resolve_program(self.tree, &t.source)?;
         let circuit = Rc::new(PreparedCircuit::new(program)?);
         ensure!(
             Some(circuit.key()) == t.key,
@@ -2146,7 +2175,8 @@ impl Execution<'_> {
         if let Some(key) = self.key_cache.borrow().get(&id) {
             return Ok(Some(key.clone()));
         }
-        let key = registered_key(self.tree, self.parent.state_root, id)?;
+        let bytes = self.tree.parent(Space::State, signer_key(id))?;
+        let key: Option<PublicKey> = bytes.map(|b| decode(&b)).transpose()?;
         if let Some(k) = &key
             && self.key_cache.borrow().len() < KEY_CACHE
         {
@@ -2224,16 +2254,16 @@ impl Execution<'_> {
     }
     /// Consensus enters here. An error means the transaction is invalid at
     /// this position and cannot be included.
-    fn apply(&self, roots: &mut Roots, tx: &SignedTx) -> Result<Receipt> {
+    fn apply(&self, tx: &SignedTx) -> Result<Receipt> {
         let i = &tx.intent;
         ensure!(i.chain == self.chain, "transaction names another chain");
         ensure!(self.height <= i.expires, "transaction expired");
         i.action.validate_shape()?;
-        let account = account(self.tree, roots.state, i.sender)?;
+        let account = account(self.tree, i.sender)?;
         ensure!(account.nonce == i.nonce, "invalid wallet nonce");
         tx.verify_approvals(&account, |id| self.parent_key(id))?;
         self.check_policy(tx, &account)?;
-        self.execute(roots, tx, account)
+        self.execute(tx, account)
     }
     fn check_policy(&self, tx: &SignedTx, account: &Account) -> Result<()> {
         let i = &tx.intent;
@@ -2242,7 +2272,7 @@ impl Execution<'_> {
             &tx.policy_proof,
         ) {
             (Some(id), Some(stark)) => {
-                let t = template(self.tree, self.parent.registry_root, id)?;
+                let t = template(self.tree, id)?;
                 let circuit = self.circuit(&t)?;
                 let inputs = i.action.policy_inputs(i.id()?);
                 let relevant = inputs
@@ -2267,7 +2297,7 @@ impl Execution<'_> {
 
     /// Charge and record an authorized transaction. Checks before the action
     /// make it invalid. A failed action is undone, charged and recorded.
-    fn execute(&self, roots: &mut Roots, tx: &SignedTx, mut a: Account) -> Result<Receipt> {
+    fn execute(&self, tx: &SignedTx, mut a: Account) -> Result<Receipt> {
         let tree = self.tree;
         let i = &tx.intent;
         let call_template = if let Action::Call { template: id, .. } = &i.action {
@@ -2297,15 +2327,13 @@ impl Execution<'_> {
             .and_then(|v| v.checked_add(i.action.native_value()))
             .context("fee reservation overflow")?;
         ensure!(
-            balance(tree, roots.state, i.sender, NATIVE)? >= reserve,
+            balance(tree, i.sender, NATIVE)? >= reserve,
             "insufficient SHERA for value and fee cap"
         );
-        let saved = *roots;
-        let savepoint = tree.checkpoint();
+        let savepoint = tree.savepoint();
         let original = a.clone();
         let mut effects = Effects::default();
         let outcome = self.run_action(
-            roots,
             tx,
             &mut a,
             call_template.as_deref(),
@@ -2316,7 +2344,6 @@ impl Execution<'_> {
             Ok(output) => (Status::Success, output),
             Err(e) if is_fatal(&e) => return Err(e),
             Err(e) => {
-                *roots = saved;
                 tree.rollback(savepoint);
                 a = original;
                 let gas = effects.gas;
@@ -2330,36 +2357,24 @@ impl Execution<'_> {
         let gas = intrinsic + effects.gas;
         let tip = i.tip.0.min(i.fee_cap.0 - self.base_fee) * u128::from(gas);
         let base = self.base_fee * u128::from(gas);
-        sub_balance(
-            tree,
-            &mut roots.state,
-            i.sender,
-            NATIVE,
-            base + tip + effects.registration,
-        )?;
+        sub_balance(tree, i.sender, NATIVE, base + tip + effects.registration)?;
         if tip > 0 {
-            add_balance(tree, &mut roots.state, address(self.producer), NATIVE, tip)?;
+            add_balance(tree, address(self.producer), NATIVE, tip)?;
         }
         let maintenance = effects.registration - effects.burn;
         if maintenance > 0 {
-            add_balance(
-                tree,
-                &mut roots.state,
-                self.genesis.maintenance,
-                NATIVE,
-                maintenance,
-            )?;
+            add_balance(tree, self.genesis.maintenance, NATIVE, maintenance)?;
         }
         let burned = base + effects.burn;
         a.nonce = a.nonce.checked_add(1).context("wallet nonce exhausted")?;
         for approval in &tx.approvals {
             if let Some(key) = &approval.public_key
-                && registered_key(tree, roots.state, approval.key)?.is_none()
+                && registered_key(tree, approval.key)?.is_none()
             {
-                set_value(tree, &mut roots.state, signer_key(approval.key), key)?;
+                set_value(tree, signer_key(approval.key), key)?;
             }
         }
-        set_value(tree, &mut roots.state, account_key(i.sender), &a)?;
+        set_value(tree, account_key(i.sender), &a)?;
         Ok(Receipt {
             hash: i.id()?,
             height: self.height,
@@ -2376,7 +2391,6 @@ impl Execution<'_> {
 
     fn run_action(
         &self,
-        roots: &mut Roots,
         tx: &SignedTx,
         a: &mut Account,
         call_template: Option<&CachedTemplate>,
@@ -2387,7 +2401,7 @@ impl Execution<'_> {
         let i = &tx.intent;
         match (&i.action, &tx.action_proof) {
             (Action::Send { to, symbol, amount }, ActionProof::None) => {
-                self.apply_send(roots, i.sender, *to, symbol, amount.0)?;
+                self.apply_send(i.sender, *to, symbol, amount.0)?;
                 Ok(None)
             }
             (Action::Faucet { to, amount }, ActionProof::None) => {
@@ -2395,7 +2409,7 @@ impl Execution<'_> {
                     genesis.faucet == Some(i.sender) && amount.0 <= genesis.faucet_limit.0,
                     "invalid faucet request"
                 );
-                self.apply_send(roots, i.sender, *to, NATIVE, amount.0)?;
+                self.apply_send(i.sender, *to, NATIVE, amount.0)?;
                 Ok(None)
             }
             (
@@ -2408,24 +2422,22 @@ impl Execution<'_> {
                 ActionProof::None,
             ) => {
                 ensure!(
-                    get_value::<Token>(tree, roots.state, token_key(symbol))?.is_none(),
+                    get_value::<Token>(tree, token_key(symbol))?.is_none(),
                     "token symbol already registered"
                 );
                 let id = hash(
                     "Shera v1 custom token id",
                     &[&self.parent.genesis.0, symbol.as_bytes()],
                 );
-                let number: u64 = get_value(tree, roots.state, token_count_key())?
-                    .context("missing asset counter")?;
+                let number: u64 =
+                    get_value(tree, token_count_key())?.context("missing asset counter")?;
                 set_value(
                     tree,
-                    &mut roots.state,
                     token_count_key(),
                     &number.checked_add(1).context("asset numbers exhausted")?,
                 )?;
                 write_token(
                     tree,
-                    &mut roots.state,
                     &Token {
                         id,
                         number,
@@ -2436,7 +2448,7 @@ impl Execution<'_> {
                         issuer: Some(i.sender),
                     },
                 )?;
-                set_balance(tree, &mut roots.state, i.sender, symbol, supply.0)?;
+                set_balance(tree, i.sender, symbol, supply.0)?;
                 fx.registration = REGISTER_FEE;
                 fx.burn = REGISTER_FEE;
                 Ok(Some(id))
@@ -2452,7 +2464,7 @@ impl Execution<'_> {
             ) => {
                 let id = Template::address(*kind, source);
                 ensure!(
-                    get_value::<Template>(tree, roots.registry, id)?.is_none(),
+                    tree.get(Space::Registry, id)?.is_none(),
                     "template already deployed"
                 );
                 let version_key = hash(
@@ -2460,7 +2472,7 @@ impl Execution<'_> {
                     &[&i.sender.0, name.as_bytes(), &version.to_le_bytes()],
                 );
                 ensure!(
-                    get_value::<Id>(tree, roots.registry, version_key)?.is_none(),
+                    tree.get(Space::Registry, version_key)?.is_none(),
                     "template name and version already exist"
                 );
                 let registration = Registration {
@@ -2474,14 +2486,10 @@ impl Execution<'_> {
                 let t = if *kind == Kind::Contract {
                     registration.contract(&contract::compile(source)?)
                 } else {
-                    registration.private(&resolve_program(
-                        tree,
-                        self.parent.registry_root,
-                        source,
-                    )?)?
+                    registration.private(&resolve_program(tree, source)?)?
                 };
-                save_template(tree, &mut roots.registry, &t)?;
-                set_value(tree, &mut roots.registry, version_key, &id)?;
+                save_template(tree, &t)?;
+                tree.set(Space::Registry, version_key, encode(&id)?);
                 fx.registration = REGISTER_FEE;
                 fx.burn = REGISTER_FEE * 4 / 5;
                 Ok(Some(id))
@@ -2509,7 +2517,7 @@ impl Execution<'_> {
                     outputs.len() == usize::from(t.cells),
                     "incorrect template output count"
                 );
-                let old = read_cells(tree, roots.state, t, i.sender, *s)?;
+                let old = read_cells(tree, t, i.sender, *s)?;
                 let call = Call {
                     env: Environment {
                         caller: i.sender,
@@ -2523,7 +2531,7 @@ impl Execution<'_> {
                 circuit.verify(call, proof::state_cells(outputs)?, &stark.0)?;
                 let owner = t.owner(i.sender);
                 for (value, cell) in outputs.iter().zip(slot_span(*s, t.cells)?) {
-                    set_value(tree, &mut roots.state, slot_key(*id, owner, cell), value)?;
+                    set_value(tree, slot_key(*id, owner, cell), value)?;
                 }
                 Ok(Some(*id))
             }
@@ -2537,7 +2545,6 @@ impl Execution<'_> {
                 ActionProof::None,
             ) => {
                 self.invoke(
-                    roots,
                     i.sender,
                     Invocation {
                         contract: *contract,
@@ -2568,7 +2575,7 @@ impl Execution<'_> {
                     staking::possession_message(self.parent.genesis, i.sender, id, *peer),
                     possession,
                 )?;
-                let existing = bond(tree, roots.state, id)?.filter(|b| b.amount.0 > 0);
+                let existing = bond(tree, id)?.filter(|b| b.amount.0 > 0);
                 let mut record = if let Some(record) = existing {
                     ensure!(
                         record.owner == i.sender && record.exit.is_none(),
@@ -2580,7 +2587,7 @@ impl Execution<'_> {
                         amount.0 >= rules.minimum_bond.0,
                         "below minimum validator bond"
                     );
-                    let slots = bond_index(tree, roots.state)?.len();
+                    let slots = bond_index(tree)?.len();
                     ensure!(
                         slots < staking::MAX_STAKERS,
                         "validator candidate registry is full"
@@ -2600,8 +2607,8 @@ impl Execution<'_> {
                     .0
                     .checked_add(amount.0)
                     .context("bond amount overflow")?;
-                sub_balance(tree, &mut roots.state, i.sender, NATIVE, amount.0)?;
-                save_bond(tree, &mut roots.state, id, &record)?;
+                sub_balance(tree, i.sender, NATIVE, amount.0)?;
+                save_bond(tree, id, &record)?;
                 Ok(Some(id))
             }
             (Action::Unbond { validator }, ActionProof::None) => {
@@ -2609,14 +2616,13 @@ impl Execution<'_> {
                     .staking
                     .as_ref()
                     .context("this network has a fixed validator set")?;
-                let mut record =
-                    bond(tree, roots.state, *validator)?.context("unknown validator bond")?;
+                let mut record = bond(tree, *validator)?.context("unknown validator bond")?;
                 ensure!(
                     record.owner == i.sender && record.amount.0 > 0 && record.exit.is_none(),
                     "bond cannot exit"
                 );
                 let inactive_from = rules.next_committee_height(self.height)?;
-                let entries = bonds_in_state(tree, roots.state)?;
+                let entries = bonds_in_state(tree)?;
                 ensure!(
                     entries
                         .iter()
@@ -2627,12 +2633,11 @@ impl Execution<'_> {
                     inactive_from,
                     withdraw_after: None,
                 });
-                save_bond(tree, &mut roots.state, *validator, &record)?;
+                save_bond(tree, *validator, &record)?;
                 Ok(Some(*validator))
             }
             (Action::Withdraw { validator }, ActionProof::None) => {
-                let mut record =
-                    bond(tree, roots.state, *validator)?.context("unknown validator bond")?;
+                let mut record = bond(tree, *validator)?.context("unknown validator bond")?;
                 let exit = record.exit.context("begin unbonding before withdrawal")?;
                 ensure!(
                     record.owner == i.sender && record.amount.0 > 0,
@@ -2645,14 +2650,14 @@ impl Execution<'_> {
                             .is_some_and(|unlock| self.time >= unlock),
                     "stake is still locked"
                 );
-                add_balance(tree, &mut roots.state, i.sender, NATIVE, record.amount.0)?;
+                add_balance(tree, i.sender, NATIVE, record.amount.0)?;
                 record.amount = Amount(0);
-                save_bond(tree, &mut roots.state, *validator, &record)?;
+                save_bond(tree, *validator, &record)?;
                 Ok(Some(*validator))
             }
             (Action::SetPolicy { policy }, ActionProof::None) => {
                 if let Some(id) = policy.as_ref().and_then(|p| p.template) {
-                    let t = template(tree, self.parent.registry_root, id)?;
+                    let t = template(tree, id)?;
                     ensure!(
                         t.kind != Kind::Contract && t.public <= 13 && t.cells == 1,
                         "wallet policy needs a private template with at most 13 public inputs and one output cell"
@@ -2666,7 +2671,6 @@ impl Execution<'_> {
     }
     fn invoke(
         &self,
-        roots: &mut Roots,
         sender: Id,
         call: Invocation<'_>,
         budget: u64,
@@ -2682,9 +2686,9 @@ impl Execution<'_> {
         let holder = contract_account(call.contract);
         let mut credited = Vec::with_capacity(call.deposits.len());
         for d in call.deposits {
-            let asset = token(tree, roots.state, &d.symbol)?;
-            sub_balance(tree, &mut roots.state, sender, &d.symbol, d.amount.0)?;
-            add_balance(tree, &mut roots.state, holder, &d.symbol, d.amount.0)?;
+            let asset = token(tree, &d.symbol)?;
+            sub_balance(tree, sender, &d.symbol, d.amount.0)?;
+            add_balance(tree, holder, &d.symbol, d.amount.0)?;
             credited.push((asset.number, d.amount.0));
         }
         let mut members = Vec::with_capacity(1 + call.accounts.len());
@@ -2701,7 +2705,6 @@ impl Execution<'_> {
         let mut host = LedgerHost {
             ex: self,
             tree,
-            state: &mut roots.state,
             contract: call.contract,
             holder,
             accounts: &members,
@@ -2715,19 +2718,11 @@ impl Execution<'_> {
         fx.payouts = host.payouts;
         Ok(())
     }
-    fn apply_send(
-        &self,
-        roots: &mut Roots,
-        from: Id,
-        to: Id,
-        symbol: &str,
-        amount: u128,
-    ) -> Result<()> {
+    fn apply_send(&self, from: Id, to: Id, symbol: &str, amount: u128) -> Result<()> {
         ensure!(to != from, "cannot transfer to the sender");
-        token(self.tree, roots.state, symbol)?;
-        sub_balance(self.tree, &mut roots.state, from, symbol, amount)?;
-        add_balance(self.tree, &mut roots.state, to, symbol, amount)
-            .context("recipient balance overflow")
+        token(self.tree, symbol)?;
+        sub_balance(self.tree, from, symbol, amount)?;
+        add_balance(self.tree, to, symbol, amount).context("recipient balance overflow")
     }
 }
 /// The parts of an `Invoke` action that execution reads.
@@ -2738,33 +2733,32 @@ struct Invocation<'a> {
     deposits: &'a [Deposit],
 }
 
-fn record_burns(tree: &Trie<'_>, roots: &mut Roots, receipts: &[Receipt]) -> Result<()> {
+fn record_burns(tree: &Trie<'_>, receipts: &[Receipt]) -> Result<()> {
     let burned = receipts
         .iter()
         .try_fold(0u128, |total, r| total.checked_add(r.burned.0))
         .context("block burn total overflow")?;
     if burned > 0 {
-        let mut native = token(tree, roots.state, NATIVE)?;
+        let mut native = token(tree, NATIVE)?;
         native.supply.0 = native
             .supply
             .0
             .checked_sub(burned)
             .context("native supply below fee burn")?;
-        write_token(tree, &mut roots.state, &native)?;
+        write_token(tree, &native)?;
     }
     Ok(())
 }
 fn validate_transition(
     db: &Connection,
+    index: &Index,
     g: &Genesis,
     parent: &Header,
     current: &ValidatorSet,
     block: &Block,
     header: Id,
 ) -> Result<Transition> {
-    let mut roots = Roots::from(parent);
     let tree = Trie::new(db);
-    tree.stage_state(&mut roots.state);
     let ex = Execution::new(
         &tree,
         g,
@@ -2777,36 +2771,35 @@ fn validate_transition(
     let mut gas = 0;
     let mut receipts = Vec::new();
     for tx in &block.transactions {
-        let r = ex.apply(&mut roots, tx)?;
+        let r = ex.apply(tx)?;
         gas += r.gas_used;
         ensure!(gas <= BLOCK_GAS_LIMIT, "block gas exhaustion");
         receipts.push(r);
     }
-    record_burns(&tree, &mut roots, &receipts)?;
+    record_burns(&tree, &receipts)?;
     let next = settle_epoch(
         &tree,
-        &mut roots.state,
         g.staking.as_ref(),
         block.header.height,
         block.header.time,
         current,
     )?;
-    tree.finish_state(&mut roots.state)?;
     ensure!(
         next == block.next_committee,
         "committee announcement differs from bonded state"
     );
+    let nodes = index.hold()?.at(db, parent.height, roots(parent))?;
+    let changes = tree.finish(&nodes)?;
     ensure!(
         gas == block.header.gas_used
-            && roots.state == block.header.state_root
-            && roots.registry == block.header.registry_root
+            && changes.roots == roots(&block.header)
             && receipt_root(&receipts)? == block.header.receipt_root,
         "computed transition does not match the block header"
     );
     Ok(Transition {
         height: block.header.height,
         header,
-        changes: tree.changes([roots.state, roots.registry]),
+        changes,
         receipts,
     })
 }
@@ -2823,6 +2816,7 @@ fn body_budget() -> usize {
 #[allow(clippy::too_many_arguments)]
 fn assemble(
     db: &Connection,
+    index: &Index,
     g: &Genesis,
     chain: Id,
     parent: &Header,
@@ -2840,9 +2834,7 @@ fn assemble(
         skip_invalid || candidates.len() <= MAX_BLOCK_TXS,
         "too many transactions"
     );
-    let mut roots = Roots::from(parent);
     let tree = Trie::new(db);
-    tree.stage_state(&mut roots.state);
     let ex = Execution::new(&tree, g, chain, parent, public(key), now)?;
     let mut chosen = Vec::new();
     let mut receipts = Vec::new();
@@ -2857,9 +2849,8 @@ fn assemble(
             ensure!(skip_invalid, "block body exceeds byte budget");
             continue;
         }
-        let mut post = roots;
-        let checkpoint = tree.checkpoint();
-        let applied = ex.apply(&mut post, &tx).and_then(|receipt| {
+        let savepoint = tree.savepoint();
+        let applied = ex.apply(&tx).and_then(|receipt| {
             ensure!(
                 gas + receipt.gas_used <= BLOCK_GAS_LIMIT,
                 "block gas exhaustion"
@@ -2868,31 +2859,25 @@ fn assemble(
         });
         match applied {
             Ok(receipt) => {
-                roots = post;
                 gas += receipt.gas_used;
                 bytes += size;
                 chosen.push(tx);
                 receipts.push(receipt);
             }
             Err(e) if skip_invalid && !is_fatal(&e) => {
-                tree.rollback(checkpoint);
+                tree.rollback(savepoint);
             }
             Err(e) => return Err(e),
         }
     }
-    record_burns(&tree, &mut roots, &receipts)?;
+    record_burns(&tree, &receipts)?;
     let tx_root = tx_root(&chosen)?;
     let parent_id = parent.id()?;
     let height = parent.next_height()?;
-    let next_committee = settle_epoch(
-        &tree,
-        &mut roots.state,
-        g.staking.as_ref(),
-        height,
-        now,
-        current,
-    )?;
-    tree.finish_state(&mut roots.state)?;
+    let next_committee = settle_epoch(&tree, g.staking.as_ref(), height, now, current)?;
+    let nodes = index.hold()?.at(db, parent.height, roots(parent))?;
+    let changes = tree.finish(&nodes)?;
+    let [state_root, registry_root] = changes.roots;
     let validators = current.id()?;
     let next_validators = next_committee
         .as_ref()
@@ -2909,8 +2894,8 @@ fn assemble(
         producer: public(key),
         validators,
         next_validators,
-        state_root: roots.state,
-        registry_root: roots.registry,
+        state_root,
+        registry_root,
         tx_root,
         receipt_root: receipt_root(&receipts)?,
         tx_count: chosen.len() as u32,
@@ -2931,7 +2916,7 @@ fn assemble(
     let transition = Transition {
         height,
         header: block.header.id()?,
-        changes: tree.changes([roots.state, roots.registry]),
+        changes,
         receipts,
     };
     Ok((block, transition))

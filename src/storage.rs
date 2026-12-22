@@ -1,4 +1,4 @@
-//! Local schema 6. Bodies, certificates and receipts use the canonical
+//! Local schema 7. Bodies, certificates and receipts use the canonical
 //! encoding, so a stored block round-trips to the exact committed bytes.
 //! A body holds the transactions. Its certificate row holds the header.
 use anyhow::{Result, ensure};

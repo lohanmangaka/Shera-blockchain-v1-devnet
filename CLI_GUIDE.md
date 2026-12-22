@@ -17,9 +17,11 @@ shera query status
 
 A recipient can be a local wallet name or a 32-byte hex address. The wallet directory defaults to the database filename plus `.keys`. New wallets sign with FN-DSA-512, whose signatures are 666 bytes. `shera wallet create --scheme ml-dsa-44` makes a FIPS 204 ML-DSA-44 wallet instead, with 2,420-byte signatures. Each ML-DSA-44 signature costs 22,000 more gas, which pays for its extra bytes and checking, and the CLI adds it to its gas estimates. Both kinds verify on the same chain, and wallet files from earlier releases load as ML-DSA-44. `shera wallet public-key` prints the verification key. `shera wallet key-id` prints its 32-byte fingerprint for policies and issuer trust, and `shera wallet address` prints the account address. Use `shera wallet export --name alice --out alice.key` and `shera wallet import --name alice --file alice.key` when moving keys. On Unix the CLI creates secret files with mode `0600`.
 
-For a smaller local history, pass `--retain-blocks 128` to `shera init` or `shera devnet` at genesis. The node still verifies every block. It retains the latest 128 bodies and receipts along with genesis, header certificates and historical Merkle nodes. Old bodies and receipts expire automatically. Keep at least one archival peer for full synchronization from earlier heights. Omitting the flag creates an archive.
+For a smaller local history, pass `--retain-blocks 128` to `shera init` or `shera devnet` at genesis. The node still verifies every block. It retains the latest 128 bodies and receipts along with genesis, the certificates of committee changes and what the last 1,024 blocks changed in the state. Older ones expire automatically. Keep at least one archival peer for full synchronization from earlier heights. Omitting the flag creates an archive.
 
-New databases use schema 5. Existing schema 4 nodes continue to read and write JSON records. To obtain compact storage for an existing chain, initialize a separate observer with the same genesis and sync it from an archive. Verify the certified head and balances before retiring an old observer. Keep the original voting database with its validator key to preserve outstanding votes and locks. Older binaries cannot open a schema 5 database.
+Databases use schema 7. This release does not open a database of an earlier one, so initialize a fresh database with the same genesis and sync it. `node sync` also works with a peer that still runs the previous release. `node snapshot` needs a peer on this one.
+
+To upgrade a validator, stop it and move `shera.db`, `shera.db-wal` and `shera.db-shm` aside. Keep the `shera.db.keys` directory, which holds its key. Then sync a fresh database at the same path. The new database does not know the old votes and locks, so its head must be past the old database's head before the validator serves again. Upgrade one validator at a time, so that the others keep finalizing blocks.
 
 For batch settlement, send a JSON array of up to 2,048 transaction IDs to `POST /v1/receipts`. The response is an array in request order from one SQLite snapshot. A missing or expired receipt gives `null` at its position. A receipt query is a convenience for a trusted node. Use certified state proofs to check balances independently.
 
@@ -204,7 +206,7 @@ shera -d phone.db node snapshot --genesis localnet/genesis.json --peer 127.0.0.1
 shera -d phone.db node serve --observer --peer 127.0.0.1:30304
 ```
 
-The node verifies the peer's head from genesis like a light client, downloads the state by trie node and checks every node against that head before it follows new blocks. A database created with `init --retain-blocks N` also drops old certificates and sweeps unreachable trie nodes, so its size stays bounded.
+The node verifies the peer's head from genesis like a light client, downloads the state in pages and checks each page against a certified header. It also fetches what newer blocks changed in the meantime, and then follows new blocks. A failed download stores nothing. Delete the database it leaves and start again. A database created with `init --retain-blocks N` also drops old certificates and state changes, so it grows with the state and not with every block.
 
 ### Validators behind carrier NAT
 

@@ -12,7 +12,7 @@ Protocol 4 targets phones and single-board computers as full validators. Validat
 | Failed calls included and charged | Implemented |
 | Calls between contracts | Implemented |
 | Header skipping for light clients, adaptive rounds, canonical wire | Implemented |
-| Certificate and trie pruning, snapshot sync, relays for validators behind NAT | Implemented |
+| State in buckets, bounded history, snapshot sync, relays for validators behind NAT | Implemented |
 | Gas measured on an ARM64 phone | 30 million target, 22,000 extra per ML-DSA-44 signature, see EDGE_RESULTS.md |
 | Smaller private-call proofs | Implemented |
 | Contracts read private template cells | Implemented |
@@ -213,7 +213,7 @@ In a staked network any wallet can bond at least the minimum whole-SHERA amount 
 
 ## Light clients
 
-A light client pins genesis and verifies Merkle paths from peers against certified state and registry roots. It needs no ledger database or prover. A committee changes only at an epoch boundary that it certifies itself, so the client applies each committee handoff in order and then the latest header, checking each against the current committee's certificate. On a fixed committee it reads one header. A peer that hides a handoff makes the committee check fail, so it can stall the client but not mislead it. A client on a staked network needs a checkpoint younger than the withdrawal delay.
+A light client pins genesis and verifies Merkle paths from peers against certified state and registry roots. It needs no ledger database or prover. A committee changes only at an epoch boundary that it certifies itself, so the client applies each committee handoff in order and then the latest header, checking each against the current committee's certificate. On a fixed committee it reads one header. A peer that hides a handoff makes the committee check fail, so it can stall the client but not mislead it. A client on a staked network needs a checkpoint younger than the withdrawal delay. A peer proves an older height by undoing the blocks after it and refuses once that takes more than about 1 MiB of changes, which is about seven full blocks of swaps. The last two heights always work, so a client on a busy chain syncs right before it reads a balance.
 
 ## Networking
 
@@ -221,11 +221,15 @@ Nodes exchange canonical bodies with the media type `application/x-shera`, about
 
 A validator behind carrier NAT cannot accept connections. It announces a relay hub's address, logs in by signing a fresh timestamp with its consensus key and keeps an outbound long poll open to the hub. Committee members and bonded candidates can log in. Requests for a committee member carry its key in an `x-shera-validator` header. The hub passes them through the matching poll and returns the answer. Consensus messages carry their own signatures, so a hub can delay them but cannot forge them.
 
-A new node can join at a peer's latest certified header instead of replaying every block. It verifies the header with a light client from genesis, downloads the state and registry tries by node identifier, checks every node against the header's roots and checks the token and template listings against them. Elections read validator bonds from a sorted index in state, so the snapshot carries everything consensus needs.
+A new node can join at a peer's latest certified header instead of replaying every block. It verifies the header with a light client from genesis and downloads the state and registry entries in pages of about 256 KiB. Each page comes with the hashes beside its key range and must match a certified header's root before the node stores it. The chain keeps moving during the download, so the node also asks what the newer blocks changed. It starts only once both trees have the roots of the latest header it verified, and a failed download stores nothing. It builds the token and template listings from the verified entries. Elections read validator bonds from a sorted index in state, so the snapshot carries everything consensus needs.
 
 ## Local storage
 
-SQLite in WAL mode stores the trie, certified headers, block bodies, receipts, pending transactions, votes, proposals and locks. Bodies and receipts use the canonical encoding. Votes, proposals and locks are deleted at finality. A node can keep only a window of recent bodies and receipts, set at genesis. Such a node also deletes older certificates that do not hand off the committee and, every 1,024 heights, sweeps trie nodes that genesis and the retained headers cannot reach. Paths and receipts outside the window then need an archive peer.
+SQLite in WAL mode stores the state, certified headers, block bodies, receipts, pending transactions, votes, proposals and locks. Bodies and receipts use the canonical encoding. Votes, proposals and locks are deleted at finality.
+
+The state and registry entries at the head sit in buckets. One row holds up to 16 entries that share a key prefix, and a value over 64 bytes has a row of its own. The hashes above the buckets stay in memory. A node computes them from every entry when it starts, checks them against its head's roots and then updates only the paths a block changes. Each block also stores the values it replaced. Undoing them gives the trees of an older height for Merkle paths, and they list what changed for a joining node. This layout is local. It does not change a header, a root or a proof.
+
+A node can keep only a window of recent bodies and receipts, set at genesis. Such a node also deletes older certificates that do not hand off the committee, and the replaced values of blocks that are older than both the window and 1,024 heights. Paths and receipts from before then need an archive peer.
 
 ## Age presentations
 

@@ -484,6 +484,8 @@ fn lookup() -> Result<()> {
         ("oldest", made("Shera scale receipt"), true),
         ("unknown", made("Shera scale unknown"), false),
     ];
+    // SQLite deletes its log with the last connection, and `arrange` reads it.
+    let _open = Ledger::open(&path)?;
     for cold in [false, true] {
         for (which, ids, exist) in &cases {
             for _ in 0..5 {

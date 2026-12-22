@@ -1011,15 +1011,35 @@ mod node {
         pub action: Action,
     }
     impl Intent {
-        pub fn id(&self) -> Result<Id> {
+        /// What approvals and proofs commit to.
+        pub fn digest(&self) -> Result<Id> {
             digest("Shera v4 transaction intent", self)
         }
+        /// The transaction's identifier. The expiry height replaces the first
+        /// bytes of the digest, so identifiers sort by age and a database adds
+        /// new receipts near the end of their table.
+        pub fn id(&self) -> Result<Id> {
+            let mut id = self.digest()?;
+            let prefix = expiry_prefix(self.expires);
+            id.0[..prefix.len()].copy_from_slice(&prefix);
+            Ok(id)
+        }
         pub fn action_context(&self) -> Result<Id> {
-            Ok(hash("Shera v4 action STARK statement", &[&self.id()?.0]))
+            Ok(hash(
+                "Shera v4 action STARK statement",
+                &[&self.digest()?.0],
+            ))
         }
         pub fn policy_context(&self) -> Result<Id> {
-            Ok(hash("Shera v4 wallet STARK statement", &[&self.id()?.0]))
+            Ok(hash(
+                "Shera v4 wallet STARK statement",
+                &[&self.digest()?.0],
+            ))
         }
+    }
+    /// The first bytes of the identifiers of transactions that expire at a height.
+    pub fn expiry_prefix(height: u64) -> [u8; 4] {
+        u32::try_from(height).unwrap_or(u32::MAX).to_be_bytes()
     }
 
     #[derive(Clone, PartialEq, Eq)]
@@ -1103,7 +1123,7 @@ mod node {
                 .map(|p| hash("Shera v4 signed policy proof", &[&p.0]));
             digest(
                 "Shera v4 transaction authorization",
-                &(self.intent.id()?, action, policy),
+                &(self.intent.digest()?, action, policy),
             )
         }
         pub fn verify_approvals(

@@ -62,6 +62,8 @@ SignedTx { intent, approvals, action_proof, policy_proof }
 
 `chain` is the genesis digest. `expires` is the last height that may include the transaction. A node admits a transaction when the chain matches, its nonce is within 2,048 of the account nonce, `expires` is at least the next height and at most 1,024 heights ahead, the fee cap covers the next base fee and the signatures verify. Admitted transactions stay pending across blocks. A node drops a pending transaction once it is included, its nonce is used or it expires. A pending pool holds up to 8,192 transactions and 32 MiB. When it is full it still admits a sender's next transaction, or one that fills a gap below the sender's queued transactions, up to a quarter more, so queued transactions can always run and the pool drains.
 
+A transaction's identifier is the digest of its intent with the first four bytes replaced by `expires` in big-endian order. Identifiers therefore sort by age, and a database that keeps receipts in their order adds new ones near the end. Approvals and proofs commit to the whole digest.
+
 A transaction does not name a parent block or state root. A wallet can sign offline and submit to any node until expiry. The nonce prevents replay, and the chain identifier prevents replay on another network.
 
 The authorization message is the digest of the intent digest, the action proof and the policy proof hash. Every approval signs it with ML-DSA-44 (FIPS 204) or FN-DSA-512 (Falcon). A key's fingerprint hashes its bytes under a domain for its scheme, so the two schemes never share an identifier. An FN-DSA-512 signature cuts a transfer from about 2,580 to about 825 bytes. NIST has not yet published FIPS 206, so the node pins one FN-DSA implementation and a final standard would arrive as a third scheme rather than a change to this one. Wallets and validators can use either scheme on the same chain. Validators sign consensus votes with the same key types. A wallet without a policy has one key whose fingerprint derives its address. A wallet policy lists up to eight keys, a threshold and an optional private template that must accept the intent.
@@ -234,11 +236,11 @@ A new node can join at a peer's latest certified header instead of replaying eve
 
 ## Local storage
 
-SQLite in WAL mode stores the state, certified headers, block bodies, receipts, pending transactions, votes, proposals and locks. Bodies and receipts use the canonical encoding. Votes, proposals and locks are deleted at finality. Receipts are stored in block order. The index that finds one by its transaction is split into parts of 32,768 receipts, so a block adds to the newest part and leaves older ones alone.
+SQLite in WAL mode stores the state, certified headers, block bodies, receipts, pending transactions, votes, proposals and locks. Bodies and receipts use the canonical encoding. Votes, proposals and locks are deleted at finality. Receipts are stored in the order of their transaction identifiers. A block's receipts therefore go near the end of the table, and finding any receipt takes one lookup.
 
 The state and registry entries at the head sit in buckets. One row holds up to 16 entries that share a key prefix, and a value over 64 bytes has a row of its own. The hashes above the buckets stay in memory. A node computes them from every entry when it starts, checks them against its head's roots and then updates only the paths a block changes. Each block also stores the values it replaced. Undoing them gives the trees of an older height for Merkle paths, and they list what changed for a joining node. This layout is local. It does not change a header, a root or a proof.
 
-A node can keep only a window of recent bodies and receipts. Its operator can set the window at any height. Such a node also deletes older certificates that do not hand off the committee, and the replaced values of blocks that are older than both the window and 1,024 heights. Paths and receipts from before then need an archive peer.
+A node can keep only a window of recent bodies and receipts. Its operator can set the window at any height. A receipt stays until its transaction's expiry height has left the window, so a wallet that waits for a transaction until it expires finds the receipt. Such a node also deletes older certificates that do not hand off the committee, and the replaced values of blocks that are older than both the window and 1,024 heights. Paths and receipts from before then need an archive peer.
 
 ## Age presentations
 

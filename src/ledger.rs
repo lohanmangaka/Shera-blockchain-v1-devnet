@@ -33,14 +33,10 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS blocks (height INTEGER PRIMARY KEY, bytes BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS certificates (
-    height INTEGER PRIMARY KEY, bytes BLOB NOT NULL,
-    handoff INTEGER NOT NULL, receipts INTEGER NOT NULL
+    height INTEGER PRIMARY KEY, bytes BLOB NOT NULL, handoff INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS certificates_handoff ON certificates(handoff, height);
-CREATE TABLE IF NOT EXISTS receipts (id INTEGER PRIMARY KEY, bytes BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS receipt_index (
-    part INTEGER, hash INTEGER, id INTEGER, PRIMARY KEY(part,hash,id)
-) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS receipts (id BLOB PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS votes (
     height INTEGER NOT NULL, round INTEGER NOT NULL, phase INTEGER NOT NULL, hash BLOB NOT NULL,
     PRIMARY KEY(height,round,phase)
@@ -58,10 +54,6 @@ CREATE INDEX IF NOT EXISTS pending_expiry ON pending(expires);";
 
 /// The layout of the tables. A node syncs a fresh database when it changes.
 const DB_VERSION: i64 = 8;
-/// Receipts in one part of their index, as a power of two. Hashes arrive in
-/// random order, so a block touches most pages of the newest part. A small one
-/// keeps that cheap, and old parts are dropped whole.
-const PART: u32 = if cfg!(test) { 2 } else { 15 };
 
 const KEY_CACHE: usize = 64;
 /// Threads that check a batch's signatures before ordered execution.
@@ -930,7 +922,7 @@ impl Ledger {
         let policy_proof = if let Some(template_id) = a.policy.as_ref().and_then(|p| p.template) {
             let t = template(&tree, template_id)?;
             let p = self.prepared(&tree, &t)?;
-            let inputs = intent.action.policy_inputs(intent.id()?);
+            let inputs = intent.action.policy_inputs(intent.digest()?);
             let public = inputs
                 .get(..usize::from(t.public))
                 .context("wallet template has too many public inputs")?;
@@ -1747,7 +1739,7 @@ impl Import {
             Ok(())
         })?;
         tree.finish(&self.nodes)?.apply(&db, None)?;
-        store_certificate(&db, certified, 0)?;
+        store_certificate(&db, certified)?;
         set_metadata(&db, "head", target)?;
         set_metadata(&db, "committee", committee)?;
         db.execute("DELETE FROM metadata WHERE name='import'", [])?;
@@ -1874,27 +1866,12 @@ fn load_row<T: DeserializeOwned>(
     let bytes: Option<Vec<u8>> = db.query_row(sql, [id], |r| r.get(0)).optional()?;
     bytes.map(|v| decode(&v)).transpose()
 }
-/// Look for a transaction's receipt from the newest part of the index back.
 fn read_receipt(db: &Connection, id: Id) -> Result<Option<Receipt>> {
-    let (first, last): (Option<i64>, Option<i64>) = db
-        .prepare_cached("SELECT (SELECT MIN(id) FROM receipts), (SELECT MAX(id) FROM receipts)")?
-        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    let (Some(first), Some(last)) = (first, last) else {
-        return Ok(None);
-    };
-    let mut find = db.prepare_cached(
-        "SELECT r.bytes FROM receipt_index i JOIN receipts r USING(id) WHERE i.part=? AND i.hash=?",
-    )?;
-    for part in (first >> PART..=last >> PART).rev() {
-        let mut rows = find.query([part, short_hash(id)])?;
-        while let Some(row) = rows.next()? {
-            let receipt: Receipt = decode(row.get_ref(0)?.as_blob()?)?;
-            if receipt.hash == id {
-                return Ok(Some(receipt));
-            }
-        }
-    }
-    Ok(None)
+    let mut find = db.prepare_cached("SELECT bytes FROM receipts WHERE id=?")?;
+    let mut rows = find.query([id])?;
+    rows.next()?
+        .map(|row| -> Result<Receipt> { decode(row.get_ref(0)?.as_blob()?) })
+        .transpose()
 }
 
 fn store_block(db: &Connection, block: &Block) -> Result<()> {
@@ -1927,8 +1904,8 @@ fn finalize(
 }
 fn commit_block(db: &Connection, block: &Block, receipts: &[Receipt]) -> Result<()> {
     store_block(db, block)?;
-    let last = store_receipts(db, block.header.height, receipts)?;
-    store_certificate(db, &CertifiedHeader::try_from(block)?, last)?;
+    store_receipts(db, receipts)?;
+    store_certificate(db, &CertifiedHeader::try_from(block)?)?;
     if let Some(next) = &block.next_committee {
         set_metadata(db, "committee", next)?;
     }
@@ -1953,54 +1930,35 @@ fn commit_block(db: &Connection, block: &Block, receipts: &[Receipt]) -> Result<
     Ok(())
 }
 
-/// Store a certified header with the row of the last receipt up to its block.
-fn store_certificate(db: &Connection, certified: &CertifiedHeader, last: i64) -> Result<()> {
+fn store_certificate(db: &Connection, certified: &CertifiedHeader) -> Result<()> {
     db.execute(
-        "INSERT INTO certificates(height,bytes,handoff,receipts) VALUES(?,?,?,?)",
+        "INSERT INTO certificates(height,bytes,handoff) VALUES(?,?,?)",
         params![
             i64::try_from(certified.header.height)?,
             encode(certified)?,
-            certified.next_committee.is_some(),
-            last
+            certified.next_committee.is_some()
         ],
     )?;
     Ok(())
 }
-/// The row of the last receipt up to a block, if its certificate is stored.
-fn last_receipt(db: &Connection, height: u64) -> Result<Option<i64>> {
-    Ok(db
-        .prepare_cached("SELECT receipts FROM certificates WHERE height=?")?
-        .query_row([i64::try_from(height)?], |r| r.get(0))
-        .optional()?)
-}
-/// Append a block's receipts. Returns the row of the last one.
-fn store_receipts(db: &Connection, height: u64, receipts: &[Receipt]) -> Result<i64> {
-    let mut row = last_receipt(db, height - 1)?.unwrap_or(0);
+fn store_receipts(db: &Connection, receipts: &[Receipt]) -> Result<()> {
     let mut put = db.prepare_cached("INSERT INTO receipts(id,bytes) VALUES(?,?)")?;
-    let mut index = db.prepare_cached("INSERT INTO receipt_index(part,hash,id) VALUES(?,?,?)")?;
     for r in receipts {
-        row += 1;
-        put.execute(params![row, encode(r)?])?;
-        index.execute([row >> PART, short_hash(r.hash), row])?;
+        put.execute(params![r.hash, encode(r)?])?;
     }
-    Ok(row)
+    Ok(())
 }
-/// Leading bytes of a transaction hash, which find its receipt.
-fn short_hash(hash: Id) -> i64 {
-    i64::from_be_bytes(*hash.0.first_chunk().expect("hashes have 32 bytes"))
-}
-/// Drop the blocks that a node's window no longer covers. Genesis stays.
+/// Drop the blocks that a node's window no longer covers. Genesis stays. A
+/// receipt goes once the window has passed its transaction's expiry height, so
+/// whoever waits for a transaction until it expires finds the receipt.
 fn expire(db: &Connection, height: u64, window: u64) -> Result<()> {
     let Some(old) = height.checked_sub(window) else {
         return Ok(());
     };
-    if let Some(last) = last_receipt(db, old)? {
-        db.execute("DELETE FROM receipts WHERE id<=?", [last])?;
-        db.execute(
-            "DELETE FROM receipt_index WHERE part<?",
-            [(last + 1) >> PART],
-        )?;
-    }
+    db.execute(
+        "DELETE FROM receipts WHERE id<?",
+        [expiry_prefix(old.saturating_add(1))],
+    )?;
     let row = i64::try_from(old)?;
     db.execute("DELETE FROM blocks WHERE height BETWEEN 1 AND ?", [row])?;
     // Light clients skip to committee handoffs, so those certificates stay.
@@ -2358,7 +2316,7 @@ impl Execution<'_> {
             (Some(id), Some(stark)) => {
                 let t = template(self.tree, id)?;
                 let circuit = self.circuit(&t)?;
-                let inputs = i.action.policy_inputs(i.id()?);
+                let inputs = i.action.policy_inputs(i.digest()?);
                 let relevant = inputs
                     .get(..usize::from(t.public))
                     .context("wallet template has too many public inputs")?;
@@ -3016,20 +2974,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn receipts_are_found_until_their_block_is_dropped() {
+    fn receipts_stay_until_their_transaction_has_expired() {
         const WINDOW: u64 = 5;
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(merkle::SCHEMA).unwrap();
         db.execute_batch(SCHEMA).unwrap();
-        let mut stored: Vec<Receipt> = Vec::new();
-        for height in 1..=40 {
-            // Long runs of empty blocks leave nothing but the certificates.
-            let count = if height % 20 < 12 { height % 4 } else { 0 };
-            let receipts: Vec<Receipt> = (0..count)
-                .map(|n| Receipt {
-                    hash: hash("Shera test receipt", &[&[height as u8, n as u8]]),
-                    height,
+        let mut stored = Vec::new();
+        for height in 1..=300 {
+            let mut receipts = Vec::new();
+            for n in 0..height % 4 {
+                let intent = Intent {
+                    chain: Id::default(),
                     sender: Id::default(),
+                    nonce: 4 * height + n,
+                    expires: height + 9 * n,
+                    gas_limit: 0,
+                    fee_cap: Amount(0),
+                    tip: Amount(0),
+                    action: Action::Withdraw {
+                        validator: Id::default(),
+                    },
+                };
+                let receipt = Receipt {
+                    hash: intent.id().unwrap(),
+                    height,
+                    sender: intent.sender,
                     status: Status::Success,
                     gas_used: 0,
                     fee: Amount(0),
@@ -3037,30 +3006,22 @@ mod tests {
                     output: None,
                     events: Vec::new(),
                     payouts: Vec::new(),
-                })
-                .collect();
-            let last = store_receipts(&db, height, &receipts).unwrap();
-            db.execute(
-                "INSERT INTO certificates(height,bytes,handoff,receipts) VALUES(?,x'',0,?)",
-                params![height as i64, last],
-            )
-            .unwrap();
-            stored.extend(receipts);
-            if height > 15 {
+                };
+                assert_ne!(receipt.hash, intent.digest().unwrap());
+                stored.push((intent.expires, receipt.clone()));
+                receipts.push(receipt);
+            }
+            store_receipts(&db, &receipts).unwrap();
+            // A node can also start to forget late.
+            if height > 40 {
                 expire(&db, height, WINDOW).unwrap();
             }
-            for r in &stored {
-                let kept = height <= 15 || r.height > height - WINDOW;
+            for (expires, r) in &stored {
+                let kept = height <= 40 || expires + WINDOW > height;
                 let found = read_receipt(&db, r.hash).unwrap();
                 assert_eq!(found.as_ref(), kept.then_some(r), "at height {height}");
             }
             assert!(read_receipt(&db, Id::default()).unwrap().is_none());
         }
-        let count = |table: &str| -> i64 {
-            db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
-                .unwrap()
-        };
-        assert!(count("receipt_index") < count("receipts") + (1 << PART));
-        assert_eq!(count("certificates"), WINDOW as i64);
     }
 }

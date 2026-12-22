@@ -2,6 +2,34 @@
 
 The sections from December 13, 2026 and earlier predate protocol 4. Rows labeled wallet settlement used the protocol 3 native pool, which protocol 4 removes. Contract pools replace it. The public template rows measured a field template that updated four shared cells without moving tokens.
 
+## December 22, 2026 · up to a million accounts
+
+Every earlier result on this page used a handful of wallets. These runs first fill the state with idle accounts, then time full blocks of 936 swaps signed by 936 different wallets. The code is [`src/ledger/scale.rs`](src/ledger/scale.rs) at commit `34c5be0`, run in [GitHub Actions](https://github.com/lohanmangaka/Shera-blockchain-v1-devnet/actions/runs/50968288940). Three ARM64 runners each measured every size on one core. Times are medians, with the range over all machines and blocks in brackets. These are server cores and a cloud disk, not a phone.
+
+### The node's SQLite ledger
+
+Each idle account has a native balance, a nonce record and a registered key. **Cached** runs hold the whole database in the system's page cache. **Uncached** runs empty that cache before each block. **Storage alone** makes the block's reads, writes and commit without checking a signature or running a contract, and must reach the state root in the block's header.
+
+| Accounts | Database | Replay, cached | Storage alone, cached | Replay, uncached | Storage alone, uncached | Disk writes per block |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 7 MB | 0.25 s (0.18–0.37) | 0.21 s (0.14–0.33) | 0.85 s (0.56–1.19) | 0.94 s (0.57–1.21) | 23 MB |
+| 100,000 | 182 MB | 1.76 s (1.48–2.81) | 1.68 s (1.41–1.83) | 9.76 s (8.26–11.73) | 9.48 s (8.05–11.57) | 263 MB |
+| 1,000,000 | 1,769 MB | 5.00 s (4.50–5.45) | 4.83 s (4.47–5.40) | 31.9 s (30.3–36.8) | 31.9 s (30.1–37.0) | 607 MB |
+
+A block reads 4,689 state entries and changes 3,749 at every size. At a million accounts that means reading 50,470 trie nodes and writing 41,500, in about 736,000 read calls. A lookup fetches each node on its path by hash, and hashes scatter the nodes across the file. The 936 signatures take 24 ms.
+
+### Replay and receipt certificates in memory
+
+The experimental VM in [`src/public_vm`](src/public_vm) keeps its state in memory and has no disk format. Each account holds two token balances. Both columns include the same signature checks, which take 21 ms (15 ms on the fastest machine).
+
+| Accounts | Signed replay | Signed certificate | Time saved on each machine | Certificate size | Peak memory |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 25.0 ms (18.7–25.1) | 24.2 ms (18.1–24.3) | 3.4%, 3.3%, 3.3% | 41 KB | 14 MB |
+| 100,000 | 30.6 ms (24.5–33.0) | 31.0 ms (23.3–31.0) | −1.5%, 6.0%, 5.2% | 291 KB | 91 MB |
+| 1,000,000 | 33.5 ms (27.5–35.2) | 34.1 ms (26.1–34.5) | −3.0%, 3.2%, 5.0% | 432 KB | 754 MB |
+
+The certificate does not scale better than replay. Both read and update the same entries, so with the node's present storage both would pay for it. Adding the certificate's own work and the signatures to storage alone gives an estimated 4.9 s at a million accounts, against 5.0 s measured for replay. The certificate also grows, because it carries hashes of the state around the entries it touches. Storage is the limit to remove first. The raw output is in [`benchmarks/large-state`](benchmarks/large-state).
+
 ## December 16, 2026 · four validators on simulated phone links
 
 Every earlier result on this page used one validator. These runs put four validators on one GitHub Actions ARM64 runner, each in its own Linux network namespace, behind a link that `tc netem` shapes ([`scripts/net_bench.py`](scripts/net_bench.py)):

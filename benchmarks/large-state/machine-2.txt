@@ -1,0 +1,109 @@
+CPU(s):                                  4
+Model name:                              Neoverse-N2
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/root       145G   39G  106G  27% /
+               total        used        free      shared  buff/cache   available
+Mem:           15941        1140       13828          42        1243       14801
+Swap:           3071           0        3071
+
+running 1 test
+test ledger::scale::prepare ... filled in 0.0 s
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 51 filtered out; finished in 5.98s
+
+
+running 1 test
+test ledger::scale::measure ... SCALE {"accounts":1000,"block_bytes":772371,"count":936,"database_bytes":7233536,"kind":"signatures","ns":24337909}
+SCALE {"accounts":1000,"cold":false,"disk_read_bytes":0,"disk_write_bytes":12414976,"entries_read":4689,"entries_written":3749,"kind":"replay","nodes_read":null,"nodes_written":null,"ns":201809158,"read_calls":14786,"swaps":936}
+SCALE {"accounts":1000,"cold":false,"disk_read_bytes":0,"disk_write_bytes":15110144,"entries_read":4689,"entries_written":3749,"kind":"storage","nodes_read":9573,"nodes_written":8545,"ns":160250232,"read_calls":18843,"swaps":936}
+SCALE {"accounts":1000,"cold":true,"disk_read_bytes":14688256,"disk_write_bytes":17649664,"entries_read":4689,"entries_written":3749,"kind":"replay","nodes_read":null,"nodes_written":null,"ns":787995893,"read_calls":21718,"swaps":936}
+SCALE {"accounts":1000,"cold":true,"disk_read_bytes":17879040,"disk_write_bytes":20213760,"entries_read":4689,"entries_written":3749,"kind":"storage","nodes_read":9573,"nodes_written":8545,"ns":605668765,"read_calls":24063,"swaps":936}
+SCALE {"accounts":1000,"cold":false,"disk_read_bytes":0,"disk_write_bytes":22908928,"entries_read":4689,"entries_written":3749,"kind":"replay","nodes_read":null,"nodes_written":null,"ns":311034974,"read_calls":26420,"swaps":936}
+SCALE {"accounts":1000,"cold":false,"disk_read_bytes":0,"disk_write_bytes":25407488,"entries_read":4689,"entries_written":3749,"kind":"storage","nodes_read":9573,"nodes_written":8545,"ns":273526826,"read_calls":28323,"swaps":936}
+SCALE {"accounts":1000,"cold":true,"disk_read_bytes":25997312,"disk_write_bytes":27922432,"entries_read":4689,"entries_written":3749,"kind":"replay","nodes_read":null,"nodes_written":null,"ns":865157222,"read_calls":30045,"swaps":936}
+SCALE {"accounts":1000,"cold":true,"disk_read_bytes":28225536,"disk_write_bytes":30560256,"entries_read":4689,"entries_written":3749,"kind":"storage","nodes_read":9573,"nodes_written":8545,"ns":1045052267,"read_calls":32006,"swaps":936}
+SCALE {"accounts":1000,"cold":false,"disk_read_bytes":0,"disk_write_bytes":32636928,"entries_read":4689,"entries_written":3749,"kind":"replay","nodes_read":null,"nodes_written":null,"ns":369235173,"read_calls":33289,"swaps":936}
+SCALE {"accounts":1000,"cold":false,"disk_read_bytes":0,"disk_write_bytes":35270656,"entries_read":4689,"entries_written":3749,"kind":"storage","nodes_read":9573,"nodes_written":8545,"ns":327050761,"read_calls":34805,"swaps":936}
+SCALE {"accounts":1000,"cold":true,"disk_read_bytes":36458496,"disk_write_bytes":37203968,"entries_read":4689,"entries_written":3749,"kind":"replay","nodes_read":null,"nodes_written":null,"ns":1191469020,"read_calls":36122,"swaps":936}
+SCALE {"accounts":1000,"cold":true,"disk_read_bytes":39354368,"disk_write_bytes":39337984,"entries_read":4689,"entries_written":3749,"kind":"storage","nodes_read":9573,"nodes_written":8545,"ns":1212397572,"read_calls":37213,"swaps":936}
+peak memory of this process: Some("VmHWM:\t   51308 kB")
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 51 filtered out; finished in 12.38s
+
+
+running 1 test
+test public_vm::receipt::tests::profile ... PROFILE accounts=1000 users=936 n=936 ns_median_max native=(32917122, 32951800) buffered=(3980358, 4119952) signed_replay=(25098732, 25226326) prove=(3561018, 3621527) verify=(5431579, 5462097) auth=(20984109, 20999596) accept=(24268571, 24393334) state_keys=1876 calls=16241 batch=41240 delta=27416 signatures=629930 peak=Some("VmHWM:\t   14036 kB")
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 51 filtered out; finished in 5.40s
+
+
+running 1 test
+test ledger::scale::prepare ... filled in 1.6 s
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 51 filtered out; finished in 18.39s
+
+
+running 1 test
+test ledger::scale::measure ... SCALE {"accounts":100000,"block_bytes":772371,"count":936,"database_bytes":182034432,"kind":"signatures","ns":24454873}
+SCALE {"accounts":100000,"cold":false,"disk_read_bytes":8192,"disk_write_bytes":330276864,"entries_read":4689,"entries_written":3749,"kind":"replay","nodes_read":null,"nodes_written":null,"ns":1791777665,"read_calls":336103,"swaps":936}
+SCALE {"accounts":100000,"cold":false,"disk_read_bytes":0,"disk_write_bytes":334196736,"entries_read":4689,"entries_written":3749,"kind":"storage","nodes_read":34999,"nodes_written":29086,"ns":1681982292,"read_calls":359594,"swaps":936}
+SCALE {"accounts":100000,"cold":true,"disk_read_bytes":333565952,"disk_write_bytes":265928704,"entries_read":4689,"entries_written":3749,"kind":"replay","nodes_read":null,"nodes_written":null,"ns":11414148754,"read_calls":353638,"swaps":936}
+SCALE {"accounts":100000,"cold":true,"disk_read_bytes":340111360,"disk_write_bytes":263438336,"entries_read":4689,"entries_written":3749,"kind":"storage","nodes_read":34999,"nodes_written":29086,"ns":10596911910,"read_calls":359216,"swaps":936}
+SCALE {"accounts":100000,"cold":false,"disk_read_bytes":0,"disk_write_bytes":257822720,"entries_read":4689,"entries_written":3749,"kind":"replay","nodes_read":null,"nodes_written":null,"ns":2806290148,"read_calls":367254,"swaps":936}
+SCALE {"accounts":100000,"cold":false,"disk_read_bytes":0,"disk_write_bytes":256299008,"entries_read":4689,"entries_written":3749,"kind":"storage","nodes_read":34999,"nodes_written":29086,"ns":1695838371,"read_calls":361852,"swaps":936}
+SCALE {"accounts":100000,"cold":true,"disk_read_bytes":351125504,"disk_write_bytes":257589248,"entries_read":4689,"entries_written":3749,"kind":"replay","nodes_read":null,"nodes_written":null,"ns":10893132796,"read_calls":364813,"swaps":936}
+SCALE {"accounts":100000,"cold":true,"disk_read_bytes":358133760,"disk_write_bytes":261947392,"entries_read":4689,"entries_written":3749,"kind":"storage","nodes_read":34999,"nodes_written":29086,"ns":11147017559,"read_calls":371178,"swaps":936}
+SCALE {"accounts":100000,"cold":false,"disk_read_bytes":0,"disk_write_bytes":262471680,"entries_read":4689,"entries_written":3749,"kind":"replay","nodes_read":null,"nodes_written":null,"ns":2410784271,"read_calls":365027,"swaps":936}
+SCALE {"accounts":100000,"cold":false,"disk_read_bytes":0,"disk_write_bytes":265445376,"entries_read":4689,"entries_written":3749,"kind":"storage","nodes_read":34999,"nodes_written":29086,"ns":1828415461,"read_calls":372980,"swaps":936}
+SCALE {"accounts":100000,"cold":true,"disk_read_bytes":370581504,"disk_write_bytes":264716288,"entries_read":4689,"entries_written":3749,"kind":"replay","nodes_read":null,"nodes_written":null,"ns":11732609313,"read_calls":373422,"swaps":936}
+SCALE {"accounts":100000,"cold":true,"disk_read_bytes":376524800,"disk_write_bytes":269484032,"entries_read":4689,"entries_written":3749,"kind":"storage","nodes_read":34999,"nodes_written":29086,"ns":11568830421,"read_calls":371042,"swaps":936}
+peak memory of this process: Some("VmHWM:\t   64716 kB")
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 51 filtered out; finished in 116.97s
+
+
+running 1 test
+test public_vm::receipt::tests::profile ... PROFILE accounts=100000 users=936 n=936 ns_median_max native=(45691236, 45818549) buffered=(10267721, 11414133) signed_replay=(32946012, 33178343) prove=(10276712, 10508052) verify=(17941858, 17978904) auth=(20991467, 21019233) accept=(30984570, 31134571) state_keys=1876 calls=16241 batch=291113 delta=277289 signatures=629930 peak=Some("VmHWM:\t   93456 kB")
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 51 filtered out; finished in 7.34s
+
+
+running 1 test
+test ledger::scale::prepare ... filled in 20.4 s
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 51 filtered out; finished in 50.64s
+
+
+running 1 test
+test ledger::scale::measure ... SCALE {"accounts":1000000,"block_bytes":772371,"count":936,"database_bytes":1769152512,"kind":"signatures","ns":24483533}
+SCALE {"accounts":1000000,"cold":false,"disk_read_bytes":0,"disk_write_bytes":1847652352,"entries_read":4689,"entries_written":3749,"kind":"replay","nodes_read":null,"nodes_written":null,"ns":5132412792,"read_calls":678206,"swaps":936}
+SCALE {"accounts":1000000,"cold":false,"disk_read_bytes":0,"disk_write_bytes":1842024448,"entries_read":4689,"entries_written":3749,"kind":"storage","nodes_read":50470,"nodes_written":41500,"ns":5045283971,"read_calls":723025,"swaps":936}
+SCALE {"accounts":1000000,"cold":true,"disk_read_bytes":1060827136,"disk_write_bytes":594784256,"entries_read":4689,"entries_written":3749,"kind":"replay","nodes_read":null,"nodes_written":null,"ns":35143882977,"read_calls":724383,"swaps":936}
+SCALE {"accounts":1000000,"cold":true,"disk_read_bytes":1060057088,"disk_write_bytes":818921472,"entries_read":4689,"entries_written":3749,"kind":"storage","nodes_read":50470,"nodes_written":41500,"ns":33212826788,"read_calls":729313,"swaps":936}
+SCALE {"accounts":1000000,"cold":false,"disk_read_bytes":0,"disk_write_bytes":607084544,"entries_read":4689,"entries_written":3749,"kind":"replay","nodes_read":null,"nodes_written":null,"ns":5447648208,"read_calls":736075,"swaps":936}
+SCALE {"accounts":1000000,"cold":false,"disk_read_bytes":0,"disk_write_bytes":601620480,"entries_read":4689,"entries_written":3749,"kind":"storage","nodes_read":50470,"nodes_written":41500,"ns":5400936421,"read_calls":735279,"swaps":936}
+SCALE {"accounts":1000000,"cold":true,"disk_read_bytes":1073451008,"disk_write_bytes":654200832,"entries_read":4689,"entries_written":3749,"kind":"replay","nodes_read":null,"nodes_written":null,"ns":36770892486,"read_calls":730311,"swaps":936}
+SCALE {"accounts":1000000,"cold":true,"disk_read_bytes":1075458048,"disk_write_bytes":650948608,"entries_read":4689,"entries_written":3749,"kind":"storage","nodes_read":50470,"nodes_written":41500,"ns":37007095504,"read_calls":733449,"swaps":936}
+SCALE {"accounts":1000000,"cold":false,"disk_read_bytes":4096,"disk_write_bytes":596893696,"entries_read":4689,"entries_written":3749,"kind":"replay","nodes_read":null,"nodes_written":null,"ns":5331342575,"read_calls":742484,"swaps":936}
+SCALE {"accounts":1000000,"cold":false,"disk_read_bytes":0,"disk_write_bytes":592003072,"entries_read":4689,"entries_written":3749,"kind":"storage","nodes_read":50470,"nodes_written":41500,"ns":5318247121,"read_calls":741824,"swaps":936}
+SCALE {"accounts":1000000,"cold":true,"disk_read_bytes":1075953664,"disk_write_bytes":581693440,"entries_read":4689,"entries_written":3749,"kind":"replay","nodes_read":null,"nodes_written":null,"ns":35986220922,"read_calls":741125,"swaps":936}
+SCALE {"accounts":1000000,"cold":true,"disk_read_bytes":1078796288,"disk_write_bytes":585601024,"entries_read":4689,"entries_written":3749,"kind":"storage","nodes_read":50470,"nodes_written":41500,"ns":35358617911,"read_calls":740051,"swaps":936}
+peak memory of this process: Some("VmHWM:\t   79584 kB")
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 51 filtered out; finished in 400.42s
+
+
+running 1 test
+test public_vm::receipt::tests::profile ... PROFILE accounts=1000000 users=936 n=936 ns_median_max native=(50930060, 51117508) buffered=(13109924, 14864896) signed_replay=(35236982, 35639354) prove=(13528086, 13786600) verify=(24489305, 24529805) auth=(20917206, 21161600) accept=(34117993, 34502975) state_keys=1876 calls=16241 batch=431643 delta=417819 signatures=629930 peak=Some("VmHWM:\t  771532 kB")
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 51 filtered out; finished in 22.21s
+
